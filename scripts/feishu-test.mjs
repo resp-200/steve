@@ -521,7 +521,12 @@ try {
 	fakeFeishu.rejectCardV2(false);
 	const rejected = fakeFeishu.rejectedCards.at(-1);
 	check("老租户拒绝 2.0 卡片（200621）", rejected !== undefined, `${fakeFeishu.rejectedCards.length} rejected`);
-	const fallbackReply = fakeFeishu.replies.slice(repliesBeforeFallback).filter((reply) => reply.body.msg_type === "interactive").at(-1);
+	// Only the retry counts: a slow runner can still be finishing the previous
+	// card run, whose own 2.0 reply would otherwise be the last interactive one.
+	const fallbackReply = fakeFeishu.replies
+		.slice(repliesBeforeFallback)
+		.filter((reply) => reply.body.msg_type === "interactive" && !String(reply.body.content ?? "").includes('"schema":"2.0"'))
+		.at(-1);
 	let fallbackCard = {};
 	try {
 		fallbackCard = JSON.parse(fallbackReply?.body.content ?? "{}");
