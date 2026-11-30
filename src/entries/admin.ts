@@ -48,6 +48,7 @@ import {
 	type WechatQrCode,
 } from "../features/wechat.js";
 import { parseAllowList, QR_STATUS_TIMEOUT_MS, type WechatSession } from "../model/wechat.js";
+import { renderQrPng } from "../features/qr.js";
 import type { StreamLog } from "../features/stream-log.js";
 import { isValidTimezone, parseCron } from "../features/trigger-schedule.js";
 import type { RunWorker } from "../features/worker.js";
@@ -401,6 +402,16 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 	let wechatLogin: WechatLoginState | undefined;
 
 	const baseUrlOption = (): { baseUrl?: string } => (deps.wechatBaseUrl === undefined ? {} : { baseUrl: deps.wechatBaseUrl });
+
+	/**
+	 * The QR as the page should show it.
+	 *
+	 * ClawBot's `qrcode_img_content` is a web page that draws the code with its
+	 * own JavaScript, not an image — putting it in an `<img>` shows nothing. The
+	 * payload to encode is that page's URL, which is what the README documents for
+	 * the terminal flow too, so we encode it ourselves and hand over a data URL.
+	 */
+	const qrView = (qr: WechatQrCode): { image: string; key: string } => ({ image: renderQrPng(qr.image), key: qr.key });
 
 	/** Every way the console can see the login end; all of them drop the lock. */
 	const finishWechatLogin = (): void => {
@@ -843,7 +854,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				}
 				wechatLogin = { qr, deadline: Date.now() + WECHAT_LOGIN_TIMEOUT_MS };
 				logger.info("[admin] WeChat login started; waiting for a scan");
-				exchange.json(200, { ok: true, qr: { image: qr.image, key: qr.key }, expiresInMs: WECHAT_LOGIN_TIMEOUT_MS });
+				exchange.json(200, { ok: true, qr: qrView(qr), expiresInMs: WECHAT_LOGIN_TIMEOUT_MS });
 			},
 		},
 		{
@@ -913,14 +924,14 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					try {
 						const qr = await requestWechatQrCode(baseUrlOption());
 						wechatLogin = { qr, deadline: current.deadline };
-						exchange.json(200, { ok: true, state: "expired", qr: { image: qr.image, key: qr.key } });
+						exchange.json(200, { ok: true, state: "expired", qr: qrView(qr) });
 					} catch (error) {
 						finishWechatLogin();
 						fail(exchange, 502, `二维码过期后重新获取失败：${describe(error)}`);
 					}
 					return;
 				}
-				exchange.json(200, { ok: true, state: "waiting", qr: { image: current.qr.image, key: current.qr.key } });
+				exchange.json(200, { ok: true, state: "waiting", qr: qrView(current.qr) });
 			},
 		},
 		{

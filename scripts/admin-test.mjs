@@ -457,8 +457,9 @@ try {
 	// 扫码登录是多步的：先拿二维码（立即返回图片），再轮询状态。旧版把它做成
 	// 一个阻塞请求，页面永远停在「正在获取二维码…」，关掉弹窗后锁也不释放。
 	const wechatStart = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });
-	// The image is the URL the browser loads in an <img>, not rendered server-side.
-	const wechatStartBusy = String(wechatStart.body?.qr?.image ?? "").startsWith(`${wechatBaseUrl}/qr/`) && String(wechatStart.body?.qr?.key ?? "") !== "";
+	// The image must be something an <img> can draw. ClawBot hands back a web page
+	// that draws itself with JavaScript, so the server encodes the URL into a PNG.
+	const wechatStartBusy = String(wechatStart.body?.qr?.image ?? "").startsWith("data:image/png;base64,") && String(wechatStart.body?.qr?.key ?? "") !== "";
 	check("扫码登录立刻返回二维码图片而不是等扫码完成", wechatStart.status === 200 && wechatStartBusy, JSON.stringify(wechatStart.body).slice(0, 200));
 	check("扫码登录告诉页面要等多久", typeof wechatStart.body?.expiresInMs === "number" && wechatStart.body.expiresInMs > 0);
 	const wechatStartAgain = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });

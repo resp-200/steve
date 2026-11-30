@@ -15,6 +15,8 @@
  * Returning a matrix of booleans keeps rendering out of it: terminals, PNG and
  * tests all draw the same matrix without knowing anything about QR.
  */
+import { deflateSync } from "node:zlib";
+
 
 /** Alignment pattern centres per version (1–10); version 1 has none. */
 const ALIGNMENT: Record<number, number[]> = {
@@ -419,4 +421,99 @@ export function renderQr(text: string): string {
 		lines.push(line);
 	}
 	return lines.join("\n");
+}
+
+/** Quiet zone the QR standard asks for, in modules, on every side. */
+const QR_QUIET_ZONE = 4;
+
+/** Which modules are dark in a symbol with `width` modules of quiet zone each side. */
+export interface QrPainter {
+	width: number;
+	/** Row-major, `true` is dark. */
+	isDark(x: number, y: number): boolean;
+}
+
+export function qrPainter(text: string, quietZone: number = QR_QUIET_ZONE): QrPainter {
+	const matrix = encodeQr(text);
+	const width = matrix.size + quietZone * 2;
+	return {
+		width,
+		isDark(x: number, y: number): boolean {
+			const column = x - quietZone;
+			const row = y - quietZone;
+			if (column < 0 || row < 0 || column >= matrix.size || row >= matrix.size) return false;
+			return matrix.modules[row]![column] === true;
+		},
+	};
+}
+
+/**
+ * Encodes the symbol as a PNG data URL, for callers that render it as an image.
+ *
+ * The terminal renderer next door cannot be reused here: a browser needs real
+ * pixels. Written by hand rather than pulled from a dependency because the only
+ * thing needed is 1-bit grayscale, which is a few dozen lines.
+ */
+export function renderQrPng(text: string, options: { scale?: number; quietZone?: number } = {}): string {
+	const scale = Math.max(1, Math.floor(options.scale ?? 8));
+	const painter = qrPainter(text, options.quietZone ?? QR_QUIET_ZONE);
+	const side = painter.width * scale;
+	let rows = Buffer.alloc(0);
+	for (let y = 0; y < side; y += 1) {
+		const bits: number[] = [0];
+		let current = 0;
+		let filled = 0;
+		for (let x = 0; x < side; x += 1) {
+			current = (current << 1) | (painter.isDark(Math.floor(x / scale), Math.floor(y / scale)) ? 0 : 1);
+			filled += 1;
+			if (filled === 8) {
+				bits.push(current);
+				current = 0;
+				filled = 0;
+			}
+		}
+		if (filled > 0) bits.push(current << (8 - filled));
+		rows = Buffer.concat([rows, Buffer.from(bits)]);
+	}
+	const png = Buffer.concat([
+		Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+		pngChunk("IHDR", ihdr(side, side)),
+		pngChunk("IDAT", deflateSync(rows)),
+		pngChunk("IEND", Buffer.alloc(0)),
+	]);
+	return `data:image/png;base64,${png.toString("base64")}`;
+}
+
+function ihdr(width: number, height: number): Buffer {
+	const data = Buffer.alloc(13);
+	data.writeUInt32BE(width, 0);
+	data.writeUInt32BE(height, 4);
+	data[8] = 1; // bit depth: 1-bit samples
+	data[9] = 0; // colour type: grayscale
+	return data;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+	const length = Buffer.alloc(4);
+	length.writeUInt32BE(data.length, 0);
+	const body = Buffer.concat([Buffer.from(type.slice(0, 4), "ascii"), data]);
+	const crc = Buffer.alloc(4);
+	crc.writeUInt32BE(crc32(body) >>> 0, 0);
+	return Buffer.concat([length, body, crc]);
+}
+
+let crcTable: Uint32Array | undefined;
+
+function crc32(data: Buffer): number {
+	if (crcTable === undefined) {
+		crcTable = new Uint32Array(256);
+		for (let n = 0; n < 256; n += 1) {
+			let c = n;
+			for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+			crcTable[n] = c >>> 0;
+		}
+	}
+	let c = 0xffffffff;
+	for (const byte of data) c = crcTable[(c ^ byte) & 0xff]! ^ (c >>> 8);
+	return (c ^ 0xffffffff) >>> 0;
 }

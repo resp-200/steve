@@ -111,7 +111,7 @@ steve-serve --port 8892 --token <你的-token>
 
 **微信 ClawBot**
 
-- 「扫码登录」按钮会在弹窗里显示 ClawBot 的二维码（微信官方接口返回的网址，浏览器里直接显示），
+- 「扫码登录」按钮会在弹窗里显示 ClawBot 的二维码（服务端把登录网址编码成 PNG 后以 data URL 下发——接口给的 `qrcode_img_content` 本身是个用 JavaScript 画码的网页，塞进 `<img>` 只会显示空白），
   手机扫完确认后服务端把登录写进 `~/.steve/wechat.json`（权限 600），页面提示重启生效。和终端里
   跑 `steve-wechat` 写的是同一个文件，两边可以任选。扫码是**两步**：先取二维码立刻返回，再轮询
   状态——写成一次阻塞请求会让弹窗在扫码完成前一直空转。二维码过期会自动换一张，关掉弹窗会
@@ -194,7 +194,7 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | GET | `/admin/api/gateways` | 网关状态（`feishu` 与 `wechat`） |
 | POST | `/admin/api/gateways/save` | 保存 `{feishu:{appId?,appSecret?,verificationToken?,encryptKey?,apiBase?}}` 或 `{clear:true}` |
 | GET | `/admin/api/gateways/wechat` | 微信 ClawBot 登录状态 `{status:{enabled,loginConfigured,ownerId?,botId?,loginTime?,willAnswer,allowList,sessionFile,note?}}`（从不返回 token） |
-| POST | `/admin/api/gateways/wechat/login` | 第一步：取一张二维码，**立即返回** `{ok,qr:{image,key},expiresInMs}`（`image` 是给 `<img src>` 用的网址）；已有一次登录在进行时返回 409 |
+| POST | `/admin/api/gateways/wechat/login` | 第一步：取一张二维码，**立即返回** `{ok,qr:{image,key},expiresInMs}`（`image` 是 `data:image/png;base64,…`，直接给 `<img src>`）；已有一次登录在进行时返回 409 |
 | GET | `/admin/api/gateways/wechat/login/status` | 第二步：查一次扫码状态（长轮询，最多挂 40s）→ `{state:"waiting",qr}` / `{state:"expired",qr}`（已换新码）/ `{state:"confirmed",login:{ownerId,loginTime,restartRequired,willAnswer},status}`；超时 410，没有进行中的登录 409 |
 | POST | `/admin/api/gateways/wechat/login/cancel` | 放弃登录并释放锁 → `{ok,cancelled}`（关弹窗时调用，否则下一次点扫码会被 409 挡住） |
 | POST | `/admin/api/gateways/wechat/logout` | 删除 `~/.steve/wechat.json`（幂等）→ `{ok,restartRequired,status}` |

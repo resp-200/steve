@@ -19,7 +19,7 @@ import { join } from "node:path";
 import process from "node:process";
 import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat.js";
 import { clearWechatSession, createWechatClient, loginWechat, pollWechat, readWechatSession, WechatSessionExpired, writeWechatSession } from "../dist/features/wechat.js";
-import { encodeQr, renderQr } from "../dist/features/qr.js";
+import { encodeQr, qrPainter, renderQr, renderQrPng } from "../dist/features/qr.js";
 
 const checks = [];
 const check = (name, passed, detail = "") => {
@@ -351,6 +351,20 @@ function qr() {
 	const lines = art.split("\n");
 	check("the terminal art has two modules per line", lines.length === Math.ceil(matrix.size / 2), `${lines.length} lines for ${matrix.size} modules`);
 	check("the terminal art uses half blocks", /[▀▄█]/.test(art));
+
+	// The console cannot use the terminal art: ClawBot's "image" payload is a web
+	// page that draws itself with JavaScript, so an <img> pointed at it shows
+	// nothing. The symbol is encoded here into a real PNG instead.
+	const png = renderQrPng(login);
+	check("the PNG is a data URL an <img> can draw", png.startsWith("data:image/png;base64,"), png.slice(0, 32));
+	const bytes = Buffer.from(png.slice(png.indexOf(",") + 1), "base64");
+	check("the PNG starts with the PNG signature", bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a");
+	check("the PNG header declares a square 1-bit grayscale image", bytes.subarray(12, 16).toString("ascii") === "IHDR" && bytes.readUInt32BE(16) === bytes.readUInt32BE(20) && bytes[24] === 1 && bytes[25] === 0, `${bytes.readUInt32BE(16)}x${bytes.readUInt32BE(20)}`);
+	check("the PNG is at least big enough to scan", bytes.readUInt32BE(16) >= 200, String(bytes.readUInt32BE(16)));
+	// 4 modules of quiet zone each side, the margin scanners rely on.
+	const painter = qrPainter(login);
+	check("the PNG carries the quiet zone the standard asks for", painter.width === matrix.size + 8 && !painter.isDark(0, 0) && painter.isDark(4, 4), `${painter.width} modules`);
+	check("every module of the encoder appears in the painter", painter.isDark(4 + matrix.size - 1, 4 + matrix.size - 1) === matrix.modules[matrix.size - 1][matrix.size - 1]);
 }
 
 /* ---------- E. where the login lives ---------- */
