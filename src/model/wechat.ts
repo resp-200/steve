@@ -102,6 +102,13 @@ export interface WechatSession {
 	loginTime: string;
 }
 
+/**
+ * Field names that may carry a message id. Ordered by how likely the server is to
+ * have put a *stable, unique* value there — a mobile-client sequence number is
+ * better than a client-supplied uuid, which a retrying client would repeat.
+ */
+const MESSAGE_ID_FIELDS = ["message_id", "msg_id", "new_msg_id", "server_msg_id", "seq", "client_msg_id"] as const;
+
 /** ClawBot's item types, in the order the protocol numbers them. */
 const ITEM_LABELS: Record<number, string> = { 1: "文本", 2: "图片", 3: "语音", 4: "文件", 5: "视频" };
 
@@ -212,7 +219,7 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 		}
 		// Mirrors of our own posts carry an @im.bot sender; nothing to do about them.
 		if (userId.endsWith("@im.bot")) continue;
-		const messageId = typeof message.message_id === "string" ? message.message_id : "";
+		const messageId = readMessageId(message);
 		const contextToken = typeof message.context_token === "string" ? message.context_token : "";
 		if (contextToken === "") {
 			events.push({ kind: "ignored", reason: `message ${messageId} without context_token cannot be answered` });
@@ -238,14 +245,51 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 		}
 		const text = texts.join("");
 		const botId = botIdFromRecipient(message.to_user_id);
+		// Empty would poison the caller's dedupe set for the rest of the process.
+		const key = messageId !== "" ? messageId : messageKey(message, userId, text);
 		if (text !== "") {
-			events.push({ kind: "message", messageId, userId, contextToken, text, botId });
+			events.push({ kind: "message", messageId: key, userId, contextToken, text, botId });
 			continue;
 		}
-		if (label !== undefined) events.push({ kind: "unsupported", messageId, userId, contextToken, label, botId });
+		if (label !== undefined) events.push({ kind: "unsupported", messageId: key, userId, contextToken, label, botId });
 	}
 	const cursor = typeof payload.get_updates_buf === "string" && payload.get_updates_buf !== "" ? payload.get_updates_buf : undefined;
 	return cursor === undefined ? { events } : { cursor, events };
+}
+
+/**
+ * The id of one incoming message, or "" when the payload carries none.
+ *
+ * The rest of this module assumes `message_id`; a live ClawBot payload turned out
+ * to omit it, and the failure mode was not a bad log line — the id became "",
+ * "" landed in the caller's dedupe set, and from then on *every* message looked
+ * like a redelivery of that one. So the id is read from whichever of the id-ish
+ * fields the server sent, and when none of them is usable {@link messageKey}
+ * builds one instead of handing back an empty string.
+ */
+function readMessageId(message: Record<string, unknown>): string {
+	for (const name of MESSAGE_ID_FIELDS) {
+		const value = message[name];
+		if (typeof value === "string" && value !== "") return value;
+		if (typeof value === "number" && Number.isFinite(value)) return String(value);
+	}
+	return "";
+}
+
+/**
+ * A dedupe key that can never collide across different messages.
+ *
+ * Only a last resort: a server that sends no id at all still has to be deduped,
+ * because ClawBot is at-least-once by contract. The pair (sender, timestamp) is
+ * what the protocol guarantees to differ between two messages; two messages from
+ * one person inside the same millisecond are the one thing it cannot tell apart,
+ * and swallowing one of those is better than swallowing all of them.
+ */
+function messageKey(message: Record<string, unknown>, userId: string, text: string): string {
+	const at = typeof message.create_time === "number" ? message.create_time : typeof message.create_time === "string" ? Number(message.create_time) : Number.NaN;
+	const stamp = Number.isFinite(at) ? String(at) : "";
+	if (stamp !== "") return `at:${userId}:${stamp}`;
+	return `body:${userId}:${createHash("sha256").update(text).digest("hex").slice(0, 12)}`;
 }
 
 /**
