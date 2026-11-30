@@ -34,6 +34,13 @@ import { createStreamFn } from "../model/stream.js";
 import { isStreamId, type StreamEventInput, type StreamLog } from "./stream-log.js";
 import type { Logger } from "../types.js";
 
+/**
+ * What a run fails with when the process has no model at all. Says what to do,
+ * because the listener is a person in the console, not a developer with a stack
+ * trace: the service is up, it just has nothing to talk to yet.
+ */
+const NO_CONFIG_MESSAGE = "没有可用的模型配置：在控制台的「模型供应商」里添加并激活一个，下一条消息即可生效。";
+
 /** The input that starts a run; appended to the stream before `run.started`. */
 export interface RunInput {
 	text: string;
@@ -103,7 +110,16 @@ export interface RunAgentContext {
 export type WorkerApproval = "allow" | "deny" | "timeout";
 
 export interface RunWorkerOptions {
-	config: AppConfig;
+	/**
+	 * The config every run uses. A function is read again before each run, which
+	 * is how the serve entry lets a provider saved in the console apply to the
+	 * next message instead of the next restart.
+	 *
+	 * A resolver may also *refuse*: returning `undefined` (or throwing) means "no
+	 * usable model right now", and the run fails with that message instead of
+	 * trying a request nobody answered. `features/live-config.ts` builds one.
+	 */
+	config: AppConfig | ((context: { streamId: string; runId: string }) => AppConfig | undefined | Promise<AppConfig | undefined>);
 	extensions?: ExtensionHost;
 	log: StreamLog;
 	/**
@@ -389,9 +405,9 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			// Provider request headers follow the background run, not the session:
 			// the run's stream id is the conversation the provider sees.
 			config:
-				options.config.requestHeaders === undefined
-					? options.config
-					: { ...options.config, requestHeaders: { ...options.config.requestHeaders, sessionId: context.streamId } },
+				context.config.requestHeaders === undefined
+					? context.config
+					: { ...context.config, requestHeaders: { ...context.config.requestHeaders, sessionId: context.streamId } },
 			tools: context.tools,
 			systemPrompt: systemPromptFor(context, editable),
 			...(hooks !== undefined ? { hooks } : {}),
@@ -415,6 +431,11 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 		const { streamId, runId, mode } = run;
 		let unsubscribe: (() => void) | undefined;
 		try {
+			// First, before any event is appended: a run with no usable provider must
+			// fail as "did not start", not as "started and then broke". The console
+			// keeps serving throughout — that is the whole point of the check.
+			const runConfig = typeof options.config === "function" ? await options.config({ streamId, runId }) : options.config;
+			if (runConfig === undefined) throw new Error(NO_CONFIG_MESSAGE);
 			const environment = await options.resolveEnvironment(streamId, mode);
 			await options.log.append(streamId, [{ type: "run.started", runId, inputCause, environment, mode }]);
 			const messages =
@@ -429,7 +450,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 				environment,
 				messages,
 				tools,
-				config: options.config,
+				config: runConfig,
 				...(input.scene !== undefined ? { scene: input.scene } : {}),
 				cancel: (reason) => {
 					run.cancelRequested = true;

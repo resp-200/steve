@@ -145,8 +145,8 @@ function intEnv(name: string, fallback: number): number {
 }
 
 /** `LLM_API` wins, otherwise the base URL decides (Anthropic-style gateways are recognisable). */
-export function resolveApi(baseUrl: string): SupportedApi {
-	const configured = process.env.LLM_API?.trim();
+export function resolveApi(baseUrl: string, env: NodeJS.ProcessEnv = process.env): SupportedApi {
+	const configured = env.LLM_API?.trim();
 	if (configured) {
 		if (!(SUPPORTED_APIS as readonly string[]).includes(configured)) {
 			throw new Error(`LLM_API must be one of ${SUPPORTED_APIS.join(", ")} (got "${configured}")`);
@@ -209,6 +209,91 @@ function resolveAuthStyle(): AuthStyle {
 	if (configured === "bearer" || configured === "api-key" || configured === "auto") return configured;
 	if (configured) throw new Error(`LLM_AUTH_STYLE must be auto, bearer or api-key (got "${configured}")`);
 	return "auto";
+}
+
+/**
+ * Reads the model settings out of a plain map instead of `process.env`.
+ *
+ * Split from {@link loadConfig} for one reason: a turn that runs with a *fresh*
+ * view of the environment (see `features/live-config.ts`) must not have to
+ * mutate the global one — half-applied state is exactly the failure mode that
+ * makes "reload config" scary. Missing values still throw, with the same
+ * message the boot path has always used.
+ */
+export function envConfig(env: NodeJS.ProcessEnv): AppConfig {
+	const require = (name: string): string => {
+		const value = env[name]?.trim();
+		if (!value) {
+			throw new Error(
+				`Missing required environment variable ${name}. Put it in ${envFileCandidates()[0]} (copy .env.example there), ` +
+					"or save a provider in the admin console (steve-serve, then /admin).",
+			);
+		}
+		return value;
+	};
+	const bool = (name: string, fallback: boolean): boolean => {
+		const value = env[name]?.trim().toLowerCase();
+		if (value === undefined || value === "") return fallback;
+		return value === "1" || value === "true" || value === "yes";
+	};
+	const int = (name: string, fallback: number): number => {
+		const value = Number.parseInt(env[name]?.trim() ?? "", 10);
+		return Number.isFinite(value) && value > 0 ? value : fallback;
+	};
+	const id = require("LLM_MODEL_ID");
+	const baseUrl = require("LLM_BASE_URL").replace(/\/+$/, "");
+	const provider = (env.LLM_PROVIDER?.trim() || "custom") as ProviderId;
+	const reasoning = bool("LLM_REASONING", false);
+	const api = resolveApi(baseUrl, env);
+	const common = {
+		id,
+		name: id,
+		provider,
+		baseUrl,
+		reasoning,
+		thinkingLevelMap: reasoning ? undefined : { off: null, minimal: null, low: null, medium: null, high: null, xhigh: null, max: null },
+		input: (bool("LLM_IMAGES", true) ? ["text", "image"] : ["text"]) as ("text" | "image")[],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: int("LLM_CONTEXT_WINDOW", 128_000),
+		maxTokens: int("LLM_MAX_TOKENS", 8_192),
+	};
+	const model: Model<SupportedApi> =
+		api === "anthropic-messages"
+			? { ...common, api }
+			: api === "openai-responses"
+				? { ...common, api, compat: { supportsDeveloperRole: false, supportsMaxOutputTokens: false } }
+				: { ...common, api: "openai-completions", compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: reasoning } };
+	const authStyleRaw = env.LLM_AUTH_STYLE?.trim().toLowerCase();
+	if (authStyleRaw !== undefined && authStyleRaw !== "" && authStyleRaw !== "bearer" && authStyleRaw !== "api-key" && authStyleRaw !== "auto") {
+		throw new Error(`LLM_AUTH_STYLE must be auto, bearer or api-key (got "${authStyleRaw}")`);
+	}
+	return {
+		apiKey: require("LLM_API_KEY"),
+		model,
+		...(env.LLM_SYSTEM_PROMPT?.trim() ? { identity: env.LLM_SYSTEM_PROMPT.trim() } : {}),
+		authStyle: (authStyleRaw === "bearer" || authStyleRaw === "api-key" || authStyleRaw === "auto" ? authStyleRaw : "auto") as AuthStyle,
+	};
+}
+
+/**
+ * The environment as "the files, then the real variables" — what the next turn
+ * would see if the process restarted right now.
+ *
+ * Kept separate from `process.env` so a reload can be evaluated without changing
+ * the state the running process is using.
+ */
+export function freshEnv(): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	const fromFiles = new Set<string>();
+	for (const file of envFileCandidates()) {
+		if (!existsSync(file)) continue;
+		for (const [key, value] of parseEnvFile(file)) {
+			if (key in env && !fromFiles.has(key)) continue;
+			env[key] = value;
+			fromFiles.add(key);
+		}
+	}
+	return env;
 }
 
 export function loadConfig(): AppConfig {
