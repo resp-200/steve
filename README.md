@@ -722,22 +722,49 @@ node /path/to/steve/scripts/acp-http-probe.mjs --url http://127.0.0.1:8890/acp -
 `license` / `repository` / `homepage` / `bugs` / `keywords` / `publishConfig.access=public`，以及
 `prepublishOnly: npm run build`（`files` 里只有构建产物 `dist`，不构建就会发一个空包）。
 
+发布有两条路：**第一次必须手工发**（npm 的 trusted publisher 配置页在「包已有的 Settings」里，包必须先存在于 registry 上），
+之后交给 GitHub Actions：**合入 `main` 就自动检查并发布**，仓库里不放任何长期凭据。
+
 ```bash
+# 仅第一次（把包先发上去，顺便验证会发什么）
 npm login --registry=https://registry.npmjs.org/   # 注意别登录到公司内网镜像上
 npm whoami --registry=https://registry.npmjs.org/  # 确认是 zhyoung
 npm run verify -- --fast      # 至少跑一遍（--fast 跳过需要 Chrome 的浏览器测试）
 npm publish --dry-run         # 先看会发什么（会跑 prepublishOnly → build）
 npm publish                   # access/registry 都由 publishConfig 定好，直接发
 npm view @zhyoung/steve --registry=https://registry.npmjs.org/   # 确认上线
-
-npm version patch && npm publish   # 之后每次发布
 ```
 
-两个容易踩的点：
+发上去之后，在 npmjs.com 上做**一次性**配置：包 → Settings → **Trusted Publisher** → GitHub Actions，填
+Organization or user `resp-200`、Repository `steve`、Workflow filename `release.yml`（**文件名必须和
+`.github/workflows/release.yml` 完全一致，改名会静默失去发布权限**）、Environment 留空。
+
+之后每次发版只有两步：**改 `package.json` 的 `version`，合入 `main`**。
+
+```bash
+npm version patch --no-git-tag-version   # 只改 version，不建本地 tag
+git commit -am "chore: 0.1.3" && git push
+# 合并进 main 后，.github/workflows/release.yml 自动：
+#   校验类型/构建 → npm run verify -- --fast（和本地同一套 29 步）→ 版本号不在 npm 上就发布
+```
+
+合并进 `main` 但不改版本号时，workflow 走同一条链路但**跳过发布**（`npm view` 查到版本已存在就只验证），
+所以日常合并不会因为它把 CI 变红——「要不要发版」这件事由「版本号有没有变」决定，不需要记 tag 规则。
+发布凭据由 OIDC 现换（workflow 里只需要 `id-token: write` 权限），不涉及 `NPM_TOKEN`，所以没有
+「token 过期发版失败」和「token 泄漏」这两类问题。npm 的 trusted publishing 要求 npm ≥ 11.5.1，
+workflow 里显式 `npm install -g npm@latest`，不猜 runner 自带哪个版本。
+
+**CI 起不来时的手工兜底**：直接 `npm publish` 仍然可用（需要 `npm login`），也就是上面第一次那套命令。
+
+四个容易踩的点：
 
 - **registry**：`publishConfig.registry` 已经写死成公共 registry，所以就算本机 `~/.npmrc` 指向公司内网镜像（很常见），
   `npm publish` 也不会发错地方。但 `npm login` / `npm whoami` **不受 publishConfig 影响**，必须自己带上 `--registry`。
-- **版本号**：同一个版本不能重复发布，第二次起要先 `npm version patch`。
+- **版本号**：同一个版本不能重复发布，所以每次发版前先改 `version`。忘了改的后果不是 CI 变红，而是"这次不发版"——
+  看 workflow 日志里的 `已跳过发布` 那一行即可。
+- **触发条件**：只有 push 到 `main` 才触发。特性分支上的推送只跑你自己的 CI（本仓库当前没有），不发布。
+- **`npm ci --ignore-scripts`**：本仓库没有需要编译的原生模块（`ws` 是纯 JS），装依赖不跑生命周期脚本更安全。
+  以后要是加了原生依赖，记得把这行改回去。
 
 `arch:test` 有一条断言盯着「可发布」这件事（`private` 不能是 `true`、license/repository/prepublishOnly 必须在），
 免得以后不小心改回去。
@@ -1055,7 +1082,10 @@ Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平�
 
 - 提交信息**中文**、结构化（标题 + 新增 / 改动 / 测试 / 回归分段），**一个提交一个主题**。
 - 提交要跳过用户全局的 lefthook：`LEFTHOOK=0 git commit ...`。
-- push 必须绕开全局代理（对 `github.com:443` 会 `SSL_ERROR_SYSCALL`）：`git -c http.proxy= -c https.proxy= push origin main`。
+- push 必须绕开全局代理（对 `github.com:443` 会 `SSL_ERROR_SYSCALL`）：`git -c http.proxy= -c https.proxy= push origin feat/personal-agent`。
+- **发布只由合入 `main` 触发**：`.github/workflows/release.yml` 监听 `push: branches: [main]`，
+  版本号是新的就发布、还是旧的只验证。所以"要不要发"体现在「`package.json` 的 version 变没变」上，
+  而不是「有没有人记得跑 npm publish」。
 - **历史改写只在明确 lease 下**：`--force-with-lease=main:<sha>`，绝不 blind force。
 - **发布卫生**（`arch:test` 会查）：`.env` 与整个 `.steve/`（仓库内的本地残留）永不入库，只提交 `.env.example`；运行时状态统一写在 `~/.steve/`，天然在仓库外；公开文件里不出现内网域名、key 片段、真实模型 id——文档里的网关一律写成 `https://your-gateway.example.com`。
 
