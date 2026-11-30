@@ -108,6 +108,34 @@ const modelsServer = createServer((req, res) => {
 });
 await new Promise((resolve) => modelsServer.listen(MODELS_PORT, "127.0.0.1", resolve));
 
+// A fake ClawBot: the console's scan login is exercised without touching the
+// real WeChat endpoints, so this test passes offline and cannot be rate-limited.
+// Port 0: the OS picks a free one. A fixed port collided with a server still
+// shutting down from an earlier run and failed an unrelated assertion.
+const WECHAT_PORT = 0;
+let wechatStatusReads = 0;
+let wechatQrCodes = 0;
+const wechatServer = createServer((req, res) => {
+	const url = new URL(req.url, "http://127.0.0.1");
+	const send = (payload) => {
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ ret: 0, ...payload }));
+	};
+	if (url.pathname === "/ilink/bot/get_bot_qrcode") {
+		wechatQrCodes += 1;
+		send({ qrcode: `fake-key-${wechatQrCodes}`, qrcode_img_content: `${wechatBaseUrl}/qr/${wechatQrCodes}.png` });
+		return;
+	}
+	if (url.pathname === "/ilink/bot/get_qrcode_status") {
+		wechatStatusReads += 1;
+		send({ status: "waiting" });
+		return;
+	}
+	res.writeHead(404).end();
+});
+await new Promise((resolve) => wechatServer.listen(WECHAT_PORT, "127.0.0.1", resolve));
+const wechatBaseUrl = `http://127.0.0.1:${wechatServer.address().port}`;
+
 async function request(method, path, { body, headers = auth, port = SERVE_PORT } = {}) {
 	const response = await fetch(`http://127.0.0.1:${port}${path}`, {
 		method,
@@ -151,6 +179,7 @@ const serve = start("serve", process.execPath, [join(ROOT, "dist", "entries", "s
 		FEISHU_APP_ID: "cli_admin_test",
 		FEISHU_APP_SECRET: "feishu-secret-1234",
 		FEISHU_VERIFICATION_TOKEN: "feishu-verify-1234",
+		STEVE_WECHAT_API_BASE: wechatBaseUrl,
 	},
 	stdio: ["ignore", "pipe", "pipe"],
 });
@@ -425,6 +454,25 @@ try {
 	const wechatLogoutAgain = await request("POST", "/admin/api/gateways/wechat/logout", { body: {} });
 	check("重复退出登录不报错", wechatLogoutAgain.status === 200);
 
+	// 扫码登录是多步的：先拿二维码（立即返回图片），再轮询状态。旧版把它做成
+	// 一个阻塞请求，页面永远停在「正在获取二维码…」，关掉弹窗后锁也不释放。
+	const wechatStart = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });
+	// The image is the URL the browser loads in an <img>, not rendered server-side.
+	const wechatStartBusy = String(wechatStart.body?.qr?.image ?? "").startsWith(`${wechatBaseUrl}/qr/`) && String(wechatStart.body?.qr?.key ?? "") !== "";
+	check("扫码登录立刻返回二维码图片而不是等扫码完成", wechatStart.status === 200 && wechatStartBusy, JSON.stringify(wechatStart.body).slice(0, 200));
+	check("扫码登录告诉页面要等多久", typeof wechatStart.body?.expiresInMs === "number" && wechatStart.body.expiresInMs > 0);
+	const wechatStartAgain = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });
+	check("已经有一次登录在进行时拒绝第二次", wechatStartAgain.status === 409);
+	const wechatWaiting = await request("GET", "/admin/api/gateways/wechat/login/status");
+	check("轮询状态返回 waiting 且带回同一张二维码", wechatWaiting.status === 200 && wechatWaiting.body.state === "waiting" && wechatWaiting.body.qr?.key === wechatStart.body?.qr?.key, JSON.stringify(wechatWaiting.body).slice(0, 200));
+	const wechatCancel = await request("POST", "/admin/api/gateways/wechat/login/cancel", { body: {} });
+	check("取消登录释放锁", wechatCancel.status === 200 && wechatCancel.body.cancelled === true);
+	const wechatAfterCancel = await request("GET", "/admin/api/gateways/wechat/login/status");
+	check("取消后没有进行中的登录", wechatAfterCancel.status === 409);
+	const wechatRestart = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });
+	check("取消后可以重新发起登录", wechatRestart.status === 200);
+	await request("POST", "/admin/api/gateways/wechat/login/cancel", { body: {} });
+
 	/* ---------------------------------------------------------------- */
 	/* C2. 联网搜索                                                      */
 	/* ---------------------------------------------------------------- */
@@ -660,6 +708,8 @@ try {
 	check("测试执行未抛异常", false, describe(error));
 } finally {
 	modelsServer.close();
+	wechatServer.closeAllConnections?.();
+	wechatServer.close();
 	for (const child of extraChildren) await stop(child);
 	await stop(serve.child);
 	await stop(mock.child);

@@ -868,6 +868,8 @@ async function main(): Promise<void> {
 							}
 						: {}),
 				}),
+				// Only set when a deployment talks to a non-standard ClawBot host.
+				...(process.env.STEVE_WECHAT_API_BASE?.trim() ? { wechatBaseUrl: process.env.STEVE_WECHAT_API_BASE.trim() } : {}),
 				wechatStatus: () => {
 					// Read the file, not the boot-time session: a login made from the
 					// console must show up as "logged in, restart pending" without a

@@ -128,6 +128,60 @@ function timeoutMessage(timeoutMs: number): never {
 /** Below this much time left, polling for a status that cannot arrive is skipped. */
 const POLL_FLOOR_MS = 2_000;
 
+/** A QR code waiting to be scanned, as the login endpoints hand it out. */
+export interface WechatQrCode {
+	/** URL of the QR image; the console renders it, the terminal encodes it. */
+	image: string;
+	/** Opaque key the status endpoint expects back. */
+	key: string;
+}
+
+export interface QrCodeRequestOptions {
+	/** Injected for tests; defaults to the real endpoint. */
+	baseUrl?: string;
+}
+
+/**
+ * Fetches a fresh QR code without waiting for it to be scanned.
+ *
+ * Split out of `loginWechat` for callers that have to show the code somewhere
+ * before the scan happens — the console returns it to the browser and polls
+ * separately, so a single blocking call would leave the page unable to show
+ * anything until the user had already scanned it.
+ */
+export async function requestWechatQrCode(options: QrCodeRequestOptions = {}): Promise<WechatQrCode> {
+	const payload = await callIlink("ilink/bot/get_bot_qrcode?bot_type=3", undefined, {
+		...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+	});
+	const qr = qrCodeFromLogin(payload);
+	if (qr === undefined) throw new Error("ClawBot did not return a QR code (login endpoint changed?)");
+	return qr;
+}
+
+export interface QrCodeStatusOptions {
+	/** Injected for tests; defaults to the real endpoint. */
+	baseUrl?: string;
+	/** How long this single poll may wait; it is a long poll. */
+	timeoutMs?: number;
+}
+
+/**
+ * Asks once whether a code has been scanned.
+ *
+ * `waiting` covers both "not yet" and an unrecognised status: treating an
+ * unknown answer as failure would break the login on a harmless server-side
+ * addition. `expired` means this key is dead and a new code is needed.
+ */
+export async function readWechatQrCodeStatus(key: string, options: QrCodeStatusOptions = {}): Promise<{ status: string; session?: WechatSession }> {
+	const payload = await callIlink(`ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(key)}`, undefined, {
+		// Long poll: a 15s timeout here aborted every login before the user could
+		// finish scanning.
+		timeoutMs: options.timeoutMs ?? QR_STATUS_TIMEOUT_MS,
+		...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+	});
+	return readQrStatus(payload);
+}
+
 export interface LoginOptions {
 	/** Called once with the QR payload so the caller can render it however it likes. */
 	onQrCode: (qr: { image: string; key: string }) => void;

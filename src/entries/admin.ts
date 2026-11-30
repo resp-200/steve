@@ -37,8 +37,17 @@ import {
 } from "../features/admin-config.js";
 import { isLogLevel, type LeveledLogger } from "../features/logging.js";
 import { isSessionId } from "../features/session-store.js";
-import { clearWechatSession, createWechatClient, loginWechat, readWechatSession, wechatSessionPath } from "../features/wechat.js";
-import { parseAllowList } from "../model/wechat.js";
+import {
+	clearWechatSession,
+	createWechatClient,
+	readWechatQrCodeStatus,
+	readWechatSession,
+	requestWechatQrCode,
+	wechatSessionPath,
+	writeWechatSession,
+	type WechatQrCode,
+} from "../features/wechat.js";
+import { parseAllowList, QR_STATUS_TIMEOUT_MS, type WechatSession } from "../model/wechat.js";
 import type { StreamLog } from "../features/stream-log.js";
 import { isValidTimezone, parseCron } from "../features/trigger-schedule.js";
 import type { RunWorker } from "../features/worker.js";
@@ -75,6 +84,8 @@ export interface AdminDeps {
 	};
 	/** Live WeChat ClawBot state: the saved login plus whether the poll is running. */
 	wechatStatus?: () => WechatStatus;
+	/** Where the ClawBot login endpoints live; tests point this at a fake server. */
+	wechatBaseUrl?: string;
 }
 
 /** What the console shows for ClawBot. Secrets never leave the server. */
@@ -99,7 +110,7 @@ export const ADMIN_PAGE_PATHS = ["/admin", "/admin/"] as const;
 export const ADMIN_API = "/admin/api";
 export const WATCH_FILE = "watch.json";
 export const FEISHU_API_BASE_DEFAULT = "https://open.feishu.cn";
-/** How long a console-driven QR login waits for a scan before giving up. */
+/** How long a console-driven QR login stays open waiting for a scan. */
 export const WECHAT_LOGIN_TIMEOUT_MS = 120_000;
 
 /** Raw configuration files the console may display (all inside `~/.steve`). */
@@ -370,11 +381,31 @@ function extractModels(payload: unknown): ModelCandidate[] {
 	return [...byId.values()].sort((left, right) => left.id.localeCompare(right.id));
 }
 
+/** A console-driven QR login between "code shown" and "scanned or given up". */
+interface WechatLoginState {
+	/** The code currently on screen; replaced when the previous one expired. */
+	qr: WechatQrCode;
+	/** When the whole login (not just this code) stops waiting. */
+	deadline: number;
+}
+
 export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 	const { cwd, logger } = deps;
 	// One QR login at a time: a second scan would overwrite the first token, and the
 	// poll loop that starts on the next boot reads exactly one file.
-	let wechatLoginBusy = false;
+	//
+	// The session lives in the route table rather than in the request that started
+	// it, because showing a QR code and waiting for a scan are two separate steps:
+	// a single blocking call left the page unable to render anything until the scan
+	// was already done.
+	let wechatLogin: WechatLoginState | undefined;
+
+	const baseUrlOption = (): { baseUrl?: string } => (deps.wechatBaseUrl === undefined ? {} : { baseUrl: deps.wechatBaseUrl });
+
+	/** Every way the console can see the login end; all of them drop the lock. */
+	const finishWechatLogin = (): void => {
+		wechatLogin = undefined;
+	};
 
 	const readConfig = (): Promise<AdminConfig> => readAdminConfig((message) => logger.warn(message));
 
@@ -792,40 +823,116 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 			method: "POST",
 			path: `${ADMIN_API}/gateways/wechat/login`,
 			handle: async (exchange) => {
-				// The QR is handed to the page as a string, not rendered here: the console
-				// draws it in the browser, so the terminal encoder stays out of this path.
+				// Step one: hand the page a QR code and return at once. The scan is
+				// picked up by GET .../wechat/login/status below, so the modal can show
+				// the code instead of spinning on a request that only ends once the user
+				// has already scanned it.
+				//
 				// The login is one-shot — two tabs scanning at once would each overwrite
-				// the other's token — so the second caller is refused rather than queued.
-				if (wechatLoginBusy) {
+				// the other's token — so a second start is refused rather than queued.
+				if (wechatLogin !== undefined) {
 					fail(exchange, 409, "已经有一次扫码登录在进行，等它结束再试");
 					return;
 				}
-				wechatLoginBusy = true;
+				let qr: WechatQrCode;
 				try {
-					const session = await loginWechat({
-						onQrCode: () => undefined,
-						timeoutMs: WECHAT_LOGIN_TIMEOUT_MS,
+					qr = await requestWechatQrCode(baseUrlOption());
+				} catch (error) {
+					fail(exchange, 502, `获取二维码失败：${describe(error)}`);
+					return;
+				}
+				wechatLogin = { qr, deadline: Date.now() + WECHAT_LOGIN_TIMEOUT_MS };
+				logger.info("[admin] WeChat login started; waiting for a scan");
+				exchange.json(200, { ok: true, qr: { image: qr.image, key: qr.key }, expiresInMs: WECHAT_LOGIN_TIMEOUT_MS });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/gateways/wechat/login/status`,
+			handle: async (exchange) => {
+				// Step two: one long poll. The browser repeats it until the login ends.
+				// Every outcome that ends the login also drops the lock, or a closed tab
+				// would leave the console refusing to try again forever.
+				const current = wechatLogin;
+				if (current === undefined) {
+					fail(exchange, 409, "没有正在进行的扫码登录");
+					return;
+				}
+				const remaining = current.deadline - Date.now();
+				if (remaining <= 0) {
+					finishWechatLogin();
+					fail(exchange, 410, "扫码登录超时，已停止等待；需要的话重新点一次扫码登录");
+					return;
+				}
+				let read: Awaited<ReturnType<typeof readWechatQrCodeStatus>>;
+				try {
+					read = await readWechatQrCodeStatus(current.qr.key, {
+						timeoutMs: Math.min(QR_STATUS_TIMEOUT_MS, remaining),
+						...baseUrlOption(),
 					});
+				} catch (error) {
+					// A poll that died with the clock is the timeout above, not a fault.
+					if (Date.now() >= current.deadline - 1_000) {
+						finishWechatLogin();
+						fail(exchange, 410, "扫码登录超时，已停止等待；需要的话重新点一次扫码登录");
+						return;
+					}
+					fail(exchange, 502, `查询扫码状态失败：${describe(error)}`);
+					return;
+				}
+				if (read.session !== undefined) {
+					finishWechatLogin();
+					const saved: WechatSession = read.session;
+					try {
+						writeWechatSession(saved);
+					} catch (error) {
+						fail(exchange, 500, `保存登录失败：${describe(error)}`);
+						return;
+					}
 					const allowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
-					logger.info(`[admin] WeChat login saved to ${wechatSessionPath()} (owner ${session.ownerId ?? "unknown"})`);
+					logger.info(`[admin] WeChat login saved to ${wechatSessionPath()} (owner ${saved.ownerId ?? "unknown"})`);
 					exchange.json(200, {
 						ok: true,
+						state: "confirmed",
 						login: {
-							ownerId: session.ownerId ?? "",
-							loginTime: session.loginTime,
+							ownerId: saved.ownerId ?? "",
+							loginTime: saved.loginTime,
 							// A saved login only takes effect on the next start: the poll loop
 							// was built from the session read at boot, and swapping it live
 							// would leave two loops competing for the same cursor.
 							restartRequired: true,
-							willAnswer: session.ownerId !== undefined || allowList.length > 0,
+							willAnswer: saved.ownerId !== undefined || allowList.length > 0,
 						},
 						status: deps.wechatStatus?.() ?? defaultWechatStatus(),
 					});
-				} catch (error) {
-					fail(exchange, 502, `扫码登录失败：${describe(error)}`);
-				} finally {
-					wechatLoginBusy = false;
+					return;
 				}
+				if (read.status === "expired") {
+					// A code nobody scanned in time: show a fresh one, same login session.
+					// Slow phone-users get a working code instead of a dead dialog.
+					try {
+						const qr = await requestWechatQrCode(baseUrlOption());
+						wechatLogin = { qr, deadline: current.deadline };
+						exchange.json(200, { ok: true, state: "expired", qr: { image: qr.image, key: qr.key } });
+					} catch (error) {
+						finishWechatLogin();
+						fail(exchange, 502, `二维码过期后重新获取失败：${describe(error)}`);
+					}
+					return;
+				}
+				exchange.json(200, { ok: true, state: "waiting", qr: { image: current.qr.image, key: current.qr.key } });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/login/cancel`,
+			handle: (exchange) => {
+				// Closing the dialog must free the lock; otherwise the next click gets 409
+				// for a login nobody is looking at any more.
+				const wasRunning = wechatLogin !== undefined;
+				finishWechatLogin();
+				if (wasRunning) logger.info("[admin] WeChat login cancelled from the console");
+				exchange.json(200, { ok: true, cancelled: wasRunning });
 			},
 		},
 		{

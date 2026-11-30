@@ -2050,7 +2050,63 @@ pre.code {
     if (logoutBtn) logoutBtn.disabled = wechat.enabled !== true;
   }
 
-  var wechatLoginAbort = null;
+  var wechatLoginPolling = false;
+  var wechatLoginTimer = null;
+
+  // The QR is fetched first and the scan is polled second, so both steps are
+  // ordinary short requests: a single blocking call could only show the code
+  // after the user had already scanned it, and it held the console's login lock
+  // the whole time.
+  function wechatLoginRequest(method, path) {
+    return api(path, { method: method });
+  }
+
+  function showWechatQr(qr) {
+    var image = byId("wechatQrImage");
+    var loading = byId("wechatQrLoading");
+    if (image) {
+      if (qr && qr.image) {
+        image.setAttribute("src", String(qr.image));
+        image.hidden = false;
+      } else {
+        image.removeAttribute("src");
+        image.hidden = true;
+      }
+    }
+    if (loading) loading.hidden = true;
+  }
+
+  function setWechatLoginStatus(text) {
+    var status = byId("wechatLoginStatus");
+    if (status) status.textContent = text;
+  }
+
+  function pollWechatLogin() {
+    if (!wechatLoginPolling) return;
+    wechatLoginRequest("GET", "/admin/api/gateways/wechat/login/status").then(function (data) {
+      if (!wechatLoginPolling) return;
+      if (data && data.state === "confirmed") {
+        wechatLoginPolling = false;
+        closeWechatLogin();
+        toast("微信登录成功，重启服务后生效", "success");
+        showRestartBanner();
+        loadGateways();
+        return;
+      }
+      if (data && data.state === "expired") {
+        showWechatQr(data.qr);
+        setWechatLoginStatus("二维码已过期，已换一张，请重新扫描");
+      }
+      wechatLoginTimer = window.setTimeout(pollWechatLogin, 1200);
+    }).catch(function (error) {
+      if (!wechatLoginPolling) return;
+      // 409 means the server already dropped the login (timeout, cancel, or a
+      // restart): stopping the poll is the honest response, not retrying.
+      wechatLoginPolling = false;
+      closeWechatLogin();
+      toast("微信登录失败：" + (error && error.message ? error.message : String(error)), "error");
+    });
+  }
 
   function openWechatLogin() {
     var backdrop = byId("wechatLogin");
@@ -2058,42 +2114,32 @@ pre.code {
     backdrop.hidden = false;
     var image = byId("wechatQrImage");
     var loading = byId("wechatQrLoading");
-    var status = byId("wechatLoginStatus");
     if (image) { image.hidden = true; image.removeAttribute("src"); }
     if (loading) loading.hidden = false;
-    if (status) status.textContent = "正在向微信申请二维码…";
-    var controller = typeof AbortController === "function" ? new AbortController() : null;
-    wechatLoginAbort = controller;
-    var headers = { "Content-Type": "application/json" };
-    if (state.token) headers.Authorization = "Bearer " + state.token;
-    var init = { method: "POST", headers: headers };
-    if (controller) init.signal = controller.signal;
-    fetch("/admin/api/gateways/wechat/login", init).then(function (response) {
-      return response.text().then(function (text) {
-        var data = null;
-        try { data = text ? JSON.parse(text) : null; } catch (error) { data = null; }
-        if (!response.ok) throw new Error((data && (data.error || data.message)) || ("HTTP " + response.status));
-        return data;
-      });
-    }).then(function () {
-      closeWechatLogin();
-      toast("微信登录成功，重启服务后生效", "success");
-      showRestartBanner();
-      return loadGateways();
+    setWechatLoginStatus("正在向微信申请二维码…");
+    wechatLoginRequest("POST", "/admin/api/gateways/wechat/login").then(function (data) {
+      showWechatQr(data && data.qr);
+      setWechatLoginStatus("用手机微信扫描上面的二维码，并在手机上确认登录");
+      wechatLoginPolling = true;
+      wechatLoginTimer = window.setTimeout(pollWechatLogin, 1200);
     }).catch(function (error) {
-      if (controller && controller.signal.aborted) return;
       closeWechatLogin();
       toast("微信登录失败：" + (error && error.message ? error.message : String(error)), "error");
     });
   }
 
   function closeWechatLogin() {
-    if (wechatLoginAbort) {
-      try { wechatLoginAbort.abort(); } catch (error) { /* ignore */ }
-      wechatLoginAbort = null;
+    var wasPolling = wechatLoginPolling;
+    wechatLoginPolling = false;
+    if (wechatLoginTimer) {
+      window.clearTimeout(wechatLoginTimer);
+      wechatLoginTimer = null;
     }
     var backdrop = byId("wechatLogin");
     if (backdrop) backdrop.hidden = true;
+    // Tell the server nobody is waiting, or the next click would be refused
+    // because the abandoned login still holds the lock.
+    if (wasPolling) wechatLoginRequest("POST", "/admin/api/gateways/wechat/login/cancel").catch(function () {});
   }
 
   function logoutWechat() {
