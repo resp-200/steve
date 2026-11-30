@@ -240,7 +240,7 @@ agent 在本机有 shell 权限，所以默认**只回答扫码的那个号**：
 | 环节 | 行为 |
 | --- | --- |
 | 一个用户 | 一条事件流，id = `sha256("wechat:"+user_id)` 前 12 位，历史累积、重启可续 |
-| 去重 | 按 `message_id`（ClawBot 是 at-least-once 语义，重复投递不重复跑） |
+| 去重 | 按消息 id（`message_id`，不行再试 `msg_id` / `new_msg_id` / `server_msg_id` / `seq` / `client_msg_id`；都没有就按 `(发送人, create_time)` 生成）。ClawBot 是 at-least-once 语义，重复投递不重复跑；**id 读空时绝不去重**，否则空串会把之后每条消息都当成重复 |
 | 回复 | 必须带原消息的 `context_token`（协议不允许主动推送）；纯文本，不带卡片 |
 | 场景 | `scene: "wechat"` 的提示词变体：手机聊天窗口、一句话能说清就别写三段 |
 | 正在输入 | 先 `getconfig` 取 `typing_ticket`（按用户缓存），再 `sendtyping` 开关；失败只记日志 |

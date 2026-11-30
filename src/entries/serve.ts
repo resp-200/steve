@@ -763,11 +763,17 @@ async function main(): Promise<void> {
 				void wechatClient?.sendText({ to: event.userId, contextToken: event.contextToken, text: "这个机器人只服务它的主人。" });
 				return;
 			}
-			if (seenWechatMessages.has(event.messageId)) {
+			// Never dedupe on an empty key: "" would match every message that also
+			// failed to carry an id, silently dropping all but the first. The parser
+			// already substitutes one, so this is the belt to that braces.
+			if (event.messageId === "") {
+				log(`wechat: message from ${event.userId} carried no id; delivering without dedupe`);
+			} else if (seenWechatMessages.has(event.messageId)) {
 				log(`wechat: duplicate message ${event.messageId} ignored`);
 				return;
+			} else {
+				seenWechatMessages.add(event.messageId);
 			}
-			seenWechatMessages.add(event.messageId);
 			if (seenWechatMessages.size > 1_000) {
 				const oldest = seenWechatMessages.values().next().value;
 				if (oldest !== undefined) seenWechatMessages.delete(oldest);

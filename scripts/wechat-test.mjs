@@ -52,6 +52,38 @@ function wire() {
 			{ message_id: "m6", from_user_id: "bot@im.bot", context_token: "ctx", message_type: 1, item_list: [{ type: 1, text_item: { text: "镜像" } }] },
 		],
 	});
+	// 实测的 ClawBot 载荷里没有 `message_id`：那时 id 读成空串，空串进了调用方的
+	// 去重集合，于是之后**每一条**消息都被当成那一条的重复投递。这里钉住两件事：
+	// 能认的 id 字段都认，认不出来时也必须给出一个不会互相碰撞的 key。
+	const noId = readUpdates({
+		msgs: [
+			{ from_user_id: "wxid_a", context_token: "ctx", message_type: 1, create_time: 1700000000, item_list: [{ type: 1, text_item: { text: "第一条" } }] },
+			{ from_user_id: "wxid_a", context_token: "ctx", message_type: 1, create_time: 1700000001, item_list: [{ type: 1, text_item: { text: "第二条" } }] },
+			{ from_user_id: "wxid_a", context_token: "ctx", message_type: 1, create_time: 1700000002, item_list: [{ type: 1, text_item: { text: "第三条" } }] },
+		],
+	}).events.filter((event) => event.kind === "message");
+	check("没有 message_id 时也不会退化成空串", noId.every((event) => event.messageId !== ""), JSON.stringify(noId.map((event) => event.messageId)));
+	check("没有 message_id 时每条消息的 key 互不相同", new Set(noId.map((event) => event.messageId)).size === noId.length, JSON.stringify(noId.map((event) => event.messageId)));
+	check("没有 message_id 时三条消息都被交付（不会被当成重复）", noId.length === 3, String(noId.length));
+
+	const alternateIds = readUpdates({
+		msgs: [
+			{ msg_id: "alt-1", from_user_id: "wxid_a", context_token: "ctx", message_type: 1, item_list: [{ type: 1, text_item: { text: "a" } }] },
+			{ new_msg_id: "alt-2", from_user_id: "wxid_a", context_token: "ctx", message_type: 1, item_list: [{ type: 1, text_item: { text: "b" } }] },
+			{ seq: 77, from_user_id: "wxid_a", context_token: "ctx", message_type: 1, item_list: [{ type: 1, text_item: { text: "c" } }] },
+		],
+	}).events.filter((event) => event.kind === "message");
+	check("id 在 msg_id / new_msg_id / seq 字段上时也能认出来", alternateIds.map((event) => event.messageId).join(",") === "alt-1,alt-2,77", JSON.stringify(alternateIds.map((event) => event.messageId)));
+
+	// 同一条消息重投时 key 必须稳定，否则去重就失效了。
+	const twice = readUpdates({
+		msgs: [{ from_user_id: "wxid_a", context_token: "ctx", message_type: 1, create_time: 1700000005, item_list: [{ type: 1, text_item: { text: "重投" } }] }],
+	}).events.find((event) => event.kind === "message");
+	const twiceAgain = readUpdates({
+		msgs: [{ from_user_id: "wxid_a", context_token: "ctx", message_type: 1, create_time: 1700000005, item_list: [{ type: 1, text_item: { text: "重投" } }] }],
+	}).events.find((event) => event.kind === "message");
+	check("同一个无 id 消息两次解析得到同一个 key（重投仍被去掉）", twice.messageId === twiceAgain.messageId, `${twice.messageId} vs ${twiceAgain.messageId}`);
+
 	check("bot's own messages are dropped", !parsed.events.some((event) => event.kind === "message" && event.messageId === "m2"));
 	check("mirror messages from @im.bot are dropped", !parsed.events.some((event) => "messageId" in event && event.messageId === "m6"));
 	check("a text message becomes a message event", parsed.events.some((event) => event.kind === "message" && event.text === "在吗" && event.userId === "wxid_a"));
