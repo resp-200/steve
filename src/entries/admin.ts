@@ -53,6 +53,7 @@ import type { StreamLog } from "../features/stream-log.js";
 import { isValidTimezone, parseCron } from "../features/trigger-schedule.js";
 import type { RunWorker } from "../features/worker.js";
 import type { SearchSettingsApi } from "../extensions/settings.js";
+import { publicState, type PublicModelConfigState } from "../features/live-config.js";
 import { resolveApi, steveHomeDir } from "../model/config.js";
 import { applyHeaders, hostOf, providerHeaders } from "../model/request-headers.js";
 import { VERSION } from "../model/version.js";
@@ -69,6 +70,13 @@ export interface AdminDeps {
 	logger: LeveledLogger;
 	/** Called after the response for POST /admin/api/system/restart has flushed. */
 	restart: () => void;
+	/**
+	 * The model configuration in effect right now ("nothing configured yet" is a
+	 * state, not an error). The server entry re-reads the files on every call, so
+	 * the page and the next turn never disagree — which is what makes saving or
+	 * activating a provider take effect without a restart.
+	 */
+	configState: () => Promise<PublicModelConfigState>;
 	/**
 	 * Web search settings, handed over by the plugin that owns the capability.
 	 * Absent when that plugin failed to load, in which case the console says so
@@ -468,6 +476,10 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					feishu: { configured: feishu.configured, apiBase: feishu.apiBase },
 					activeProvider: provider?.name ?? null,
 					providerCount: config.providers.length,
+					// What the next message would actually use. `source: "none"` is the
+					// fresh-machine state: the service runs, the console works, and the
+					// page says what to do about it.
+					configState: await deps.configState(),
 					logLevel: config.logLevel,
 					logDir: config.logDir ?? deps.logger.dir ?? "",
 					persona: config.persona ?? "",
@@ -611,7 +623,10 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					// What would actually be sent: placeholders expanded with a sample id,
 					// so "did my ${sessionId} survive the save" is answered on the spot.
 					sentHeaders: sentHeadersFor(provider),
-					restartRequired: true,
+					// A saved provider is read again on the next turn, so a restart is not
+					// what makes it take effect — only activating it (if it is not) does.
+					restartRequired: false,
+					configState: await deps.configState(),
 				});
 			},
 		},
@@ -649,7 +664,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				};
 				await writeAdminConfig(next);
 				logger.info(`[admin] deleted provider ${id}`);
-				exchange.json(200, { ok: true, restartRequired: true });
+				exchange.json(200, { ok: true, restartRequired: false, configState: await deps.configState() });
 			},
 		},
 		{
@@ -672,7 +687,8 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				}
 				await writeAdminConfig({ ...config, activeProviderId: id });
 				logger.info(`[admin] activated provider ${id}`);
-				exchange.json(200, { ok: true, activeProviderId: id, restartRequired: true });
+				// The switch is live: the next turn resolves the config again.
+				exchange.json(200, { ok: true, activeProviderId: id, restartRequired: false, configState: await deps.configState() });
 			},
 		},
 		{

@@ -15,7 +15,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { createApprovalGate } from "../features/approval.js";
-import { readAdminConfig, resolveRuntimeConfig } from "../features/admin-config.js";
+import { readAdminConfig } from "../features/admin-config.js";
+import { describeModel, placeholderConfig, publicState, resolveLiveModelConfig, type ModelConfigState, type PublicModelConfigState } from "../features/live-config.js";
 import { assembleAgent } from "../features/agent-assembly.js";
 import type { AgentTool } from "../features/contract.js";
 import { createLogger, defaultLogDir, isLogLevel, type LogLevel } from "../features/logging.js";
@@ -387,17 +388,73 @@ async function main(): Promise<void> {
 	}
 
 	// A provider saved from the console wins over `~/.steve/.env`; without one the
-	// environment keeps driving the model exactly as before (and a first run can
-	// start from the console alone, with no `.env` yet). The console's persona
+	// environment keeps driving the model exactly as before. The console's persona
 	// rides along, so every entry point layers the same user instructions.
-	const config = resolveRuntimeConfig(loadConfig, adminConfig, (message) => logger.warn(message));
+	//
+	// Nothing here may throw: a machine with no key is exactly the machine that has
+	// to be able to open the console and fix it. `modelState` is the "no model yet"
+	// case, and every turn re-resolves the config (`liveConfig`) so a provider saved
+	// in the console applies to the next message, not the next restart.
+	const { admin: bootAdmin, state: bootModel } = await resolveLiveModelConfig({
+		admin: adminConfig,
+		logger: (message) => logger.warn(message),
+	});
+	let liveConfig: AppConfig | undefined = bootModel.config;
+	let liveModel = bootModel;
+
+	/**
+	 * What the next turn uses. Re-read per turn rather than cached: the console can
+	 * change the provider at any moment, and the whole point of the feature is that
+	 * the change lands on the next message.
+	 */
+	const refreshModel = async (): Promise<AppConfig | undefined> => {
+		try {
+			const resolved = await resolveLiveModelConfig({ logger: (message) => logger.warn(message) });
+			liveModel = resolved.state;
+			liveConfig = resolved.state.config;
+		} catch (error) {
+			// Read errors were already the "no model" state inside the resolver; this
+			// is the belt-and-braces path so a turn never dies on a config read.
+			logger.warn(`could not resolve the model config: ${error instanceof Error ? error.message : String(error)}`);
+			liveConfig = undefined;
+		}
+		return liveConfig;
+	};
+
+	/**
+	 * What the console shows about the model, read fresh on every request so the
+	 * page never reports a provider the next message would not use. Never throws:
+	 * the console has to stay usable precisely when the config is broken.
+	 */
+	const configState = async (): Promise<PublicModelConfigState> => {
+		try {
+			const resolved = await resolveLiveModelConfig({ logger: log });
+			liveModel = resolved.state;
+			liveConfig = resolved.state.config;
+			return publicState(resolved.state);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			return { source: "none", reason, providerCount: liveModel.providerCount };
+		}
+	};
+
+	/**
+	 * The config that is in effect right now. Boot needs one to describe the
+	 * environment and the plugins; when there is none, this is a neutral stand-in
+	 * that never reaches a provider (turns are refused in `worker.ts` before a
+	 * request is built), so nothing downstream has to special-case it.
+	 */
+	const config: AppConfig = liveConfig ?? placeholderConfig();
 	const streamsDir = parsed.streamsDir !== undefined ? resolve(parsed.streamsDir) : join(steveHomeDir(), "streams");
 	mkdirSync(streamsDir, { recursive: true });
 
 	const workspace = workspacePolicy({ cwd, access: parsed.access });
-	const extensions = await loadExtensions({ cwd, mode: "cli", workspace, model: modelInfo(config), log });
+	// Plugins branch on `supportsImages`, so they get the model that is in effect,
+	// and a placeholder (never "an image-capable model") while nothing is configured.
+	const extensions = await loadExtensions({ cwd, mode: "cli", workspace, model: describeModel(liveModel), log });
 	const assembly = assembleAgent({
 		config,
+		liveConfig: () => liveConfig,
 		tools: extensions.tools.map((tool) => ({
 			...tool,
 			label: tool.label ?? tool.name,
@@ -418,7 +475,7 @@ async function main(): Promise<void> {
 		return snapshotEnvironment({
 			cwd,
 			workspace,
-			model: modelInfo(config),
+			model: modelInfo(liveConfig ?? config),
 			tools: assembly.tools.map((tool) => ({
 				name: tool.name,
 				permissionRequired: requires.has(tool.name),
@@ -433,7 +490,10 @@ async function main(): Promise<void> {
 
 	const log2 = createStreamLog({ dir: streamsDir, logger: log });
 	const worker: RunWorker = createRunWorker({
-		config,
+		// Re-read before every run: saving or switching a provider in the console
+		// applies to the next message. `undefined` means "nothing usable yet", and
+		// the run is refused with a message that says where to fix it.
+		config: async () => await refreshModel(),
 		extensions,
 		log: log2,
 		// Pictures live in blobs; folding a transcript has to put them back.
@@ -969,6 +1029,10 @@ async function main(): Promise<void> {
 				worker,
 				logger,
 				restart,
+				// The console's view of the model, read on demand: saving a provider has
+				// to show up immediately, and "nothing configured yet" is a state the
+				// page draws rather than a reason the service could not start.
+				configState,
 				// Taken from the plugin that owns the capability, never imported from it:
 				// the console asks for the setting, the capability decides what it means.
 				search: extensions.adminSettings.get("search"),
@@ -1026,6 +1090,12 @@ async function main(): Promise<void> {
 		routes,
 	});
 	log(`listening on http://${server.host}:${server.port} (streams: ${streamsDir}, watch: ${parsed.watch ? "on" : "off"}, admin: ${parsed.admin ? "on" : "off"})`);
+	// A fresh machine has no key yet. That is a normal first state now, not a
+	// crash — but the log must say where to go, because the person reading it will
+	// otherwise think the service is broken.
+	if (liveModel.config === undefined) {
+		logger.warn(`no model configured yet: the service is running and the console works. Open http://${server.host}:${server.port}/admin → 「模型供应商」, add one and activate it — the next message uses it, no restart needed.`);
+	}
 
 	listenPort = server.port;
 	const releaseService = parsed.writePidFile ? advertiseService(server.port, server.host, log) : () => {};

@@ -93,8 +93,8 @@ export function configContextWindow(config: AdminConfig): number {
  * on purpose: someone who exports it is debugging one machine and does not want
  * a console save to quietly undo it.
  */
-export function envContextWindow(): number | undefined {
-	return coerceContextWindow(process.env.LLM_CONTEXT_WINDOW);
+export function envContextWindow(env: NodeJS.ProcessEnv = process.env): number | undefined {
+	return coerceContextWindow(env.LLM_CONTEXT_WINDOW);
 }
 
 /** The persisted window, tolerant: a hand-edited typo falls back instead of breaking startup. */
@@ -119,8 +119,8 @@ export function configMaxTokens(config: AdminConfig): number {
 }
 
 /** `LLM_MAX_TOKENS`, when the environment sets it; outranks the admin file like the window. */
-export function envMaxTokens(): number | undefined {
-	return coerceContextWindow(process.env.LLM_MAX_TOKENS, undefined, "LLM_MAX_TOKENS");
+export function envMaxTokens(env: NodeJS.ProcessEnv = process.env): number | undefined {
+	return coerceContextWindow(env.LLM_MAX_TOKENS, undefined, "LLM_MAX_TOKENS");
 }
 
 /**
@@ -183,13 +183,13 @@ export function activeProvider(config: AdminConfig): ProviderEntry | undefined {
 const THINKING_OFF = { off: null, minimal: null, low: null, medium: null, high: null, xhigh: null, max: null } as const;
 
 /** Merge the active provider over an environment-derived config. */
-export function applyProvider(base: AppConfig, config: AdminConfig): AppConfig {
+export function applyProvider(base: AppConfig, config: AdminConfig, env: NodeJS.ProcessEnv = process.env): AppConfig {
 	// The window belongs to the agent, not to whichever provider happens to be
 	// active, so it is settled before the early return — otherwise a machine with
 	// no saved provider would keep planning against `LLM_CONTEXT_WINDOW` or the
 	// 128k fallback while the console shows 350k.
-	const window = envContextWindow() ?? configContextWindow(config);
-	const replyTokens = envMaxTokens() ?? configMaxTokens(config);
+	const window = envContextWindow(env) ?? configContextWindow(config);
+	const replyTokens = envMaxTokens(env) ?? configMaxTokens(config);
 	const provider = activeProvider(config);
 	if (provider === undefined) return withContextWindow(base, config);
 	const baseUrl = provider.baseUrl.replace(/\/+$/, "");
@@ -198,7 +198,7 @@ export function applyProvider(base: AppConfig, config: AdminConfig): AppConfig {
 		id: provider.defaultModel,
 		name: `${provider.name} / ${provider.defaultModel}`,
 		baseUrl,
-		api: resolveApi(baseUrl),
+		api: resolveApi(baseUrl, env),
 		reasoning: provider.reasoning,
 		input: provider.images === false ? ["text"] : ["text", "image"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -216,19 +216,19 @@ export function applyProvider(base: AppConfig, config: AdminConfig): AppConfig {
  * The shape mirrors `buildModel()` in `model/config.ts`; keeping it here avoids
  * touching the kernel layer, which is deliberately frozen.
  */
-export function configFromProvider(provider: ProviderEntry, admin?: AdminConfig): AppConfig {
+export function configFromProvider(provider: ProviderEntry, admin?: AdminConfig, env: NodeJS.ProcessEnv = process.env): AppConfig {
 	const baseUrl = provider.baseUrl.replace(/\/+$/, "");
 	const model: AppConfig["model"] = {
 		id: provider.defaultModel,
 		name: `${provider.name} / ${provider.defaultModel}`,
 		provider: "custom",
 		baseUrl,
-		api: resolveApi(baseUrl),
+		api: resolveApi(baseUrl, env),
 		reasoning: provider.reasoning,
 		input: provider.images === false ? ["text"] : ["text", "image"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: envContextWindow() ?? configContextWindow(admin ?? DEFAULT_ADMIN_CONFIG),
-		maxTokens: envMaxTokens() ?? configMaxTokens(admin ?? DEFAULT_ADMIN_CONFIG),
+		contextWindow: envContextWindow(env) ?? configContextWindow(admin ?? DEFAULT_ADMIN_CONFIG),
+		maxTokens: envMaxTokens(env) ?? configMaxTokens(admin ?? DEFAULT_ADMIN_CONFIG),
 		...(provider.reasoning ? {} : { thinkingLevelMap: { ...THINKING_OFF } }),
 	};
 	return { apiKey: provider.apiKey, model, authStyle: "auto", requestHeaders: { provider } };

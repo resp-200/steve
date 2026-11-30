@@ -26,6 +26,14 @@ import { createStreamFn } from "../model/stream.js";
 
 export interface AgentAssemblyOptions {
 	config: AppConfig;
+	/**
+	 * The config in effect *right now*, when the host re-reads it between turns
+	 * (serve reads the console's provider every turn). Long-lived helpers built here
+	 * — the compaction summarizer — call this per request, so they follow the active
+	 * provider instead of the one the process booted with. Omitted by the ACP and
+	 * CLI paths, whose config is fixed for the session.
+	 */
+	liveConfig?: () => AppConfig | undefined;
 	/** Tools the front end provides; they win over plugin tools with the same name. */
 	tools?: AgentTool<any>[];
 	/** Plugins loaded for this session (their tools, hooks and counters). */
@@ -64,6 +72,14 @@ export interface AgentAssembly {
 
 export function assembleAgent(options: AgentAssemblyOptions): AgentAssembly {
 	const extensions = options.extensions;
+	/**
+	 * The config the request actually leaves with. `options.config` is the snapshot
+	 * the assembly was built from (prompt, window, model); `liveConfig` — when the
+	 * host supplies one — is what a *later* request should use, which is how a
+	 * provider saved in the console reaches the compaction summarizer on the next
+	 * turn without a restart.
+	 */
+	const config = (): AppConfig => options.liveConfig?.() ?? options.config;
 	// Spread, don't rebuild: a plugin tool carries its own annotations
 	// (`permission` / `metadata` / `describe`), and rebuilding the object silently
 	// dropped them — which meant plugin tools were never gated and never previewed.
@@ -167,12 +183,16 @@ export function assembleAgent(options: AgentAssemblyOptions): AgentAssembly {
 						// Same provider, key and headers the session itself uses; the stream
 						// function is built here rather than borrowed so assembly stays the
 						// one place that decides how a request leaves this process.
+						// `config()` rather than a captured config: a long-lived assembly may
+						// outlive the provider it was built with (the serve entry re-reads
+						// the console's setting on every turn), and a summary must go to the
+						// provider that is active *now*.
 						summarize: createSummaryStreamer(
 							createStreamFn(
-								() => options.config.apiKey,
+								() => config().apiKey,
 								options.config.authStyle,
 								headerHook,
-								() => options.config.requestHeaders,
+								() => config().requestHeaders,
 							),
 							options.config.model,
 							headerHook,

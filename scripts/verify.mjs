@@ -102,6 +102,7 @@ run("上下文压缩（compaction）", "node", ["scripts/compaction-test.mjs"]);
 run("触发器（trigger）", "node", ["scripts/trigger-test.mjs"]);
 run("常驻服务（serve）", "node", ["scripts/serve-test.mjs"]);
 run("后台服务启停（service）", "node", ["scripts/service-test.mjs"]);
+run("模型配置热更新（live-config）", "node", ["scripts/live-config-test.mjs"]);
 run("飞书机器人（feishu）", "node", ["scripts/feishu-test.mjs"]);
 run("系统提示词（prompt）", "node", ["scripts/prompt-test.mjs"]);
 run("提示词热更新（prompt-hot）", "node", ["scripts/prompt-hot-test.mjs"]);

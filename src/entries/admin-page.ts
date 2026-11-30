@@ -582,6 +582,13 @@ pre.code {
         <span class="spacer"></span>
         <button type="button" class="btn secondary small" id="restartBannerBtn">立即重启</button>
       </div>
+      <div class="banner warn" id="modelBanner" hidden>
+        <span aria-hidden="true">🧩</span>
+        <span id="modelBannerText">还没有可用的模型：服务已经在运行，但发消息会失败。到「模型供应商」里添加并激活一个，下一条消息就会生效，不需要重启。</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn primary small" id="modelBannerBtn">去配置</button>
+        <p class="muted small" id="modelBannerNote" hidden></p>
+      </div>
 
       <!-- 概览 -->
       <section class="view" id="view-overview">
@@ -1525,6 +1532,7 @@ pre.code {
     var overview = state.overview;
     var grid = byId("overviewGrid");
     if (!overview || !grid) return;
+    renderModelBanner(overview.configState);
     var feishu = overview.feishu || {};
     var feishuBadge = feishu.configured === true ? badge("已配置", "ok") : badge("未配置", "muted");
     var watchBadge = overview.watchEnabled ? badge("on", "ok") : badge("off", "muted");
@@ -1538,7 +1546,14 @@ pre.code {
     html += statCard("Node 版本", escapeHtml(display(overview.node)), { mono: true });
     html += statCard("运行时长", '<span id="uptimeValue">' + escapeHtml(uptime) + "</span>", { mono: true, hint: "实时计时，每 5 秒与服务端校准" });
     html += statCard("PID", escapeHtml(display(overview.pid)), { mono: true });
-    html += statCard("当前激活供应商", escapeHtml(display(overview.activeProvider)), { small: true });
+    var modelState = overview.configState || {};
+    var modelValue = modelState.source === "none" || !modelState.source
+      ? badge("未配置", "warn")
+      : escapeHtml(modelState.source === "env" ? ".env 提供" : display(overview.activeProvider));
+    html += statCard("当前模型来源", modelValue, {
+      small: true,
+      hint: modelState.source === "none" ? "服务在运行，但发消息会提示去配置供应商" : "改完即刻生效，不需要重启"
+    });
     html += statCard("供应商数量", escapeHtml(String(providerCount)), { small: true, hint: "已配置的模型供应商" });
     html += statCard("飞书网关", feishuBadge, { small: true });
     html += statCard("Watch", watchBadge, { small: true, hint: "watch.json 触发器" });
@@ -1556,6 +1571,9 @@ pre.code {
       state.providers = data && Array.isArray(data.providers) ? data.providers : [];
       state.activeProviderId = data && data.activeProviderId ? String(data.activeProviderId) : "";
       renderProviders();
+      // The banner lives on the overview data; refresh it so saving a provider
+      // makes it disappear now rather than on the next 5-second poll.
+      pollOverview();
     }).catch(fail);
   }
 
@@ -1934,7 +1952,7 @@ pre.code {
       setBusy(button, false);
       closeProviderForm();
       if (data && data.restartRequired === false) {
-        toast("供应商已保存", "success");
+        toast(data.configState && data.configState.source === "console" ? "供应商已保存，下一条消息就会用上" : "供应商已保存", "success");
       } else {
         toast("供应商已保存，需重启服务生效", "success");
         showRestartBanner();
@@ -1949,7 +1967,7 @@ pre.code {
   function deleteProvider(id) {
     var provider = findProvider(id);
     var name = provider ? String(provider.name || "") : String(id);
-    if (!window.confirm("确定删除供应商「" + name + "」吗？删除后需重启服务生效。")) return;
+    if (!window.confirm("确定删除供应商「" + name + "」吗？删除后立即生效。")) return;
     api("/admin/api/providers/delete", { method: "POST", body: { id: provider ? provider.id : id } }).then(function (data) {
       if (data && data.restartRequired === false) {
         toast("供应商已删除", "success");
@@ -1965,7 +1983,7 @@ pre.code {
     var provider = findProvider(id);
     api("/admin/api/providers/activate", { method: "POST", body: { id: provider ? provider.id : id } }).then(function (data) {
       if (data && data.restartRequired === false) {
-        toast("已切换激活供应商", "success");
+        toast("已切换激活供应商，下一条消息就会用上", "success");
       } else {
         toast("已切换激活供应商，需重启服务生效", "success");
         showRestartBanner();
@@ -2692,6 +2710,28 @@ pre.code {
     if (banner) banner.hidden = false;
   }
 
+  /* 没有可用模型时一直提示：这是新机器第一眼看到的状态，服务没坏，只是还没配。
+     一旦配好（下一条消息就会用上），横幅自己消失，不需要刷新。 */
+  function renderModelBanner(configState) {
+    var banner = byId("modelBanner");
+    if (!banner) return;
+    var missing = !configState || configState.source === "none" || configState.source === undefined;
+    banner.hidden = !missing;
+    if (!missing) return;
+    var text = byId("modelBannerText");
+    if (text && configState && configState.reason) {
+      text.textContent = configState.reason + " 配置好之后，下一条消息就会生效，不需要重启。";
+    }
+    // The banner is the one screen a fresh install lands on, so it also says what
+    // the chat channels will show until a model exists — otherwise "为什么飞书那边
+    // 没回复" has no answer anywhere in the console.
+    var note = byId("modelBannerNote");
+    if (note) {
+      note.hidden = false;
+      note.textContent = "在此之前，飞书 / 微信 / 接口发来的消息会立刻失败，失败原因就是上面这句话。";
+    }
+  }
+
   function hideRestartBanner() {
     var banner = byId("restartBanner");
     if (banner) banner.hidden = true;
@@ -2946,6 +2986,10 @@ pre.code {
     var fileReloadBtn = byId("fileReloadBtn");
     if (fileReloadBtn) fileReloadBtn.addEventListener("click", loadSelectedFile);
 
+    var modelBannerBtn = byId("modelBannerBtn");
+    if (modelBannerBtn) modelBannerBtn.addEventListener("click", function () {
+      location.hash = "#providers";
+    });
     var restartBannerBtn = byId("restartBannerBtn");
     if (restartBannerBtn) restartBannerBtn.addEventListener("click", function () {
       restartService(this);

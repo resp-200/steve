@@ -262,7 +262,10 @@ try {
 			},
 		},
 	});
-	check("新增供应商成功并要求重启", saved.status === 200 && saved.body.restartRequired === true, describe(saved.body));
+	// Saving a provider reaches the running service on the next message, so the
+	// console must be told so — `restartRequired: false` is the contract the page
+	// reads to decide whether to nag about a restart it no longer needs.
+	check("新增供应商成功且不需要重启", saved.status === 200 && saved.body.restartRequired === false, describe(saved.body));
 	check("新增响应不包含明文 apiKey", saved.body.provider.apiKeyMasked !== RAW_KEY && String(saved.body.provider.apiKeyMasked).endsWith("7890"));
 
 	const listed = await request("GET", "/admin/api/providers");
@@ -390,7 +393,7 @@ try {
 	const deletedUnknown = await request("POST", "/admin/api/providers/delete", { body: { id: "nope" } });
 	check("删除未知供应商返回 404", deletedUnknown.status === 404);
 	const deleted = await request("POST", "/admin/api/providers/delete", { body: { id: first.id } });
-	check("删除供应商成功", deleted.status === 200 && deleted.body.restartRequired === true);
+	check("删除供应商成功且不需要重启", deleted.status === 200 && deleted.body.restartRequired === false, describe(deleted.body));
 	const afterDelete = await request("GET", "/admin/api/providers");
 	check("删除后供应商列表为空且无激活项", afterDelete.body.providers.length === 0 && afterDelete.body.activeProviderId === null);
 
@@ -700,7 +703,9 @@ try {
 	extraChildren.push(noEnv.child);
 	const booted = await waitFor(() => (noEnv.stderr.includes("listening on") ? true : undefined), { timeout: 10_000, label: "serve boot without .env" }).catch(() => false);
 	check("没有 .env 时用控制台里的供应商启动", booted === true, noEnv.stderr.slice(-300));
-	check("启动日志说明环境配置不可用", noEnv.stderr.includes("environment config unavailable"), noEnv.stderr.slice(-200));
+	// Without `.env` but with an active provider the service is fully configured, so
+	// there is no warning to print: the env half of the config is simply unused.
+	check("控制台供应商在用时不必再抱怨 .env", !noEnv.stderr.includes("no model configured yet"), noEnv.stderr.slice(-200));
 	await stop(noEnv.child);
 	writeFileSync(envFile, envBackup);
 

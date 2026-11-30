@@ -60,6 +60,7 @@ src/features/approval.ts L3 后台审批闸门：需要授权时追加 approval.
 src/model/request-headers.ts L1 服务商请求头标准：模板展开、host 匹配、会话头 opt-in（被 model/stream 与 features/admin-config 共用）
 src/features/logging.ts  L3 分级日志：级别 + 按小时切分的目录 sink（默认 ~/.steve/logs），支持运行时调级/改目录（管理后台用）
 src/features/admin-config.ts L3 管理后台配置：`~/.steve/admin.json` 读写、供应商 -> AppConfig、`.env` 原子更新、密钥掩码
+src/features/live-config.ts L3 运行时模型配置：每次解析「现在该用哪个模型」，没有可用模型是一种状态而不是异常（热更新靠它）
 src/features/session-store.ts L3 会话存储：JSONL 为准 + 过渡期 `<id>.json` 兼容产物
 src/features/events.ts    L3 事件词表：这以上（协议/入口）只说这套事件
 src/features/permissions.ts L3 权限策略：哪些工具要问人、allow_always 记忆
@@ -127,6 +128,14 @@ npm run build && npm start
 ```
 
 当前 `~/.steve/.env` 指向 Anthropic Messages 格式的网关（`https://your-gateway.example.com/anthropic`），`LLM_API` 未设置时会根据 `LLM_BASE_URL` 自动判定为 `anthropic-messages`。
+
+**没配模型也能先把服务跑起来。** `steve start` / `steve-serve` 不会因为缺 `LLM_API_KEY` 就退出：服务照常监听、控制台照常可访问，日志里一条
+
+```
+[warn] no model configured yet: the service is running and the console works. Open http://127.0.0.1:8892/admin → 「模型供应商」…
+```
+
+发消息会失败并说明缺什么。到控制台的「模型供应商」里加一个、点激活，**下一条消息就会用上，不需要重启**——新机器上装完包的第一步就是这条路径。CLI（`steve`）与 ACP 入口仍然要求启动时就有可用模型：交互式会话没模型无从谈起，而服务有一个控制台可以配。
 
 `npm run mock` 会用自带的离线 mock server（`scripts/mock-server.mjs`）替代真实网关，三种协议都支持，无需 key、不联网：
 
@@ -463,7 +472,7 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 - **重启**：不需要自己写 supervisor。`steve start` 起的服务自带一层看管（退出码 75 → 重新拉起），后台的重启按钮因此在三个平台都一样；没走 `steve start`（比如终端里直接 `steve-serve`）时，按钮会派生一个 `steve-reload restart` 先停后启。细节见 [后台服务](#后台服务steve-start--stop--steve-reload)。
 - **信号**：Windows 上 Ctrl+C 会映射成 `SIGINT`，`steve-serve` 的优雅退出正常；`SIGTERM` 在该平台上不存在，所以 `steve stop` 在 Windows 上走 `taskkill /PID <pid> /T /F`（`src/features/service-runtime.ts` 的 `stopProcess`），进程树一起收，不会留下 MCP server 之类的子进程。
 
-> 所有验证都在 macOS 上跑过（27 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**——首次在 Windows 上跑请先 `npm run verify -- --fast`。
+> 所有验证都在 macOS 上跑过（28 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**——首次在 Windows 上跑请先 `npm run verify -- --fast`。
 
 ## 拓展（插件）
 
@@ -743,9 +752,9 @@ Organization or user `resp-200`、Repository `steve`、Workflow filename `releas
 
 ```bash
 npm version patch --no-git-tag-version   # 只改 version，不建本地 tag
-git commit -am "chore: 0.1.3" && git push
+git commit -am "chore: 0.1.4" && git push
 # 合并进 main 后，.github/workflows/release.yml 自动：
-#   校验类型/构建 → npm run verify:ci（和本地同一套 29 步）→ 版本号不在 npm 上就发布
+#   校验类型/构建 → npm run verify:ci（和本地同一套 30 步）→ 版本号不在 npm 上就发布
 ```
 
 合并进 `main` 但不改版本号时，workflow 走同一条链路但**跳过发布**（`npm view` 查到版本已存在就只验证），
@@ -841,6 +850,7 @@ open test-acp-jsonrpc.html                       # 端点默认 http://127.0.0.1
 | `npm run image:test` | 图片规则 31 项断言：格式白名单（PNG/JPEG/GIF/WebP 通过，HEIC/SVG/空内容/无类型拒绝）、mime 大小写与参数归一、10 MB 上限边界（正好通过、超一字节拒绝、拒绝信息带具体大小）、批量里一张坏就整批拒收并指出第几张、能力声明识别、扩展名映射与 base64 字节计算 |
 | `npm run wechat:test` | 微信 ClawBot 93 项断言：发送体（`msg` 包裹、上下文令牌、消息类型、幂等键、空发送者）；解析（机器人自己的消息与 `@im.bot` 镜像被丢弃、多条 text 拼接、媒体归为不支持并报类型、没有 `context_token` 只忽略不回复、游标只在服务端给新 buf 时推进）；权限（扫码号放行、陌生人拒绝、白名单放行、无主人的旧会话一律拒绝、白名单解析）；机器人 id（消息的 `to_user_id` 从文本与媒体消息里都能取到、不是 `@im.bot` 的收件人不会被当成自己、缺字段时留空、只补空缺不覆盖已记录的值、学到后能落盘读回）；假 iLink 服务端（扫码登录、过期码自动换一张、`bot_type=3`、每次调用都带 `base_info` 与 `X-WECHAT-UIN`、状态轮询是长轮询所以按登录剩余预算等而不会被 15s 超时打断、预算短于轮询下限时立即结束且只取一次码、轮询带 Bearer 与新游标、`-14` 抛 `WechatSessionExpired` 且提示重新登录、网络失败重试而非退出、回复真的走到 `sendmessage` 且每条 `client_id` 不同、typing 票据只取一次）；终端二维码（登录 URL 用低版本符号、三个定位角、时序图案交替、同文本同矩阵、超长增长版本、放不下时拒绝而不是截断、半块渲染行数与字符；PNG data URL 可被 `<img>` 直画、PNG 签名与 1-bit 灰度头、尺寸够扫、四周 4 模块静区、矩阵与编码器逐格一致）；登录文件（缺文件/坏 JSON/无 token 都算未登录、权限 600、snake_case 落盘、登出删文件、序列化往返） |
 | `npm run service:test` | 后台服务 37 项断言：pidfile 路径按端口分开、记录格式往返、裸 pid 兼容、垃圾文件不当服务、`steve start` 退出码/后台确实在应答/重复 start 被拒且不动 pidfile、`status` 的三种结果、`steve-reload restart` 换了 pid 且旧进程消失、后台重启按钮（202 → 新 pid → 服务回来）、`stop` 清 pidfile 并真的停掉、重复 stop、过期 pidfile 被视为未运行并被清掉、`steve restart` 的提示、Windows 上 `stopProcess` 走 taskkill 能收掉进程树 |
+| `npm run live-config:test` | 模型配置热更新 32 项断言：没有任何配置时服务照样启动（控制台可访问、`configState.source=none` 且带原因）、启动日志明确提示去控制台配、没模型时仍能开会话并受理消息（那一轮以 `run.failed` 结束而不是静默成功、事件里没有内部异常名）、保存供应商 `restartRequired=false` 且未激活时仍是 `none`、激活后变成 `console` 并显示供应商名、`/admin/api/overview` 的 `configState` 不含明文 apiKey 也无 `config` 字段、**同一进程内**下一条消息真的拿到 mock 回复（pid 未变）、切换供应商同样立即生效、删掉激活中的供应商后服务仍在且退回 `none`、折腾一圈后控制台仍可访问 |
 | `npm run feishu:test` | 飞书机器人 96 项断言：HTTP 模式下 URL 校验 challenge（正确/错误/缺失 token）、消息回调 3 秒内 ACK、chat 映射到确定性 stream、worker 执行后经 `messages/:id/reply` 回复（tenant token 缓存只换一次）、事件落盘、重复 `event_id` 去重、非文本与 app 消息忽略、回调免 Bearer token、加密回调（AES + `X-Lark-Signature`）；卡片回复（`msg_type: interactive`、标题栏颜色、Markdown 原样下发、发卡后不再补纯文本）；图片消息（关掉图片支持时回「这张图没有发给模型」、`LLM_IMAGES=1` 时图片真的进 provider payload 且 mime/字节数与原图一致、`user.message` 事件带 images、纯图片消息补提示文本、HEIC 回具体原因、下载失败有回复、富文本 post 的文字与图片分别抽出并一起送到 provider、取图走 `messages/{id}/resources/{key}` 且只带一个 `type=image`、超过 2 MiB 按 Range 分块取回、服务端忽略 Range 也能取到、key 不可用时只请求一次、大图的 `user.message` 不被截断且日志里存的是 `blob:<sha256>` 引用、后续消息仍能正常处理）；消息格式（结构化回答走 `msg_type: post` 且正文是 `zh_cn/content` 的 md 元素、标题表格粗体原样交给 Feishu、纯文本回答仍走 `text`、超长回答拆成多条且带 `(1/N)`、结尾不被截断、含代码的卡片按 2.0 结构发送且代码是 `code_block` 元素、老租户拒绝 2.0（200621）时自动降级 1.0 重试））；长连接模式下用本地 WebSocket 假服务验证发现端点凭据、ping/pong、service_id、分片事件重组、`{"code":200}` ack 与 `biz_rt`、消息落流与回复、长连接模式下 HTTP 回调 404、断线后重新发现并重连、重连后继续收事件、错误凭证只尝试一次即停止（fatal）且不影响 HTTP 服务、停止后连接关闭；`--no-feishu` 关闭 |
 | `npm run admin:test` | 管理后台 147 项断言：`/admin` 页面免 token 而 `/admin/api/*` 需 Bearer token、概览（版本/运行时长/激活供应商）、供应商增删改与一键激活（apiKey 掩码、编辑留空保留原值、`admin.json` 持久化、模型选择弹窗调用 `/v1/models`）、网关读取与写回 `~/.steve/.env`（保留未修改字段、保存后立即回显、清空后回显未配置）、模型选择弹窗与规格展示（`/v1/models` 的 `items` 规格解析、页面结构）、定时任务写 `~/.steve/watch.json` 的 cron 触发器与「立即运行」落到后台 run、日志级别热更新与持久化、配置文件的默认掩码/`reveal=1`/白名单外 400、重启接口返回 202 后以退出码 75 退出、重启后 steve-reload 拉起的新进程被清理且端口重新空闲、系统信息报出实际读取的 `admin.json` 路径（配置搬家用）、没有 `.env` 时仅凭控制台里激活的供应商也能启动、微信 ClawBot（三种登录状态、从不回传 token、两步扫码：取码立即返回图片 + 轮询状态 + 取消释放锁、重复发起 409、二维码是服务端编码的 PNG data URL） |
 | `npm run triggers:test` | 触发器与后台审批 46 项断言：predicate 匹配与不匹配、`trigger.fired` + `[watch:name]` 前缀消息与 causeId、watch.armed、去重窗口/每分钟上限/因果深度三道防线（含 `watch.dedupe` 原因）、cron 假时钟到点触发与 stop() 清 timer、睡过槽位不补跑、`~/.steve/watch.json` 合法条目登记与坏条目跳过；fs 真实文件变化与 debounce 合并、stop() 关闭 watcher；webhook 签名校验/拒绝/开放路径/未注册路径；后台审批挂起、allow_once 放行、deny 拒绝、超时按拒绝 |
@@ -906,7 +916,7 @@ steve-serve --no-wechat                           # 不接微信（默认在 ~/.
 
 接口：`GET /health`、`GET/POST /streams`、`GET /streams/:id/events?from=N`（SSE，先回放历史再推增量）、`POST /streams/:id/messages`（立即返回 `runId`）、`POST /streams/:id/cancel`、`POST /streams/:id/approvals`、`POST /hooks/:name`（watch webhook），以及可选的 `POST /feishu/events`（飞书 HTTP 回调；长连接模式不注册）。SSE 默认按 **user 投影**，隐藏思考与原始工具参数/输出，并带 `X-Accel-Buffering: no` 以便反代；token 走 `Authorization: Bearer`。
 
-管理后台在 `GET /admin`：一个内嵌的单文件页面（无前端构建、无新依赖），覆盖**概览**（版本/运行时长/激活供应商/网关状态）、**模型供应商**（增删改 + 一键激活，切换后重启生效）、**网关**（飞书 `FEISHU_*`，其余留架子）、**定时任务**（写 `~/.steve/watch.json` 的 cron 触发器，可立即运行一次）、**系统**（日志级别热更新、日志文件、原始配置文件查看/掩码、重启服务）以及日/夜间主题。接口在 `/admin/api/*`，与其它接口共用 Bearer token（页面本身免 token）。**重启按钮**先回 202 再动手，具体谁去拉起新进程见下一节的「重启」；页面随后每秒轮询 `/admin/api/system`，服务回来了就提示「服务已重启」（60 秒没回来会提示用 `steve status` 去终端确认）。详见 [`doc/admin.md`](doc/admin.md)。
+管理后台在 `GET /admin`：一个内嵌的单文件页面（无前端构建、无新依赖），覆盖**概览**（版本/运行时长/当前模型来源/网关状态）、**模型供应商**（增删改 + 一键激活，**保存和切换都在下一条消息生效，不需要重启**）、**网关**（飞书 `FEISHU_*`，其余留架子）、**定时任务**（写 `~/.steve/watch.json` 的 cron 触发器，可立即运行一次）、**系统**（日志级别热更新、日志文件、原始配置文件查看/掩码、重启服务）以及日/夜间主题。接口在 `/admin/api/*`，与其它接口共用 Bearer token（页面本身免 token）。**重启按钮**先回 202 再动手，具体谁去拉起新进程见下一节的「重启」；页面随后每秒轮询 `/admin/api/system`，服务回来了就提示「服务已重启」（60 秒没回来会提示用 `steve status` 去终端确认）。详见 [`doc/admin.md`](doc/admin.md)。
 
 watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` 开头的输入，常驻进程把它交给 worker 以 `background` 模式执行；后台 run 遇到需要审批的工具会挂起为 `approval.pending`，由 `POST /streams/:id/approvals` 放行，默认 10 分钟超时按拒绝处理。详见 [doc/serve.md](./doc/serve.md)。
 
@@ -1070,6 +1080,7 @@ Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平�
 | `npm run triggers:test` | — | — |
 | `npm run serve:test` | 8903 | 8911 / 8912 |
 | `npm run service:test` | 8907 | 8917 |
+| `npm run live-config:test` | 8962（mock） | 8961（serve） |
 | `npm run feishu:test` | 8943 | 8941（伪飞书 API）/ 8942、8944、8945、8947、8949（serve）/ 8946（假 WebSocket） |
 | `npm run admin:test` | 8951 | 8952（serve）、8953（伪 models API） |
 | `npm run projections:test` | — | — |
