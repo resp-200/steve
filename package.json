@@ -1,6 +1,6 @@
 {
 	"name": "@zhyoung/steve",
-	"version": "0.1.5",
+	"version": "0.1.6",
 	"type": "module",
 	"description": "steve — a minimal streaming chat agent + ACP server built on @earendil-works/pi-agent-core and @earendil-works/pi-ai",
 	"license": "MIT",
@@ -67,6 +67,7 @@
 		"serve:test": "node scripts/serve-test.mjs",
 		"service:test": "node scripts/service-test.mjs",
 		"live-config:test": "node scripts/live-config-test.mjs",
+		"permission:test": "node scripts/permission-test.mjs",
 		"feishu:test": "node scripts/feishu-test.mjs",
 		"admin:test": "node scripts/admin-test.mjs",
 		"projections:test": "node scripts/projection-test.mjs",

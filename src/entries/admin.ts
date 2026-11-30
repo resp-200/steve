@@ -53,6 +53,14 @@ import type { StreamLog } from "../features/stream-log.js";
 import { isValidTimezone, parseCron } from "../features/trigger-schedule.js";
 import type { RunWorker } from "../features/worker.js";
 import type { SearchSettingsApi } from "../extensions/settings.js";
+import {
+	PERMISSION_LEVELS,
+	destructiveRules,
+	normalizeRoots,
+	type PermissionLevel,
+	type PermissionSettings,
+} from "../features/access-policy.js";
+import type { ApprovalChoice, PendingApproval } from "../features/approval-broker.js";
 import { publicState, type PublicModelConfigState } from "../features/live-config.js";
 import { resolveApi, steveHomeDir } from "../model/config.js";
 import { applyHeaders, hostOf, providerHeaders } from "../model/request-headers.js";
@@ -77,6 +85,17 @@ export interface AdminDeps {
 	 * activating a provider take effect without a restart.
 	 */
 	configState: () => Promise<PublicModelConfigState>;
+	/**
+	 * The permission level and directories in force, and the setter the console
+	 * writes through. Live on purpose: raising the level has to land on the next
+	 * tool call, not the next restart.
+	 */
+	permissions: () => Promise<PermissionSettings>;
+	savePermissions: (settings: PermissionSettings) => Promise<PermissionSettings>;
+	/** Requests waiting for an answer, waiting list oldest first. */
+	pendingApprovals: () => PendingApproval[];
+	/** Answers one; false when it is already gone (answered elsewhere or expired). */
+	answerApproval: (id: string, choice: ApprovalChoice) => boolean;
 	/**
 	 * Web search settings, handed over by the plugin that owns the capability.
 	 * Absent when that plugin failed to load, in which case the console says so
@@ -410,6 +429,13 @@ interface WechatLoginState {
 	/** When the whole login (not just this code) stops waiting. */
 	deadline: number;
 }
+
+/** How the console labels each level; kept next to the routes that serve it. */
+const LEVEL_TEXT: Record<PermissionLevel, { name: string; hint: string }> = {
+	readonly: { name: "仅查看", hint: "可以读工作区，改不了任何东西。" },
+	workspace: { name: "工作区内可修改", hint: "工作区内直接读写；工作区外的写操作和命令会发申请，读不受影响。" },
+	full: { name: "完全权限", hint: "不再询问写操作，但会毁灭机器的命令永远拒绝。" },
+};
 
 export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 	const { cwd, logger } = deps;
@@ -1288,6 +1314,102 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					content: reveal ? text(content, 512 * 1024) : maskFileContent(matched, text(content, 512 * 1024)),
 					masked: !reveal,
 				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/permissions`,
+			handle: async (exchange) => {
+				const settings = await deps.permissions();
+				exchange.json(200, {
+					ok: true,
+					level: settings.level,
+					directories: settings.directories,
+					levels: PERMISSION_LEVELS.map((level) => ({ id: level, ...LEVEL_TEXT[level] })),
+					// The page shows exactly what the gate enforces, so "why was this
+					// blocked" never has to be answered from memory.
+					blockedCommands: destructiveRules(),
+					cwd: cwd,
+				});
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/permissions/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const level = asString(body.level);
+				if (!PERMISSION_LEVELS.includes(level as PermissionLevel)) {
+					fail(exchange, 400, `level must be one of ${PERMISSION_LEVELS.join(", ")}`);
+					return;
+				}
+				const rawDirectories = Array.isArray(body.directories) ? body.directories : [];
+				const directories: { path: string; enabled: boolean }[] = [];
+				for (const item of rawDirectories) {
+					const entry = typeof item === "string" ? { path: item, enabled: true } : asObject(item);
+					if (entry === undefined) continue;
+					const path = asString(entry.path);
+					if (path === "") continue;
+					directories.push({ path, enabled: entry.enabled !== false });
+				}
+				const settings: PermissionSettings = { level: level as PermissionLevel, directories };
+				try {
+					await deps.savePermissions(settings);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				const saved = await deps.permissions();
+				logger.info(`[admin] permission level ${saved.level}, ${saved.directories.length} director${saved.directories.length === 1 ? "y" : "ies"}`);
+				exchange.json(200, {
+					ok: true,
+					restartRequired: false,
+					level: saved.level,
+					directories: saved.directories,
+					// The absolute roots the policy will actually use: a relative entry
+					// means something different here than it does in the form.
+					roots: normalizeRoots(saved.directories.filter((entry) => entry.enabled).map((entry) => entry.path)),
+				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/approvals`,
+			handle: (exchange) => {
+				exchange.json(200, { ok: true, pending: deps.pendingApprovals() });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/approvals/answer`,
+			handle: (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const id = asString(body.id);
+				const choice = asString(body.choice);
+				if (choice !== "allow_once" && choice !== "allow_always" && choice !== "deny") {
+					fail(exchange, 400, "choice must be allow_once, allow_always or deny");
+					return;
+				}
+				// False means someone else answered first (another channel, or it timed
+				// out). That is a 404, not a failure: the page just drops the card.
+				if (!deps.answerApproval(id, choice)) {
+					fail(exchange, 404, "no such pending approval");
+					return;
+				}
+				logger.info(`[admin] approval ${id} answered: ${choice}`);
+				exchange.json(200, { ok: true, id, choice });
 			},
 		},
 		{

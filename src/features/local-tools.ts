@@ -32,8 +32,18 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
 };
 
 export interface LocalToolOptions {
-	/** Workspace roots; every path must resolve inside one of them. */
+	/** Workspace roots; a path outside them is where the permission policy decides. */
 	roots: string[];
+	/**
+	 * Whether the front end enforces the roots itself.
+	 *
+	 * Set when the caller runs a permission gate that can allow an outside path
+	 * after asking (the serve entry does, through `access-policy`). Without it the
+	 * tools are the last line of defence and refuse outside paths outright — which
+	 * is right for callers with no approval flow, and is why `createLocalTools`
+	 * stays usable on its own.
+	 */
+	enforceRoots?: boolean;
 	/** Register write_file / edit_file (still gated by permissions). */
 	allowWrite?: boolean;
 	/** Register run_command (still gated by permissions). */
@@ -199,8 +209,10 @@ export function createLocalTools(options: LocalToolOptions): AgentTool<any>[] {
 	 * `/var/...` while the real directory is `/private/var/...`: without this, a
 	 * perfectly legal path under a symlinked temp dir would be refused.
 	 */
+	const enforceRoots = options.enforceRoots ?? true;
 	const resolveInside = (target: string): string => {
 		const path = isAbsolute(target) ? resolve(target) : resolve(base, target);
+		if (!enforceRoots) return path;
 		const canonical = canonicalize(path);
 		const inside = canonicalRoots.some((root) => isInside(root, canonical));
 		if (!inside) {

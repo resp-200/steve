@@ -17,6 +17,7 @@ import type { AppConfig } from "../model/config.js";
 import type { KernelHooks } from "../kernel/agent.js";
 import type { Logger } from "../types.js";
 import { createPermissionGate, type PermissionDecision, type PermissionRequest, type ToolChangePreview } from "./permissions.js";
+import type { PermissionPolicy } from "./access-policy.js";
 import { createToolRegistry, type AnnotatedTool, type ToolRegistry } from "./tool-annotations.js";
 import { firstText } from "./normalize.js";
 import { createContextCompactor, type CompactionResult, type ContextCompactor } from "./compaction-hook.js";
@@ -51,6 +52,13 @@ export interface AgentAssemblyOptions {
 		ask: (request: PermissionRequest) => Promise<PermissionDecision>;
 		/** Fallback preview for tools that do not declare their own `describe`. */
 		describe?: (request: PermissionRequest) => Promise<ToolChangePreview | undefined> | ToolChangePreview | undefined;
+		/**
+		 * What may be touched, re-read per call so a level changed in the console
+		 * applies to the next tool call rather than the next restart.
+		 */
+		policy?: () => PermissionPolicy | Promise<PermissionPolicy>;
+		/** The directory relative paths are resolved against (the session's cwd). */
+		base?: string;
 	};
 	/**
 	 * Context compaction. On by default, sized from the model's own limits
@@ -131,6 +139,9 @@ export function assembleAgent(options: AgentAssemblyOptions): AgentAssembly {
 				requires: () => registry.permissionRequired(),
 				ask: options.permissions.ask,
 				describe: describeChange,
+				...(options.permissions.policy !== undefined ? { policy: options.permissions.policy } : {}),
+				...(options.permissions.base !== undefined ? { base: options.permissions.base } : {}),
+				logger: options.logger,
 			})
 		: undefined;
 

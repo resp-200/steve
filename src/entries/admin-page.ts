@@ -569,6 +569,7 @@ pre.code {
         <a class="nav-item" href="#providers" data-view="providers"><span class="nav-icon" aria-hidden="true">🧠</span><span>模型供应商</span></a>
         <a class="nav-item" href="#gateways" data-view="gateways"><span class="nav-icon" aria-hidden="true">🌉</span><span>网关</span></a>
         <a class="nav-item" href="#search" data-view="search"><span class="nav-icon" aria-hidden="true">🔍</span><span>联网搜索</span></a>
+        <a class="nav-item" href="#permissions" data-view="permissions"><span class="nav-icon" aria-hidden="true">🛡️</span><span>权限与审批</span></a>
         <a class="nav-item" href="#schedules" data-view="schedules"><span class="nav-icon" aria-hidden="true">⏰</span><span>定时任务</span></a>
         <a class="nav-item" href="#system" data-view="system"><span class="nav-icon" aria-hidden="true">⚙️</span><span>系统</span></a>
       </nav>
@@ -604,6 +605,75 @@ pre.code {
         <div class="notice">
           <span aria-hidden="true">📡</span>
           <span>最近事件流：前往 <a href="/streams" target="_blank" rel="noopener">/streams</a> 查看（JSON）。</span>
+        </div>
+      </section>
+
+      <!-- 权限与审批 -->
+      <section class="view" id="view-permissions" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">权限与审批</h1>
+            <p class="page-desc">决定史蒂夫能碰什么：只读、只在工作区里改，还是完全放开。改完立刻生效，不用重启。</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn secondary small" id="permReloadBtn">刷新</button>
+          </div>
+        </div>
+
+        <div class="banner" id="pendingBanner" hidden>
+          <span aria-hidden="true">✋</span>
+          <span>有 <b id="pendingCount">0</b> 个操作在等你确认，超过 10 分钟会自动拒绝。</span>
+        </div>
+
+        <div class="stack">
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">当前等待确认的申请</div>
+                <div class="card-sub">在飞书或微信里回复 1 / 2 / 3 也会落到这里，两边是同一个审批。</div>
+              </div>
+              <span id="pendingBadge" class="badge muted">0</span>
+            </div>
+            <div id="approvalList"><div class="empty">没有等待确认的申请。</div></div>
+          </div>
+
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">权限等级</div>
+                <div class="card-sub">这是给人看的三档，不是沙箱：它靠拒绝工具调用来实现，所以改的是「史蒂夫能做什么」。</div>
+              </div>
+              <span id="permLevelBadge" class="badge muted">加载中</span>
+            </div>
+            <form id="permForm" novalidate>
+              <div class="stack" id="permLevels"></div>
+              <div class="field mt">
+                <div class="label-row">
+                  <label for="permDirInput">可操作目录</label>
+                  <span class="hint">工作区内的读写直接放行；多个目录用每行一个的方式添加。</span>
+                </div>
+                <div class="row">
+                  <input id="permDirInput" type="text" class="mono" placeholder="/path/to/project 或 ~/notes" autocomplete="off">
+                  <button type="button" class="btn secondary" id="permDirAddBtn">添加目录</button>
+                </div>
+                <div id="permDirs" class="mt"></div>
+                <span class="hint" id="permRootsHint"></span>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="permSaveBtn">保存权限设置</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">任何等级都会拒绝的命令</div>
+                <div class="card-sub">「完全权限」保留的最后一道闸：能改文件，不能把机器搞没。命中这些就拒绝，不弹申请。</div>
+              </div>
+            </div>
+            <ul class="plain-list" id="permBlocked"></ul>
+          </div>
         </div>
       </section>
 
@@ -1108,7 +1178,7 @@ pre.code {
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "search", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -1128,6 +1198,11 @@ pre.code {
     pickerSelected: {},
     gateways: null,
     search: null,
+    permissions: null,
+    permissionLevel: "workspace",
+    permissionDirs: [],
+    approvals: [],
+    approvalsTimer: null,
     schedules: [],
     watchFile: "",
     editingScheduleName: "",
@@ -1474,6 +1549,7 @@ pre.code {
     if (state.current === "providers") loadProviders();
     else if (state.current === "gateways") loadGateways();
     else if (state.current === "search") loadSearch();
+    else if (state.current === "permissions") loadPermissions();
     else if (state.current === "schedules") loadSchedules();
     else if (state.current === "system") loadSystem();
     else loadOverview();
@@ -2238,6 +2314,183 @@ pre.code {
 
   /* ---------- 联网搜索 ---------- */
 
+  /* ---------- 权限与审批 ---------- */
+
+  function startApprovalPolling() {
+    stopApprovalPolling();
+    state.approvalsTimer = setInterval(function () {
+      if (state.current !== "permissions" || !state.token) {
+        stopApprovalPolling();
+        return;
+      }
+      loadApprovals();
+    }, 3000);
+  }
+
+  function stopApprovalPolling() {
+    if (state.approvalsTimer) {
+      clearInterval(state.approvalsTimer);
+      state.approvalsTimer = null;
+    }
+  }
+
+  function loadPermissions() {
+    startApprovalPolling();
+    loadApprovals();
+    return api("/admin/api/permissions").then(function (data) {
+      state.permissions = data || {};
+      state.permissionLevel = data && data.level ? String(data.level) : "workspace";
+      state.permissionDirs = Array.isArray(data && data.directories) ? data.directories.slice() : [];
+      renderPermissions();
+    }).catch(fail);
+  }
+
+  function renderPermissions() {
+    var data = state.permissions || {};
+    var levels = Array.isArray(data.levels) ? data.levels : [];
+    var container = byId("permLevels");
+    var badgeElement = byId("permLevelBadge");
+    var current = levels.filter(function (item) { return item.id === state.permissionLevel; })[0];
+    if (badgeElement) {
+      badgeElement.className = "badge " + (state.permissionLevel === "full" ? "warn" : state.permissionLevel === "readonly" ? "muted" : "ok");
+      badgeElement.textContent = current ? current.name : state.permissionLevel;
+    }
+    if (container) {
+      var html = "";
+      for (var index = 0; index < levels.length; index++) {
+        var level = levels[index];
+        var checked = level.id === state.permissionLevel ? " checked" : "";
+        html += '<label class="check perm-level"><input type="radio" name="permLevel" value="' + escapeHtml(level.id) + '"' + checked + '>' +
+          '<span><b>' + escapeHtml(level.name) + '</b><br><span class="muted small">' + escapeHtml(level.hint) + '</span></span></label>';
+      }
+      container.innerHTML = html;
+      container.onchange = function (event) {
+        var target = event.target;
+        if (target && target.name === "permLevel") state.permissionLevel = String(target.value);
+      };
+    }
+    renderPermissionDirs(data.cwd);
+    var blocked = byId("permBlocked");
+    if (blocked) {
+      var rules = Array.isArray(data.blockedCommands) ? data.blockedCommands : [];
+      blocked.innerHTML = rules.map(function (rule) { return "<li>会" + escapeHtml(rule) + "</li>"; }).join("");
+    }
+  }
+
+  function renderPermissionDirs(cwd) {
+    var wrap = byId("permDirs");
+    if (!wrap) return;
+    if (!state.permissionDirs.length) {
+      wrap.innerHTML = '<div class="empty">还没有额外目录。会话所在目录永远可用：<span class="mono">' + escapeHtml(cwd || "") + "</span></div>";
+    } else {
+      wrap.innerHTML = state.permissionDirs.map(function (entry, index) {
+        var enabled = entry.enabled !== false;
+        return '<div class="row perm-dir"><label class="check-inline"><input type="checkbox" data-perm-toggle="' + index + '"' + (enabled ? " checked" : "") + "> " +
+          '<span class="mono">' + escapeHtml(entry.path) + "</span></label>" +
+          '<span class="spacer"></span><button type="button" class="btn ghost small" data-perm-remove="' + index + '">移除</button></div>';
+      }).join("");
+    }
+    var hint = byId("permRootsHint");
+    if (hint && cwd) hint.textContent = "会话目录 " + cwd + " 始终包含在内。";
+  }
+
+  function addPermissionDirectory() {
+    var input = byId("permDirInput");
+    var path = input ? String(input.value || "").trim() : "";
+    if (!path) return;
+    var exists = state.permissionDirs.some(function (entry) { return entry.path === path; });
+    if (!exists) state.permissionDirs.push({ path: path, enabled: true });
+    if (input) input.value = "";
+    renderPermissionDirs(state.permissions && state.permissions.cwd);
+  }
+
+  function onPermissionDirClick(event) {
+    var target = event.target;
+    if (!target || !target.getAttribute) return;
+    var removeIndex = target.getAttribute("data-perm-remove");
+    var toggleIndex = target.getAttribute("data-perm-toggle");
+    if (removeIndex !== null && removeIndex !== undefined) {
+      state.permissionDirs.splice(Number(removeIndex), 1);
+      renderPermissionDirs(state.permissions && state.permissions.cwd);
+    } else if (toggleIndex !== null && toggleIndex !== undefined) {
+      var entry = state.permissionDirs[Number(toggleIndex)];
+      if (entry) {
+        entry.enabled = target.checked !== false;
+        renderPermissionDirs(state.permissions && state.permissions.cwd);
+      }
+    }
+  }
+
+  function savePermissions() {
+    var button = byId("permSaveBtn");
+    if (button) button.disabled = true;
+    api("/admin/api/permissions/save", {
+      method: "POST",
+      body: JSON.stringify({ level: state.permissionLevel, directories: state.permissionDirs })
+    }).then(function (data) {
+      state.permissionLevel = data.level || state.permissionLevel;
+      state.permissionDirs = Array.isArray(data.directories) ? data.directories.slice() : [];
+      renderPermissions();
+      toast("权限设置已保存，下一条消息就会按新权限执行", "success");
+    }).catch(fail).then(function () {
+      if (button) button.disabled = false;
+    });
+  }
+
+  function loadApprovals() {
+    return api("/admin/api/approvals").then(function (data) {
+      state.approvals = data && Array.isArray(data.pending) ? data.pending : [];
+      renderApprovals();
+    }).catch(function () {
+      /* 审批列表读不到不该打断页面其他部分 */
+    });
+  }
+
+  function renderApprovals() {
+    var list = byId("approvalList");
+    var banner = byId("pendingBanner");
+    var count = byId("pendingCount");
+    var badgeElement = byId("pendingBadge");
+    var total = state.approvals.length;
+    if (banner) banner.hidden = total === 0;
+    if (count) count.textContent = String(total);
+    if (badgeElement) {
+      badgeElement.className = "badge " + (total > 0 ? "warn" : "muted");
+      badgeElement.textContent = String(total);
+    }
+    if (!list) return;
+    if (!total) {
+      list.innerHTML = '<div class="empty">没有等待确认的申请。</div>';
+      return;
+    }
+    list.innerHTML = state.approvals.map(function (item) {
+      return '<div class="card card-pad approval-card">' +
+        '<div class="card-title">' + escapeHtml(item.toolName) + "</div>" +
+        '<div class="card-sub mono">' + escapeHtml(item.summary) + "</div>" +
+        '<div class="page-actions">' +
+        '<button type="button" class="btn primary small" data-approve="' + escapeHtml(item.id) + '" data-choice="allow_once">允许这一次</button>' +
+        '<button type="button" class="btn secondary small" data-approve="' + escapeHtml(item.id) + '" data-choice="deny">不允许</button>' +
+        '<button type="button" class="btn ghost small" data-approve="' + escapeHtml(item.id) + '" data-choice="allow_always">允许这类，不再问</button>' +
+        "</div></div>";
+    }).join("");
+  }
+
+  function onApprovalClick(event) {
+    var target = event.target;
+    if (!target || !target.getAttribute) return;
+    var id = target.getAttribute("data-approve");
+    if (!id) return;
+    var choice = target.getAttribute("data-choice");
+    target.disabled = true;
+    api("/admin/api/approvals/answer", {
+      method: "POST",
+      body: JSON.stringify({ id: id, choice: choice })
+    }).then(function () {
+      toast("已处理", "success");
+      return loadApprovals();
+    }).catch(fail);
+  }
+
   function loadSearch() {
     return api("/admin/api/search").then(function (data) {
       state.search = data || {};
@@ -2954,6 +3207,32 @@ pre.code {
     });
     var scheduleRows = byId("scheduleRows");
     if (scheduleRows) scheduleRows.addEventListener("click", onScheduleRowClick);
+
+    var permForm = byId("permForm");
+    if (permForm) permForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      savePermissions();
+    });
+    var permDirAddBtn = byId("permDirAddBtn");
+    if (permDirAddBtn) permDirAddBtn.addEventListener("click", addPermissionDirectory);
+    var permDirInput = byId("permDirInput");
+    if (permDirInput) permDirInput.addEventListener("keydown", function (event) {
+      // Enter adds a directory instead of submitting the whole form: the list is
+      // built up entry by entry, so submitting halfway through loses nothing but
+      // surprises people.
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addPermissionDirectory();
+      }
+    });
+    var permDirs = byId("permDirs");
+    if (permDirs) permDirs.addEventListener("click", onPermissionDirClick);
+    var permReloadBtn = byId("permReloadBtn");
+    if (permReloadBtn) permReloadBtn.addEventListener("click", function () {
+      loadPermissions();
+    });
+    var approvalList = byId("approvalList");
+    if (approvalList) approvalList.addEventListener("click", onApprovalClick);
 
     var logForm = byId("logForm");
     if (logForm) logForm.addEventListener("submit", function (event) {

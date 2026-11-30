@@ -28,7 +28,7 @@ steve-serve --port 8892 --token <你的-token>
   （仅回环地址允许）时接口直接开放。
 - 不想启用后台时加 `--no-admin`。
 
-## 六个板块
+## 七个板块
 
 ### 1. 概览
 
@@ -151,7 +151,27 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 - **不需要重启**：插件在会话启动时解析 provider，所以下一个会话就生效，正在进行的
   会话继续用旧的。
 
-### 5. 定时任务
+### 5. 权限与审批
+
+两件事在同一个页面：**规定 agent 能碰什么**，以及**处理它想问的那些**。
+
+- **等级**三选一，**改完立即生效**（下一次工具调用就按新等级判定，不用重启）：
+  - ① 仅查看：可以读，改不了任何东西（写操作直接拒绝，连问都不问）；
+  - ② 工作区内可修改（默认）：工作区内直接读写；**工作区外的写**会发申请，**工作区外的读**不受影响；
+  - ③ 完全权限：不再询问写操作——但**会毁灭机器的命令永远拒绝**（不是询问，是直接拒绝，
+    连 `--permissions allow` 也绕不过去）。
+- **可操作目录**：列表可增删、可临时停用（停用保留但忽略）。**启动目录永远是工作区的一部分**，
+  不用配置。保存接口返回 `roots`，即策略实际使用的绝对路径。
+- **待审批**：顶部横幅 + 卡片列表，三个按钮——允许 / 不允许 / 允许此类以后不再询问。
+  「此类」按**工具 + 目录**记：允许写一次 `~/notes` 不等于允许以后所有 `run_command`。
+  同一份申请也会推给飞书与微信（已经跟它说过话的会话 / 用户），在那边直接回 `1` / `2` / `3`
+  即可，三处谁先答算谁的。10 分钟没人回答按拒绝处理。页面每 3 秒刷新一次待审批。
+- **被拒命令清单**：页面直接展示 `access-policy.ts` 里那份规则的同一条目，
+  所以「为什么被拦」不用凭记忆回答——展示的就是执行的那份。
+
+对应接口见下面 API 表；文件职责见 [README 权限与审批一节](../README.md#权限与审批)。
+
+### 6. 定时任务
 
 业内常见做法就是把「定时任务」实现为一条 **cron 触发器**：到点向某个流投递一条提示
 词，由运行执行器在后台跑一轮，结果写进该流的事件日志（可被网关或前端消费）。本后台
@@ -164,10 +184,10 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 - 「立即运行」不依赖 cron 调度：直接向目标流提交一次后台 run，返回 `runId`，方便验证
   提示词效果。
 - 删除只移除该 cron 触发器，不影响同文件里的其它 `predicate` / `fs` / `webhook` 条目。
-- 生产建议：目标流固定、模式用 `background`；需要审批的工具在后台 run 中会挂起为
-  `approval.pending`（10 分钟超时），可在流里通过 `POST /streams/:id/approvals` 放行。
+- 生产建议：目标流固定、模式用 `background`；需要审批的工具在后台 run 中会挂起，
+  可在控制台「🛡️ 权限与审批」里处理（也会推到飞书/微信），见第 5 节。
 
-### 6. 系统
+### 7. 系统
 
 - 版本 / Node / PID / 工作目录 / streams 目录。
 - **日志**：级别 `debug|info|warn|error` 与**日志目录**（只接受文件夹路径，留空用默认的
@@ -219,6 +239,10 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | POST | `/admin/api/schedules/delete` | 删除 `{name}` |
 | POST | `/admin/api/schedules/run` | 立即运行 `{name}` → `{runId}` |
 | GET | `/admin/api/system` | 系统信息与配置文件列表 |
+| GET | `/admin/api/permissions` | `{level,directories,levels,blockedCommands,cwd}`：当前等级、目录、三档文案与危险命令清单 |
+| POST | `/admin/api/permissions/save` | `{level,directories:[{path,enabled}]}` → `{ok,restartRequired:false,level,directories,roots}`；**立即生效** |
+| GET | `/admin/api/approvals` | `{ok,pending:[{id,createdAt,toolName,summary,preview,args}]}` |
+| POST | `/admin/api/approvals/answer` | `{id,choice}`，`choice` 为 `allow_once`/`allow_always`/`deny`；已结算返回 404 |
 | POST | `/admin/api/system/save` | `{logLevel?,logDir?,persona?}`；`persona` 传空串即清除 |
 | GET | `/admin/api/files?path=...&reveal=0\|1` | 读取白名单配置文件 |
 | POST | `/admin/api/system/restart` | 重启：回 202 `{ok,restarting}`，随后由看管进程或 `steve-reload` 拉起新进程 |

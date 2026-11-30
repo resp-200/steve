@@ -6,6 +6,8 @@
  * client), which keeps this module free of transport details.
  */
 import type { BeforeToolCallContext, BeforeToolCallResult } from "./contract.js";
+import { dirname } from "node:path";
+import { commandOf, destructiveReason, insideRoots, isWriteTool, pathArgumentOf, resolveToolPath, type PermissionPolicy } from "./access-policy.js";
 
 /** What the user decided about one tool call. */
 export type PermissionDecision = "allow_once" | "allow_always" | "deny" | "cancel";
@@ -47,6 +49,63 @@ export interface PermissionGateOptions {
 	 * `ask` as `request.preview`, so both front ends show the same diff.
 	 */
 	describe?: (request: PermissionRequest) => Promise<ToolChangePreview | undefined> | ToolChangePreview | undefined;
+	/**
+	 * What may be touched. Re-read per call, so raising or lowering the level in
+	 * the console lands on the next tool call.
+	 */
+	policy?: () => PermissionPolicy | Promise<PermissionPolicy>;
+	/** Directory relative paths resolve against. */
+	base?: string;
+	logger?: (message: string) => void;
+}
+
+/**
+ * What the policy says about one call.
+ *
+ * `refusal` is a hard no with a reason the model can read; `ask` escalates to the
+ * permission request even for a tool that did not declare `permission: "ask"` —
+ * a write outside the workspace, which is exactly what the approval flow is for.
+ */
+function classify(
+	policy: PermissionPolicy,
+	toolName: string,
+	args: unknown,
+	base: string,
+): { refusal?: string; ask: boolean; known: boolean } {
+	// `known` says the policy had enough information to decide (a path it could
+	// place), so the caller must not fall back to the tool's own declaration.
+	const command = commandOf(toolName, args);
+	const write = isWriteTool(toolName) || command !== undefined;
+	if (policy.level === "readonly" && write) {
+		return {
+			refusal: "Refused: the permission level is read-only, so nothing may be changed. Ask the user to raise it in the console.",
+			ask: false,
+			known: true,
+		};
+	}
+	if (policy.level === "full") return { ask: false, known: true };
+
+	const target = pathArgumentOf(toolName, args);
+	if (target === undefined) return { ask: false, known: false };
+	const resolved = resolveToolPath(base, target);
+	if (insideRoots(policy.roots, resolved)) return { ask: false, known: true };
+	// Reads outside the workspace are fine (reading is how the model decides
+	// whether it wants to write there); writes are not, and they ask.
+	return { ask: write, known: true };
+}
+
+/**
+ * What "always allow this kind" remembers.
+ *
+ * Not the tool name: a user who allowed one write to `~/notes` has not allowed
+ * every future `run_command`. The key is the tool plus the directory it would
+ * touch, so "same kind of change, same place" is what gets remembered.
+ */
+function requestKey(toolName: string, args: unknown, base: string): string {
+	const target = pathArgumentOf(toolName, args);
+	if (target === undefined) return toolName;
+	const resolved = resolveToolPath(base, target);
+	return `${toolName}:${dirname(resolved)}`;
 }
 
 export type PermissionHook = (context: BeforeToolCallContext, signal?: AbortSignal) => Promise<BeforeToolCallResult | undefined>;
@@ -63,8 +122,44 @@ export function createPermissionGate(options: PermissionGateOptions): Permission
 		new Set(typeof options.requires === "function" ? options.requires() : options.requires);
 
 	return async ({ toolCall, args }) => {
+		// Destructive commands are refused before anything else: not a permission
+		// question, and `--permissions allow` must not be a way around it. A level
+		// called "full" that can still say no to wiping the disk is the point.
+		const command = commandOf(toolCall.name, args);
+		if (command !== undefined) {
+			const reason = destructiveReason(command);
+			if (reason !== undefined) {
+				options.logger?.(`[permission] refused ${toolCall.name}: ${reason}`);
+				return { block: true, reason: `Refused: this command ${reason}. It is blocked at every permission level.` };
+			}
+		}
+
+		// The level decides what happens before the declared-permission question is
+		// even asked: read-only refuses writes outright, and a write outside the
+		// workspace is elevated into a permission request regardless of what the
+		// tool declared (that is the case the chat channels exist to answer).
+		const policy = await options.policy?.();
+		const verdict: { ask: boolean; refusal?: string; known: boolean } =
+			policy === undefined
+				? { ask: false, known: false }
+				: classify(policy, toolCall.name, args, options.base ?? process.cwd());
+		if (verdict.refusal !== undefined) {
+			options.logger?.(`[permission] refused ${toolCall.name}: ${verdict.refusal}`);
+			return { block: true, reason: verdict.refusal };
+		}
+
 		if (options.mode === "allow") return undefined;
-		if (!requiredNames().has(toolCall.name) || alwaysAllowed.has(toolCall.name)) return undefined;
+		const key = requestKey(toolCall.name, args, options.base ?? process.cwd());
+		// `classify` answers for everything the policy can judge: a write inside the
+		// configured directories is allowed even though the tool declares itself as
+		// needing approval — that declaration is the "outside the workspace" case,
+		// and the policy is what decides where the workspace ends. Only calls with
+		// no path to judge (a command, an unknown tool) fall back to the declaration.
+		if (verdict.ask) {
+			if (alwaysAllowed.has(key)) return undefined;
+		} else if (verdict.known || !requiredNames().has(toolCall.name) || alwaysAllowed.has(key)) {
+			return undefined;
+		}
 
 		const request: PermissionRequest = { toolName: toolCall.name, toolCallId: toolCall.id, args };
 		if (options.describe) {
@@ -90,7 +185,10 @@ export function createPermissionGate(options: PermissionGateOptions): Permission
 			case "allow_once":
 				return undefined;
 			case "allow_always":
-				alwaysAllowed.add(toolCall.name);
+				// "允许此类，以后不再询问" is remembered per request shape, not per tool
+				// name: allowing one outside write must not silently allow every later
+				// `rm` the model decides to run.
+				alwaysAllowed.add(key);
 				return undefined;
 			case "cancel":
 				return { block: true, reason: "Permission request was cancelled." };

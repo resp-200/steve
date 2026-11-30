@@ -15,7 +15,17 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { createApprovalGate } from "../features/approval.js";
-import { readAdminConfig } from "../features/admin-config.js";
+import { readAdminConfig, writeAdminConfig } from "../features/admin-config.js";
+import { createApprovalBroker, type ApprovalChoice, type PendingApproval } from "../features/approval-broker.js";
+import {
+	ApprovalRoutes,
+	approvalMessage,
+	createChannelNotifier,
+	parseApprovalReply,
+	type ApprovalChannel,
+} from "../features/approval-channels.js";
+import { DEFAULT_PERMISSION_SETTINGS } from "../features/admin-config.js";
+import { describePolicy, policyFrom, type PermissionPolicy, type PermissionSettings } from "../features/access-policy.js";
 import { describeModel, placeholderConfig, publicState, resolveLiveModelConfig, type ModelConfigState, type PublicModelConfigState } from "../features/live-config.js";
 import { assembleAgent } from "../features/agent-assembly.js";
 import type { AgentTool } from "../features/contract.js";
@@ -448,7 +458,51 @@ async function main(): Promise<void> {
 	const streamsDir = parsed.streamsDir !== undefined ? resolve(parsed.streamsDir) : join(steveHomeDir(), "streams");
 	mkdirSync(streamsDir, { recursive: true });
 
-	const workspace = workspacePolicy({ cwd, access: parsed.access });
+	/**
+	 * The chats this process has heard from, per channel.
+	 *
+	 * A permission request has to reach the person who asked for the work, and the
+	 * only addressable place is a conversation that exists — Feishu needs a chat id
+	 * and WeChat needs a `context_token` from a real message. Both are learned from
+	 * incoming messages, so this is populated by traffic, not by configuration.
+	 */
+	const knownChats = new Map<string, { id: string; at: number }>();
+	const knownWechat = new Map<string, { userId: string; contextToken: string; at: number }>();
+	const approvalRoutes = new ApprovalRoutes();
+	/**
+	 * Denies every request still waiting. Called on shutdown so a run that was
+	 * blocked on an answer fails with "denied" instead of hanging forever.
+	 */
+	const disposeApprovals = (): void => approvals.dispose();
+
+	/**
+	 * Pending permission requests. The console and the chat channels both answer
+	 * through this one broker, so an approval given in Feishu also clears the card
+	 * in the console.
+	 */
+	const approvals = createApprovalBroker({ logger: log });
+	/**
+	 * The permission policy in force. Re-read per tool call rather than captured:
+	 * changing the level in the console has to land on the next call, not the next
+	 * restart — the same reason the model config is re-read.
+	 */
+	const currentPolicy = async (): Promise<PermissionPolicy> => {
+		let settings: PermissionSettings = DEFAULT_PERMISSION_SETTINGS;
+		try {
+			settings = (await readAdminConfig()).permissions ?? DEFAULT_PERMISSION_SETTINGS;
+		} catch {
+			// A broken admin.json must not turn into "no policy": the default is the
+			// middle level, which is the safe reading of "I could not read the file".
+		}
+		return policyFrom(settings, cwd);
+	};
+	// Logged once at boot; every tool call re-reads it.
+	log(`permission policy: ${describePolicy(await currentPolicy())}`);
+
+	// The permission gate below asks before a tool touches a path outside the
+	// workspace, so the tools must not also refuse: the answer would be "no"
+	// before the user ever saw the question.
+	const workspace = { ...workspacePolicy({ cwd, access: parsed.access }), outsideApproved: true };
 	// Plugins branch on `supportsImages`, so they get the model that is in effect,
 	// and a placeholder (never "an image-capable model") while nothing is configured.
 	const extensions = await loadExtensions({ cwd, mode: "cli", workspace, model: describeModel(liveModel), log });
@@ -462,7 +516,15 @@ async function main(): Promise<void> {
 		})),
 		extensions,
 		logger: log,
-		permissions: { mode: "ask", ask: async () => "cancel" as const },
+		permissions: {
+			mode: "ask",
+			// Real approvals: the broker parks the call until the console or a chat
+			// channel answers. Before it existed this was `async () => "cancel"`,
+			// which is why a write "asked for permission" and then just failed.
+			ask: (request) => approvals.ask(request),
+			policy: () => currentPolicy(),
+			base: cwd,
+		},
 	});
 	const projection = DEFAULT_POLICIES[parsed.audience];
 	const projectionHooks: ProjectionHooks = {
@@ -575,8 +637,34 @@ async function main(): Promise<void> {
 		return checkImages(downloaded);
 	};
 
+	/**
+	 * Answers a pending permission request from a chat message.
+	 *
+	 * Returns true when the text was an answer, so the channel knows not to start a
+	 * run with it: "1" means "allow that write", not "please do the number 1".
+	 */
+	const answerFromChat = async (channel: string, key: string, text: string): Promise<boolean> => {
+		const choice = parseApprovalReply(text);
+		if (choice === undefined) return false;
+		const id = approvalRoutes.peek(channel, key);
+		if (id === undefined) return false;
+		if (!approvals.answer({ id, choice })) {
+			// Expired or already answered elsewhere; say so rather than leaving the
+			// reply looking like it did nothing.
+			return true;
+		}
+		approvalRoutes.take(channel, key);
+		log(`[approval] ${id} answered from ${channel} (${choice})`);
+		return true;
+	};
+
 	const replyToFeishu = async (message: FeishuMessage): Promise<void> => {
 		if (feishuClient === undefined) return;
+		knownChats.set(message.chatId, { id: message.chatId, at: Date.now() });
+		if (await answerFromChat("feishu", message.chatId, message.text)) {
+			await feishuClient.replyText(message.messageId, "收到，已按你的选择处理。");
+			return;
+		}
 		const streamId = streamIdForChat(message.chatId);
 		const existing = await log2.read(streamId);
 		if (existing.length === 0) {
@@ -692,6 +780,63 @@ async function main(): Promise<void> {
 	}
 	let wechatRunning = true;
 
+	/**
+	 * Where a permission request is sent: every conversation the bot has heard
+	 * from recently, on every channel that is on.
+	 *
+	 * Not "the chat that started the run": the approval may arrive while the user
+	 * is on another channel, and refusing to ask anywhere is exactly the bug this
+	 * feature exists to fix. Recency keeps it sane after a restart — a chat nobody
+	 * has touched in a day is unlikely to be watching, and the console still has it.
+	 */
+	const CHAT_TTL_MS = 24 * 60 * 60_000;
+	const freshChats = (): { id: string }[] => {
+		const cutoff = Date.now() - CHAT_TTL_MS;
+		return [...knownChats.values()].filter((chat) => chat.at >= cutoff);
+	};
+	const freshWechat = (): { userId: string; contextToken: string }[] => {
+		const cutoff = Date.now() - CHAT_TTL_MS;
+		return [...knownWechat.values()].filter((chat) => chat.at >= cutoff);
+	};
+
+	const approvalChannels: ApprovalChannel[] = [
+		{
+			name: "feishu",
+			notify: async (_approval, text) => {
+				if (feishuClient === undefined) return [];
+				const chats = freshChats();
+				const reached: string[] = [];
+				for (const chat of chats) {
+					try {
+						await feishuClient.sendText(chat.id, text);
+						reached.push(chat.id);
+					} catch (error) {
+						log(`feishu: could not ask in ${chat.id}: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				return reached;
+			},
+		},
+		{
+			name: "wechat",
+			notify: async (_approval, text) => {
+				if (wechatClient === undefined) return [];
+				const users = freshWechat();
+				const reached: string[] = [];
+				for (const user of users) {
+					try {
+						await wechatClient.sendText({ to: user.userId, contextToken: user.contextToken, text });
+						reached.push(user.userId);
+					} catch (error) {
+						log(`wechat: could not ask ${user.userId}: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				return reached;
+			},
+		},
+	];
+	const channelNotifier = createChannelNotifier({ broker: approvals, logger: log, channels: approvalChannels, routes: approvalRoutes });
+
 	const replyToWechat = async (event: WechatEvent): Promise<void> => {
 		if (wechatClient === undefined) return;
 		if (event.kind === "ignored") {
@@ -704,6 +849,13 @@ async function main(): Promise<void> {
 			// who sent a photo would otherwise conclude the bot is broken.
 			log(`wechat: unsupported ${event.label} from ${event.userId}`);
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `暂时只能处理文字消息，这条${event.label}没有处理。` });
+			return;
+		}
+		// ClawBot can only be replied to with the context token of a message that
+		// arrived, so remembering it is what makes an unprompted message possible.
+		knownWechat.set(event.userId, { userId: event.userId, contextToken: event.contextToken, at: Date.now() });
+		if (await answerFromChat("wechat", event.userId, event.text)) {
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已按你的选择处理。" });
 			return;
 		}
 		const streamId = wechatStreamId(event.userId);
@@ -1035,6 +1187,14 @@ async function main(): Promise<void> {
 				worker,
 				logger,
 				restart,
+				permissions: async () => (await readAdminConfig()).permissions ?? DEFAULT_PERMISSION_SETTINGS,
+				savePermissions: async (settings) => {
+					const config = await readAdminConfig();
+					await writeAdminConfig({ ...config, permissions: settings });
+					return settings;
+				},
+				pendingApprovals: () => approvals.pending(),
+				answerApproval: (id, choice) => approvals.answer({ id, choice: choice as ApprovalChoice }),
 				// The console's view of the model, read on demand: saving a provider has
 				// to show up immediately, and "nothing configured yet" is a state the
 				// page draws rather than a reason the service could not start.
@@ -1110,6 +1270,10 @@ async function main(): Promise<void> {
 		if (closing) return;
 		closing = true;
 		log(`shutting down (${reason})`);
+		// Before draining: a run blocked on an approval would otherwise hold the
+		// drain open until the broker's timeout.
+		channelNotifier.stop();
+		disposeApprovals();
 		longConnection?.stop();
 		// The poll only checks this between requests, so it can lag by one long poll
 		// (up to 40s). It is not awaited: a shutdown must not wait on ClawBot.

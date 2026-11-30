@@ -104,7 +104,7 @@ FEISHU_APP_SECRET="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 - 处理文本、图片与富文本（`post`）消息；`@_user_1` 之类的 mention key 会被剥掉；语音 / 文件等其他类型、机器人自己发的消息、未知事件类型只记日志不回复。
 - 按 `event_id` 去重（飞书超时会重投）。
 - 同一 chat 的 stream 串行执行：新消息若顶掉正在跑的 run，旧 run 的回复会带「执行被取消」。
-- 权限仍走 `steve-serve` 的 `--access` 与审批策略：需要审批（permission: ask）的工具在常驻进程里不会弹窗，会被拒绝并写进事件流；只读/只写类工具按 `--access` 放行。
+- 权限：工作区外的写会发申请，**同时推给飞书与微信**（推到最近跟它说过话的会话/用户），在那里直接回 `1` / `2` / `3`，或在控制台「🛡️ 权限与审批」里点按钮，谁先答算谁的；10 分钟无人回答按拒绝。申请被记成「允许此类」后，同一工具 + 同一目录不再问。只读操作与配置过的目录内的写不拦。细节见 README 的权限与审批一节。
 - 回复的是 agent 的最终文本（工具调用过程不推给飞书）。超过 8000 字拆成多条发送，不是截断。
 
 **消息格式**：飞书对同一个 `msg_type` 的渲染规则不一样，选错了用户就会读到源码。
@@ -297,7 +297,7 @@ agent 在本机有 shell 权限，所以默认**只回答扫码的那个号**：
 | --- | --- | --- |
 | CLI | `user`（`--audience full` 可看全部） | 终端 y/n |
 | ACP | `full`（客户端自己渲染） | `session/request_permission` |
-| `steve-serve` | `user`（`--audience full` 可改） | `POST /streams/:id/approvals` |
+| `steve-serve` | `user`（`--audience full` 可改） | 控制台「权限与审批」/ 飞书 / 微信（`POST /admin/api/approvals/answer`） |
 
 ## 限制
 
