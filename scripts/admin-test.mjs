@@ -7,7 +7,7 @@
  * under `$HOME/.steve`) and the restart endpoint is checked by observing the
  * process exit code a supervisor would act on.
  */
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -69,6 +69,20 @@ function start(label, command, args, options) {
 	});
 	void label;
 	return state;
+}
+
+/** PID listening on `port` (via lsof), or undefined. `ps` is unavailable here. */
+async function listeningPid(port) {
+	return new Promise((resolve) => {
+		execFile("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], (error, stdout) => {
+			if (error) {
+				resolve(undefined);
+				return;
+			}
+			const pid = Number.parseInt(String(stdout).trim().split("\n")[0] ?? "", 10);
+			resolve(Number.isFinite(pid) ? pid : undefined);
+		});
+	});
 }
 
 async function stop(child) {
@@ -705,6 +719,26 @@ try {
 	check("重启接口返回 202", restarted.status === 202 && restarted.body.restarting === true);
 	const exited = await waitFor(() => (serve.exited ? true : undefined), { timeout: 6000, label: "restart exit" });
 	check("重启接口让进程以 75 退出（交给 supervisor）", exited && serve.code === 75, `code ${serve.code}`);
+	// No supervisor here, so serve hands the job to a detached `steve-reload restart`,
+	// which stops us and starts a SECOND serve on this port. If that replacement
+	// outlives the test it holds the port, the next run's serve never prints
+	// "listening on" (it dies on EADDRINUSE), and everything after looks unrelated —
+	// that cascade is what made this script fail with "timed out waiting for serve boot".
+	// So: catch it once it is up, then stop it and wait for the port to be free.
+	const replacement = await waitFor(() => listeningPid(SERVE_PORT), { timeout: 15_000, label: "steve-reload to start the replacement" })
+		.catch(() => undefined);
+	if (replacement !== undefined) {
+		try {
+			process.kill(replacement, "SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	}
+	await waitFor(async () => ((await listeningPid(SERVE_PORT)) === undefined ? true : undefined), {
+		timeout: 10_000,
+		label: "the port to be free again",
+	}).catch(() => undefined);
+	check("重启后的新进程已被清理，端口重新空闲", (await listeningPid(SERVE_PORT)) === undefined);
 } catch (error) {
 	check("测试执行未抛异常", false, describe(error));
 } finally {
