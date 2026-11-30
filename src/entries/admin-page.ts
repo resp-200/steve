@@ -2426,7 +2426,7 @@ pre.code {
     if (button) button.disabled = true;
     api("/admin/api/permissions/save", {
       method: "POST",
-      body: JSON.stringify({ level: state.permissionLevel, directories: state.permissionDirs })
+      body: { level: state.permissionLevel, directories: state.permissionDirs }
     }).then(function (data) {
       state.permissionLevel = data.level || state.permissionLevel;
       state.permissionDirs = Array.isArray(data.directories) ? data.directories.slice() : [];
@@ -2484,7 +2484,7 @@ pre.code {
     target.disabled = true;
     api("/admin/api/approvals/answer", {
       method: "POST",
-      body: JSON.stringify({ id: id, choice: choice })
+      body: { id: id, choice: choice }
     }).then(function () {
       toast("已处理", "success");
       return loadApprovals();

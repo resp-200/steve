@@ -229,6 +229,13 @@ try {
 		}
 	}
 	check("页面内联脚本都能编译（语法错误会让页面永远停在「连接中」）", scriptErrors.length === 0, scriptErrors.join("; "));
+
+	// `api()` stringifies `options.body` itself, so handing it a pre-stringified
+	// payload sends a JSON *string* and every POST route answers
+	// "body must be a JSON object". Caught once in the permission page.
+	const pageSource = inlineScripts.join("\n");
+	const doubleStringified = [...pageSource.matchAll(/body:\s*JSON\.stringify\(/g)];
+	check("页面不重复序列化请求体（api() 已经 stringify）", doubleStringified.length === 0, `${doubleStringified.length} 处`);
 	check(
 		"页面内联脚本不含裸转义序列（模板字符串里会被还原成真字符）",
 		inlineScripts.every((source) => !/\\[a-zA-Z]/.test(source.replace(/\\\\/g, ""))),
