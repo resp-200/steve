@@ -12,6 +12,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { resolveApi, steveHomeDir, type AppConfig } from "../model/config.js";
 import type { Logger } from "../types.js";
+import { PERMISSION_LEVELS, type DirectoryChoice, type PermissionLevel, type PermissionSettings } from "./access-policy.js";
 import { isLogLevel, type LogLevel } from "./logging.js";
 import { coerceRequestHeaders, normalizeRequestHeaders } from "./request-headers.js";
 
@@ -66,6 +67,12 @@ export interface AdminConfig {
 	 * Absent = the default; `LLM_MAX_TOKENS` still wins when it is set.
 	 */
 	maxTokens?: number;
+	/**
+	 * What the agent may touch. Absent = {@link DEFAULT_PERMISSION_SETTINGS}, which
+	 * is the level a fresh install should start at: writes inside the project the
+	 * service was started in, and an approval request for anything else.
+	 */
+	permissions?: PermissionSettings;
 }
 
 /**
@@ -129,6 +136,16 @@ export function envMaxTokens(env: NodeJS.ProcessEnv = process.env): number | und
  * can show a default while still writing only what was actually set.
  */
 export const DEFAULT_ADMIN_CONFIG: AdminConfig = { providers: [], logLevel: "info" };
+
+/**
+ * The level a machine that was never configured gets.
+ *
+ * `workspace` rather than `readonly`: an agent that cannot write the project it
+ * was pointed at cannot do the thing it was installed for, and the approval
+ * request is what keeps the surprise out of it. The dangerous commands are
+ * refused at every level regardless (see `access-policy.ts`).
+ */
+export const DEFAULT_PERMISSION_SETTINGS: PermissionSettings = { level: "workspace", directories: [] };
 
 /**
  * Paths are always resolved inside `~/.steve` (or `STEVE_HOME`), never relative
@@ -422,6 +439,7 @@ export async function readAdminConfig(logger?: Logger): Promise<AdminConfig> {
 	const activeId = typeof raw.activeProviderId === "string" && providers.some((provider) => provider.id === raw.activeProviderId) ? raw.activeProviderId : undefined;
 	const contextWindow = coerceContextWindow(raw.contextWindow, logger);
 	const maxTokens = coerceContextWindow(raw.maxTokens, logger, "maxTokens");
+	const permissions = coercePermissions(raw.permissions, logger);
 	return {
 		providers,
 		...(activeId !== undefined ? { activeProviderId: activeId } : {}),
@@ -432,7 +450,42 @@ export async function readAdminConfig(logger?: Logger): Promise<AdminConfig> {
 		// console report "default" instead of claiming the user picked 350000.
 		...(contextWindow !== undefined ? { contextWindow } : {}),
 		...(maxTokens !== undefined ? { maxTokens } : {}),
+		...(permissions !== undefined ? { permissions } : {}),
 	};
+}
+
+/**
+ * Reads the permission block, dropping anything it cannot vouch for.
+ *
+ * A malformed level falls back to the default and is logged rather than refused:
+ * a typo in `admin.json` must not leave the agent with *more* access than the
+ * user asked for, but it also must not stop the service from starting.
+ */
+function coercePermissions(value: unknown, logger?: Logger): PermissionSettings | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		logger?.("[admin] permissions is not an object; using the default level");
+		return undefined;
+	}
+	const raw = value as Record<string, unknown>;
+	const level = PERMISSION_LEVELS.includes(raw.level as PermissionLevel) ? (raw.level as PermissionLevel) : undefined;
+	if (raw.level !== undefined && level === undefined) logger?.(`[admin] unknown permission level ${JSON.stringify(raw.level)}; using the default`);
+	const directories: DirectoryChoice[] = [];
+	if (Array.isArray(raw.directories)) {
+		for (const entry of raw.directories) {
+			if (typeof entry === "string") {
+				const path = entry.trim();
+				if (path !== "") directories.push({ path, enabled: true });
+				continue;
+			}
+			if (entry === null || typeof entry !== "object") continue;
+			const record = entry as Record<string, unknown>;
+			const path = typeof record.path === "string" ? record.path.trim() : "";
+			if (path === "") continue;
+			directories.push({ path, enabled: record.enabled !== false });
+		}
+	}
+	return { level: level ?? DEFAULT_PERMISSION_SETTINGS.level, directories };
 }
 
 async function writeFileAtomic(file: string, content: string): Promise<void> {
@@ -451,6 +504,7 @@ export async function writeAdminConfig(config: AdminConfig): Promise<void> {
 		...(config.persona !== undefined ? { persona: config.persona } : {}),
 		...(config.contextWindow !== undefined ? { contextWindow: config.contextWindow } : {}),
 		...(config.maxTokens !== undefined ? { maxTokens: config.maxTokens } : {}),
+		...(config.permissions !== undefined ? { permissions: config.permissions } : {}),
 	};
 	await writeFileAtomic(adminConfigPath(), `${JSON.stringify(body, null, 2)}\n`);
 }

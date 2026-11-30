@@ -154,8 +154,13 @@ function planToolCall(text) {
 	// Lets the MCP passthrough be exercised end to end (see scripts/mcp-test.mjs).
 	if (/\bmcp-echo\b/i.test(text)) return { name: "mcp__mock__echo", input: { text: "hello from the gateway" } };
 	// A destructive-looking command, so tool_call guards are reachable offline.
+	// The words after "rm -rf" are the target, so "rm -rf / --no-preserve-root"
+	// exercises the guard that refuses anything at every permission level, while
+	// plain "rm -rf /tmp/steve-demo" stays a mere "-r/-f" match for plugins.
 	if (/\brm\b/i.test(text) && /-rf|--recursive/i.test(text)) {
-		return { name: "run_command", input: { command: "rm", args: ["-rf", "/tmp/steve-demo"] } };
+		const target = (text.match(/rm\s+-[a-z]*\s+([\w./~-]+)/i) ?? [])[1] ?? "/tmp/steve-demo";
+		// Trailing punctuation ("rm -rf /") would end up inside the shell string.
+		return { name: "run_command", input: { command: `rm -rf ${target.replace(/[.,;:!?]+$/, "")}` } };
 	}
 	if (/\b(run|exec|execute|ls|shell)\b/i.test(text)) return { name: "run_command", input: { command: "ls" } };
 	// Error path: an out-of-workspace path, so the tool result comes back isError.

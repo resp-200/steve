@@ -54,6 +54,14 @@ export interface WorkspacePolicy {
 	access: WorkspaceAccess;
 	/** Shell command tools should use; defaults to the platform shell. */
 	shell?: ShellCommand;
+	/**
+	 * True when the front end asks the user before an outside path is touched.
+	 *
+	 * The tools then stop refusing outside paths themselves — the approval is the
+	 * permission — and the policy in the front end stays the only place that
+	 * decides. False (the default) keeps the tools as the last line of defence.
+	 */
+	outsideApproved?: boolean;
 }
 
 /** What is known about the model before the runtime exists (plugins may branch on it). */

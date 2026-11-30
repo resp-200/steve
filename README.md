@@ -391,6 +391,57 @@ runtime.subscribe((event) => {
 - **不扫隐藏项**：`glob`/`grep` 跳过 `.` 开头的文件与目录，`.env` 不会意外进上下文（显式 `read_file .env` 仍可读，这是有意的）。
 - **截断**：读文件与命令输出都有字节上限，命令默认 30s 超时。
 
+## 权限与审批
+
+写操作默认会问一句，问的方式取决于**在哪跑**：CLI 打在终端上；ACP 走客户端的 `session/request_permission`；常驻服务（飞书 / 微信 / 后台）走审批中心——这就是以前「申请了权限但收不到申请」的地方，现在三条渠道都会收到。
+
+### 三个等级
+
+在控制台「🛡️ 权限与审批」里选，**改完立即生效**（下一次工具调用就按新等级判定，不用重启）：
+
+| 等级 | 读 | 工作区内写 | 工作区外写 | 危险命令 |
+| --- | --- | --- | --- | --- |
+| ① 仅查看 `readonly` | 允许 | 直接拒绝（不询问） | 直接拒绝 | 拒绝 |
+| ② 工作区内可修改 `workspace`（默认） | 允许 | 允许 | **发申请** | 拒绝 |
+| ③ 完全权限 `full` | 允许 | 允许 | 允许 | **仍然拒绝** |
+
+- **工作区 = 启动目录 ∪ 控制台里配置的目录**。启动目录永远是工作区的一部分——agent 就起在这个项目里，如果连它都要先配置才能读写，那没人会配置对。
+- 「工作区外读」在 ②③ 下不拦：读是模型判断"要不要往那儿写"的前提。
+- ③ 不是"什么都允许"：会毁灭机器的命令在任何等级下都被拒绝，而且不是提问，是**直接拒绝**（`permission` 闸门里这一步在 `mode === "allow"` 之前，`--permissions allow` 也绕不过去）。判据在 `src/features/access-policy.ts` 的 `DESTRUCTIVE_RULES`，控制台会把同一份清单列出来：删根、`--no-preserve-root`、格式化/分区（`mkfs`、`fdisk`、`diskpart`、`format X:`）、往裸设备写（`dd of=/dev/...`、`> /dev/sda`）、删系统目录、fork bomb、`kill -1` / `killall -9`、关机重启、`chmod -R 777 /`、`shred` / `wipefs`、Windows 的 `rd /s C:\`、`cipher /w`。命令先按 `&&` `||` `;` `|` 换行切段再匹配，所以 `grep -r "rm -rf /" docs` 这种**只是提到**的不会被误伤。
+
+### 申请长什么样
+
+工作区外写触发后，请求挂在审批中心（`src/features/approval-broker.ts`），同时推给已经跟它说过话的飞书会话与微信用户（`src/features/approval-channels.ts`），三处任选其一回答：
+
+- **控制台**：「🛡️ 权限与审批」顶部的待审批卡片，三个按钮；
+- **飞书 / 微信**：一条消息带三个编号选项，**直接回复 `1` / `2` / `3`**（也认「允许」「不允许」「以后都允许」）。
+
+| 选项 | 效果 |
+| --- | --- |
+| 允许（`allow_once`） | 只放行这一次 |
+| 不允许（`deny`） | 拒绝，模型收到可读的拒绝原因 |
+| 允许此类以后不再询问（`allow_always`） | 记住「**这个工具** + **这个目录**」：以后同一目录下的同类写入不再问，换个目录还会问 |
+
+「允许此类」按工具+目录记而不是按工具名记：允许写一次 `~/notes` 不该等于允许以后所有 `run_command`。申请 10 分钟没人回答按拒绝处理（`DEFAULT_TIMEOUT_MS`），入口那边收到的是 `deny`，不会一直挂着。
+
+### 不弹窗口的原因
+
+- **配置过的目录里写** — 目录内不算"工作区外"，`classify` 直接给出结论，不会再回落去问工具自己的声明（这是之前「配了目录还是弹窗」的原因）；
+- **`readonly` 档** — 写操作连问都不问，直接拒绝；
+- **危险命令** — 直接拒绝（见上）；
+- **`allow_always` 记过的工具+目录** — 不再问。
+
+### 实现
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/features/access-policy.ts` | 等级、目录、`classify`（这次调用该不该问）、`destructiveReason`（危险命令判据） |
+| `src/features/permissions.ts` | 权限闸门：危险命令 → 策略拒绝 → 等级 → 工具声明 → `allow_always` 缓存 |
+| `src/features/approval-broker.ts` | 待审批队列：挂起 promise、超时拒绝、幂等回答 |
+| `src/features/approval-channels.ts` | 把申请推到飞书/微信，并把回复解析成选项 |
+| `src/entries/admin.ts` / `admin-page.ts` | 控制台 API 与「权限与审批」页面 |
+| `src/entries/serve.ts` | 串起来：读 `admin.json` 建策略、按会话记住渠道、收到回复后 `answer` |
+
 ## 联网：web_search 与 web_fetch
 
 实现同样在功能层，由内置插件 `builtin:web-tools` 注册——入口层不知道 provider、也不知道工具名。一个能力拆成四个文件（同一能力内部互引，`arch:test` 放行）：
@@ -472,7 +523,7 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 - **重启**：不需要自己写 supervisor。`steve start` 起的服务自带一层看管（退出码 75 → 重新拉起），后台的重启按钮因此在三个平台都一样；没走 `steve start`（比如终端里直接 `steve-serve`）时，按钮会派生一个 `steve-reload restart` 先停后启。细节见 [后台服务](#后台服务steve-start--stop--steve-reload)。
 - **信号**：Windows 上 Ctrl+C 会映射成 `SIGINT`，`steve-serve` 的优雅退出正常；`SIGTERM` 在该平台上不存在，所以 `steve stop` 在 Windows 上走 `taskkill /PID <pid> /T /F`（`src/features/service-runtime.ts` 的 `stopProcess`），进程树一起收，不会留下 MCP server 之类的子进程。
 
-> 所有验证都在 macOS 上跑过（28 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**——首次在 Windows 上跑请先 `npm run verify -- --fast`。
+> 所有验证都在 macOS 上跑过（29 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**——首次在 Windows 上跑请先 `npm run verify -- --fast`。
 
 ## 拓展（插件）
 
@@ -851,6 +902,7 @@ open test-acp-jsonrpc.html                       # 端点默认 http://127.0.0.1
 | `npm run wechat:test` | 微信 ClawBot 98 项断言：发送体（`msg` 包裹、上下文令牌、消息类型、幂等键、空发送者）；解析（机器人自己的消息与 `@im.bot` 镜像被丢弃、多条 text 拼接、媒体归为不支持并报类型、没有 `context_token` 只忽略不回复、游标只在服务端给新 buf 时推进、消息 id 缺失时不退化成空串且每条 key 互不相同、id 在 `msg_id`/`new_msg_id`/`seq` 上也能认出、无 id 的同一消息两解析同名可去重）；权限（扫码号放行、陌生人拒绝、白名单放行、无主人的旧会话一律拒绝、白名单解析）；机器人 id（消息的 `to_user_id` 从文本与媒体消息里都能取到、不是 `@im.bot` 的收件人不会被当成自己、缺字段时留空、只补空缺不覆盖已记录的值、学到后能落盘读回）；假 iLink 服务端（扫码登录、过期码自动换一张、`bot_type=3`、每次调用都带 `base_info` 与 `X-WECHAT-UIN`、状态轮询是长轮询所以按登录剩余预算等而不会被 15s 超时打断、预算短于轮询下限时立即结束且只取一次码、轮询带 Bearer 与新游标、`-14` 抛 `WechatSessionExpired` 且提示重新登录、网络失败重试而非退出、回复真的走到 `sendmessage` 且每条 `client_id` 不同、typing 票据只取一次）；终端二维码（登录 URL 用低版本符号、三个定位角、时序图案交替、同文本同矩阵、超长增长版本、放不下时拒绝而不是截断、半块渲染行数与字符；PNG data URL 可被 `<img>` 直画、PNG 签名与 1-bit 灰度头、尺寸够扫、四周 4 模块静区、矩阵与编码器逐格一致）；登录文件（缺文件/坏 JSON/无 token 都算未登录、权限 600、snake_case 落盘、登出删文件、序列化往返） |
 | `npm run service:test` | 后台服务 37 项断言：pidfile 路径按端口分开、记录格式往返、裸 pid 兼容、垃圾文件不当服务、`steve start` 退出码/后台确实在应答/重复 start 被拒且不动 pidfile、`status` 的三种结果、`steve-reload restart` 换了 pid 且旧进程消失、后台重启按钮（202 → 新 pid → 服务回来）、`stop` 清 pidfile 并真的停掉、重复 stop、过期 pidfile 被视为未运行并被清掉、`steve restart` 的提示、Windows 上 `stopProcess` 走 taskkill 能收掉进程树 |
 | `npm run live-config:test` | 模型配置热更新 32 项断言：没有任何配置时服务照样启动（控制台可访问、`configState.source=none` 且带原因）、启动日志明确提示去控制台配、没模型时仍能开会话并受理消息（那一轮以 `run.failed` 结束而不是静默成功、事件里没有内部异常名）、保存供应商 `restartRequired=false` 且未激活时仍是 `none`、激活后变成 `console` 并显示供应商名、`/admin/api/overview` 的 `configState` 不含明文 apiKey 也无 `config` 字段、**同一进程内**下一条消息真的拿到 mock 回复（pid 未变）、切换供应商同样立即生效、删掉激活中的供应商后服务仍在且退回 `none`、折腾一圈后控制台仍可访问 |
+| `npm run permission:test` | 权限与审批 24 项断言：默认等级是「工作区内可修改」、控制台给出启动目录与三档等级文案、危险命令清单可读；工作区外写入生成一条待审批（带工具名与路径、审批前文件不存在、这一轮还没结束）、`allow_once` 后文件真的写出来、处理过的审批不再挂着、重复回答返回 404、`deny` 后文件没写出来、保存目录后返回新的 roots 且配置目录内写入不再询问、`readonly` 档不弹审批直接拒绝；`full` 档下 `rm -rf /` 也不弹审批而是直接拒绝，日志里写明原因 |
 | `npm run feishu:test` | 飞书机器人 96 项断言：HTTP 模式下 URL 校验 challenge（正确/错误/缺失 token）、消息回调 3 秒内 ACK、chat 映射到确定性 stream、worker 执行后经 `messages/:id/reply` 回复（tenant token 缓存只换一次）、事件落盘、重复 `event_id` 去重、非文本与 app 消息忽略、回调免 Bearer token、加密回调（AES + `X-Lark-Signature`）；卡片回复（`msg_type: interactive`、标题栏颜色、Markdown 原样下发、发卡后不再补纯文本）；图片消息（关掉图片支持时回「这张图没有发给模型」、`LLM_IMAGES=1` 时图片真的进 provider payload 且 mime/字节数与原图一致、`user.message` 事件带 images、纯图片消息补提示文本、HEIC 回具体原因、下载失败有回复、富文本 post 的文字与图片分别抽出并一起送到 provider、取图走 `messages/{id}/resources/{key}` 且只带一个 `type=image`、超过 2 MiB 按 Range 分块取回、服务端忽略 Range 也能取到、key 不可用时只请求一次、大图的 `user.message` 不被截断且日志里存的是 `blob:<sha256>` 引用、后续消息仍能正常处理）；消息格式（结构化回答走 `msg_type: post` 且正文是 `zh_cn/content` 的 md 元素、标题表格粗体原样交给 Feishu、纯文本回答仍走 `text`、超长回答拆成多条且带 `(1/N)`、结尾不被截断、含代码的卡片按 2.0 结构发送且代码是 `code_block` 元素、老租户拒绝 2.0（200621）时自动降级 1.0 重试））；长连接模式下用本地 WebSocket 假服务验证发现端点凭据、ping/pong、service_id、分片事件重组、`{"code":200}` ack 与 `biz_rt`、消息落流与回复、长连接模式下 HTTP 回调 404、断线后重新发现并重连、重连后继续收事件、错误凭证只尝试一次即停止（fatal）且不影响 HTTP 服务、停止后连接关闭；`--no-feishu` 关闭 |
 | `npm run admin:test` | 管理后台 147 项断言：`/admin` 页面免 token 而 `/admin/api/*` 需 Bearer token、概览（版本/运行时长/激活供应商）、供应商增删改与一键激活（apiKey 掩码、编辑留空保留原值、`admin.json` 持久化、模型选择弹窗调用 `/v1/models`）、网关读取与写回 `~/.steve/.env`（保留未修改字段、保存后立即回显、清空后回显未配置）、模型选择弹窗与规格展示（`/v1/models` 的 `items` 规格解析、页面结构）、定时任务写 `~/.steve/watch.json` 的 cron 触发器与「立即运行」落到后台 run、日志级别热更新与持久化、配置文件的默认掩码/`reveal=1`/白名单外 400、重启接口返回 202 后以退出码 75 退出、重启后 steve-reload 拉起的新进程被清理且端口重新空闲、系统信息报出实际读取的 `admin.json` 路径（配置搬家用）、没有 `.env` 时仅凭控制台里激活的供应商也能启动、微信 ClawBot（三种登录状态、从不回传 token、两步扫码：取码立即返回图片 + 轮询状态 + 取消释放锁、重复发起 409、二维码是服务端编码的 PNG data URL） |
 | `npm run triggers:test` | 触发器与后台审批 46 项断言：predicate 匹配与不匹配、`trigger.fired` + `[watch:name]` 前缀消息与 causeId、watch.armed、去重窗口/每分钟上限/因果深度三道防线（含 `watch.dedupe` 原因）、cron 假时钟到点触发与 stop() 清 timer、睡过槽位不补跑、`~/.steve/watch.json` 合法条目登记与坏条目跳过；fs 真实文件变化与 debounce 合并、stop() 关闭 watcher；webhook 签名校验/拒绝/开放路径/未注册路径；后台审批挂起、allow_once 放行、deny 拒绝、超时按拒绝 |
@@ -1057,6 +1109,7 @@ Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平�
 - **安全边界在核心，插件只能加约束**：路径收敛（软链解析 + 大小写按平台）、隐藏项跳过、读文件与命令输出截断、命令超时——这些不可被插件放宽。
 - 审批要给出**将要发生什么**：`describe` 返回 diff 预览，CLI 打彩色 diff，ACP 塞进 `session/request_permission` 的 `toolCall.content`。
 - MCP 工具一律先问权限（它们能做的事和 server 一样多）。
+- 审批之外还有一层**不需要人类同意的拒绝**：毁灭性系统命令（删根、格式化、写裸设备、关机…）在任何权限等级下都被拒绝，包括「完全权限」和 `--permissions allow`。判据集中在 `features/access-policy.ts` 的 `DESTRUCTIVE_RULES`，控制台展示的就是它执行的那份清单，见「权限与审批」一节。
 
 ### 7. 测试
 
@@ -1081,6 +1134,7 @@ Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平�
 | `npm run serve:test` | 8903 | 8911 / 8912 |
 | `npm run service:test` | 8907 | 8917 |
 | `npm run live-config:test` | 8962（mock） | 8961（serve） |
+| `npm run permission:test` | 8972（mock） | 8971、8973（两个 serve，分别测 workspace 与 full） |
 | `npm run feishu:test` | 8943 | 8941（伪飞书 API）/ 8942、8944、8945、8947、8949（serve）/ 8946（假 WebSocket） |
 | `npm run admin:test` | 8951 | 8952（serve）、8953（伪 models API） |
 | `npm run projections:test` | — | — |

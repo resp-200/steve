@@ -28,7 +28,7 @@ import type { ExtensionAPI, PluginTool, WorkspaceAccess } from "../api.js";
 const LEVEL: Record<WorkspaceAccess, number> = { none: 0, read: 1, write: 2, exec: 3 };
 
 export function localTools(pi: ExtensionAPI): void {
-	const { access, roots, shell } = pi.ctx.workspace;
+	const { access, roots, shell, outsideApproved } = pi.ctx.workspace;
 	if (LEVEL[access] === 0 || roots.length === 0) return;
 
 	for (const tool of createLocalTools({
@@ -36,6 +36,9 @@ export function localTools(pi: ExtensionAPI): void {
 		allowWrite: LEVEL[access] >= LEVEL.write,
 		allowExec: LEVEL[access] >= LEVEL.exec,
 		supportsImages: pi.ctx.session.model.supportsImages,
+		// When the front end can ask before touching an outside path, it owns that
+		// decision; refusing here as well would answer "no" before the user is asked.
+		enforceRoots: outsideApproved !== true,
 		...(shell ? { shell } : {}),
 	})) {
 		// The tool already carries its annotations (permission / metadata / describe);
