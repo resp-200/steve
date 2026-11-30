@@ -438,13 +438,14 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 
 ## 跨平台
 
-核心逻辑不依赖平台：零原生模块、路径全走 `node:path`（glob/grep 匹配时统一成 `/`）、`clean` 脚本用 `node -e` 而不是 `rm -rf`、临时目录走 `os.tmpdir()`、MCP 分帧对 CRLF 容错。
+核心逻辑不依赖平台：零原生模块、路径全走 `node:path`（glob/grep 匹配时统一成 `/`，但喂给 `fs.watch`/`statSync` 的目录一律换回原生分隔符）、`clean` 脚本用 `node -e` 而不是 `rm -rf`、临时目录走 `os.tmpdir()`、MCP 分帧对 CRLF 容错、`%COMSPEC%`/`PATHEXT`/`taskkill /T` 这些 Windows 语义已按平台分支。
 
 | 能力 | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | CLI / ACP / 插件 / MCP / 会话持久化 | ✅ | ✅（已实测） | ⚠️ 已按平台语义分支，未在真机验证 |
 | `read_file` / `glob` / `grep` / `write_file` / `edit_file` | ✅ | ✅ | ⚠️ 路径收敛按大小写不敏感比较 |
 | `run_command` | `$SHELL -lc` | `$SHELL -lc` | `%COMSPEC% /d /s /c`（默认 `cmd.exe`） |
+| MCP server 子进程 | 进程组 | 进程组 | `taskkill /T /F` 连孙进程一起收 |
 | `npm run acp:ui-test` | ✅（需 chrome/chromium） | ✅（Chrome / Chromium / Edge） | ⚠️ 已加 `Program Files` 候选，或设 `CHROME_PATH` |
 
 已知差异与应对：
@@ -453,9 +454,11 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 - **路径大小写**：Windows 与默认的 macOS 文件系统不区分大小写，路径收敛会先 `toLowerCase()` 再比；Linux 保持敏感，边界不放宽。
 - **环境变量前缀写法**：文档里的 `LLM_API_KEY=mock npm run dev` 是 POSIX 语法；PowerShell 用 `$env:LLM_API_KEY="mock"; npm run dev`。
 - **隐藏项**：`glob`/`grep` 靠 `.` 前缀跳过隐藏文件，Windows 的"隐藏"属性不生效（安全边界仍由路径收敛保证）。
-- **测试脚本**收尾用 `SIGTERM`，Windows 上只杀直接子进程，偶发残留进程属测试噪音。
+- **测试脚本**：收尾在 Windows 上走 `taskkill /T`（`SIGTERM` 在 Windows 上没有可发送的对应物），`npm run verify` 里的 `npm` 会换成 `npm.cmd` 并套一层 shell，`HOME` 与 `STEVE_HOME` 都指向临时目录（Windows 上 `os.homedir()` 读 `USERPROFILE`）。
+- **重启**：管理后台的重启按钮靠「以退出码 75 退出、交给 supervisor 拉起」。Windows 没有 systemd，自己用一个循环包一层即可（`:loop` / 启动 / `if errorlevel 75 goto loop`），或直接手动重启。
+- **信号**：Windows 上 Ctrl+C 会映射成 `SIGINT`，`steve-serve` 的优雅退出正常；`SIGTERM` 在该平台上不存在，所以不要指望 `kill` 走优雅路径。
 
-> 所有验证都在 macOS 上跑过（含 4 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**。
+> 所有验证都在 macOS 上跑过（25 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**——首次在 Windows 上跑请先 `npm run verify -- --fast`。
 
 ## 拓展（插件）
 
@@ -1076,6 +1079,6 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | 5c | ~~CLI 会话持久化 + 显式续期~~ | 已完成：每次运行新 id、退出打印 `steve --resume <id>`、`--resume` 恢复；与 ACP 共用 `sessionRecord()` 与同一份 store | ✅ 已做 |
 | 5 | 插件影响 system prompt 的契约（`contributePrompt`：限长、顺序、能否覆盖） | 先定契约再实现：这是提示词注入面 | 待定 |
 | 6 | 能力补齐：MCP `http` 传输、`session/fork`、`session/resume` | 功能缺口，不涉及分层 | 待定 |
-| 7 | 真机验证：Windows | 跨平台一节标注为"未在真机验证" | 待做 |
+| 7 | 真机验证：Windows | 平台语义已补齐（glob 根目录换回原生分隔符、MCP `taskkill /T`、`verify` 的 `npm.cmd`/`STEVE_HOME`/`taskkill`），跨平台一节仍标注"未在真机验证" | 待真机 |
 
 不做清单（避免反复讨论）：权限闸门、路径收敛、截断、会话存储、MCP 客户端实现、ACP 客户端工具 —— 见「决策记录」的理由。

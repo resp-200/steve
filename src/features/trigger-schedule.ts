@@ -181,9 +181,14 @@ export interface CompiledGlob {
 }
 
 export function compileGlob(pattern: string, cwd: string): CompiledGlob {
-	const absolute = resolve(cwd, pattern).split(sep).join("/");
+	// Matching compares forward-slash paths (so a pattern is the same string on
+	// every platform), but the watcher needs a *native* directory — on Windows
+	// `C:/you/project/src` is not something `fs.watch` accepts.
+	const native = resolve(cwd, pattern);
+	const absolute = native.split(sep).join("/");
 	const magic = absolute.search(/[*?]/);
-	const root = magic === -1 ? dirname(absolute) : absolute.slice(0, absolute.lastIndexOf("/", magic));
+	const slashRoot = magic === -1 ? absolute : absolute.slice(0, absolute.lastIndexOf("/", magic));
+	const root = slashRoot === "" ? resolve(native) : resolve(`${native.slice(0, slashRoot.length).split("/").join(sep)}${sep}`);
 	const regex = new RegExp(`^${globToPattern(absolute)}$`);
 	return { absolute, regex, root, ...(magic === -1 ? { literalPath: absolute } : {}) };
 }

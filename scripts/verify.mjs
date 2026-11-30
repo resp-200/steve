@@ -22,9 +22,25 @@ const fast = process.argv.includes("--fast");
 const results = [];
 const children = [];
 
+const IS_WINDOWS = process.platform === "win32";
+
+/**
+ * npm ships as a shell script (`npm`) and a batch file (`npm.cmd`), and Windows
+ * `spawn` does not consult PATHEXT — so the command has to be spelled out there.
+ */
+function executable(command) {
+	return IS_WINDOWS && command === "npm" ? "npm.cmd" : command;
+}
+
 function run(label, command, args) {
 	const started = Date.now();
-	const child = spawnSync(command, args, { cwd: ROOT, encoding: "utf8" });
+	// `npm.cmd` on Windows must be spawned through a shell: Node refuses to run
+	// batch files directly since CVE-2024-27980.
+	const child = spawnSync(executable(command), args, {
+		cwd: ROOT,
+		encoding: "utf8",
+		...(IS_WINDOWS && command === "npm" ? { shell: true } : {}),
+	});
 	const output = `${child.stdout ?? ""}${child.stderr ?? ""}`;
 	const summary = output.match(/^.*checks passed.*$/m)?.[0]?.trim();
 	const ok = child.status === 0;
@@ -36,14 +52,20 @@ function run(label, command, args) {
 
 /** 起一个后台进程（带 mock 环境变量，绝不落到真实网关）并等它听上端口。 */
 async function boot(command, args, env) {
-	children.push(spawn(command, args, { cwd: ROOT, stdio: "ignore", env: { ...process.env, ...env } }));
+	children.push(spawn(command, args, { cwd: ROOT, stdio: "ignore", windowsHide: true, env: { ...process.env, ...env } }));
 	await new Promise((resolve) => setTimeout(resolve, 1500));
 }
 
+/**
+ * Windows 没有可发送的 SIGTERM（`kill` 就是强杀），而且强杀父进程带不走它起的
+ * 子进程——mock/ACP server 会占着端口留下来，所以走 `taskkill /T`。
+ */
 function stopAll() {
 	for (const child of children) {
+		if (!child.pid) continue;
 		try {
-			child.kill("SIGTERM");
+			if (IS_WINDOWS) spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+			else child.kill("SIGTERM");
 		} catch {
 			/* 已经退出 */
 		}
@@ -55,8 +77,10 @@ const mockEnv = {
 	LLM_API_KEY: "mock",
 	LLM_MODEL_ID: "mock",
 	LLM_BASE_URL: `http://127.0.0.1:${MOCK_PORT}/anthropic`,
-	// 隔离 ~/.steve（全局插件 / mcp.json / .env）：本机配置不该影响回归结果
+	// 隔离 ~/.steve（全局插件 / mcp.json / .env）：本机配置不该影响回归结果。
+	// Windows 上 `os.homedir()` 读的是 USERPROFILE 而不是 HOME，所以两个都给。
 	HOME: mkdtempSync(join(tmpdir(), "steve-verify-home-")),
+	STEVE_HOME: mkdtempSync(join(tmpdir(), "steve-verify-home-")),
 };
 
 /* ------------------------------------------------------------------ */

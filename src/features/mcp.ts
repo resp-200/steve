@@ -88,12 +88,34 @@ function textOf(content: unknown): string {
 		.trim();
 }
 
+/**
+ * Ends a server process — and, on Windows, its children.
+ *
+ * A server started through `npx`/`node` is the parent of the process that
+ * actually speaks MCP, and Windows has no process groups to signal: `kill()`
+ * ends that one process and leaves the real server holding the pipes. So a
+ * Windows kill goes through `taskkill /T`, which walks the tree.
+ */
+function killChild(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" | "SIGKILL"): void {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	if (process.platform !== "win32") {
+		child.kill(signal);
+		return;
+	}
+	// `taskkill` reports failure (already gone) on stderr; that is not our problem.
+	spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {
+		child.kill();
+	});
+}
+
 /** Connects to one MCP server over stdio and returns its tools. */
 export async function connectMcpServer(server: McpServerSpec, options: McpConnectOptions = {}): Promise<McpConnection> {
 	const timeoutMs = options.timeoutMs ?? 20_000;
 	const logger = options.logger ?? ((): void => {});
 	const child: ChildProcessWithoutNullStreams = spawn(server.command, server.args, {
 		stdio: ["pipe", "pipe", "pipe"],
+		// Windows would otherwise pop a console window for every server.
+		windowsHide: true,
 		env: { ...process.env, ...Object.fromEntries((server.env ?? []).map((entry) => [entry.name, entry.value])) },
 		...(options.cwd ? { cwd: options.cwd } : {}),
 	});
@@ -188,10 +210,10 @@ export async function connectMcpServer(server: McpServerSpec, options: McpConnec
 		closed = true;
 		fail(new Error(`MCP server "${server.name}" closed`));
 		child.stdin.end();
-		child.kill("SIGTERM");
+		killChild(child, "SIGTERM");
 		await new Promise<void>((resolve) => {
 			const timer = setTimeout(() => {
-				child.kill("SIGKILL");
+				killChild(child, "SIGKILL");
 				resolve();
 			}, 1_000);
 			child.once("exit", () => {
