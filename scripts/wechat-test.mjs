@@ -149,6 +149,33 @@ async function withFakeIlink(run) {
 	}
 }
 
+/** An iLink server that hands out a QR code and then never answers a status poll. */
+async function withHangingIlink(run) {
+	const server = createServer((request, response) => {
+		const chunks = [];
+		request.on("data", (chunk) => chunks.push(chunk));
+		request.on("end", () => {
+			const url = new URL(request.url, "http://127.0.0.1");
+			if (url.pathname === "/ilink/bot/get_bot_qrcode") {
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end(JSON.stringify({ ret: 0, qrcode: "hang-key", qrcode_img_content: "https://weixin.qq.com/x/hang-key" }));
+				return;
+			}
+			// Hold the socket open: this is what a long poll in flight looks like.
+			request.socket.unref();
+		});
+	});
+	server.unref();
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const baseUrl = `http://127.0.0.1:${server.address().port}`;
+	try {
+		await run({ baseUrl });
+	} finally {
+		server.closeAllConnections?.();
+		server.close();
+	}
+}
+
 async function againstFakeServer() {
 	await withFakeIlink(async ({ baseUrl, requests }) => {
 		/* login: first code expires, the second is scanned */
@@ -171,6 +198,38 @@ async function againstFakeServer() {
 		check("every call carries the channel version", loginCall?.body === undefined ? true : loginCall.body.base_info?.channel_version === CHANNEL_VERSION);
 		check("every call carries a stable-ish wechat uin header", typeof loginCall?.headers["x-wechat-uin"] === "string" && loginCall.headers["x-wechat-uin"] !== "", JSON.stringify(loginCall?.headers));
 		check("login calls carry no bearer token", loginCall?.headers.authorization === undefined);
+
+		/* Two properties, two budgets. A budget shorter than the poll floor must end
+		 * quietly — and above all must not fetch a new QR code and spin. */
+		await withHangingIlink(async ({ baseUrl: hangingBase }) => {
+			let codes2 = 0;
+			const started = Date.now();
+			let message = "";
+			try {
+				await loginWechat({ baseUrl: hangingBase, pollMs: 0, sleep: async () => {}, timeoutMs: 1_200, onQrCode: () => { codes2 += 1; } });
+			} catch (error) {
+				message = error instanceof Error ? error.message : String(error);
+			}
+			check("a budget shorter than the poll floor ends at once", Date.now() - started < 900 && codes2 === 1, `${Date.now() - started}ms codes=${codes2}`);
+			check("a short budget still explains itself", message.includes("no scan confirmed") && !/aborted/i.test(message), message);
+		});
+
+		/* A status poll that never answers must be waited on, not aborted at the
+		 * ordinary 15s API timeout — that dead code path was the login bug. */
+		await withHangingIlink(async ({ baseUrl: hangingBase }) => {
+			const started = Date.now();
+			let message = "";
+			try {
+				await loginWechat({ baseUrl: hangingBase, pollMs: 0, sleep: async () => {}, timeoutMs: 5_000, onQrCode: () => {} });
+			} catch (error) {
+				message = error instanceof Error ? error.message : String(error);
+			}
+			const elapsed = Date.now() - started;
+			// The budget is 5s and the status poll is held open: a poll capped at the
+			// 15s API timeout cannot finish inside it, so overshoot means the poll
+			// timeout was not bounded by the login budget.
+			check("a status poll that never answers cannot outlast the login budget", elapsed < 6_000, `${elapsed}ms ${message}`);
+		});
 
 		/* the QR status reader */
 		const confirmed = readQrStatus({ bot_token: "t", baseurl: "http://x", bot_id: "b" });

@@ -43,6 +43,13 @@ export const SEND_MESSAGE_ENDPOINT = "ilink/bot/sendmessage";
 
 /** The server holds `getupdates` for 35s; ours must wait longer than that. */
 export const POLL_TIMEOUT_MS = 40_000;
+/**
+ * `get_qrcode_status` is a long poll too — measured holding for ~30s before it
+ * answers `status: "wait"`. Timing it out at the ordinary API timeout aborted
+ * every login after 15s with a bare "This operation was aborted", which reads
+ * like a network failure and is not one. Same headroom as `getupdates`.
+ */
+export const QR_STATUS_TIMEOUT_MS = 40_000;
 export const API_TIMEOUT_MS = 15_000;
 
 /** Messages without a token cannot be answered, so they are not reported at all. */
@@ -120,10 +127,24 @@ export async function callIlink(endpoint: string, payload: Record<string, unknow
 	if (options.token !== undefined) headers.Authorization = `Bearer ${options.token}`;
 
 	const body = payload === undefined ? undefined : JSON.stringify({ ...payload, base_info: { channel_version: CHANNEL_VERSION } });
+	const timeoutMs = options.timeoutMs ?? API_TIMEOUT_MS;
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? API_TIMEOUT_MS);
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort();
+	}, timeoutMs);
 	try {
-		const response = await fetch(url, { method: body === undefined ? "GET" : "POST", headers, ...(body === undefined ? {} : { body }), signal: controller.signal });
+		let response: Response;
+		try {
+			response = await fetch(url, { method: body === undefined ? "GET" : "POST", headers, ...(body === undefined ? {} : { body }), signal: controller.signal });
+		} catch (error) {
+			// A bare AbortError says nothing about what went wrong. Every caller here
+			// has to report the failure to a person, so name the endpoint and the
+			// budget instead of leaking the platform's string.
+			if (timedOut) throw new Error(`${endpoint} 超过 ${Math.round(timeoutMs / 1000)}s 没有响应（网络不通或被墙）`);
+			throw error;
+		}
 		const text = await response.text();
 		if (!response.ok) throw new Error(`${endpoint} HTTP ${response.status}${text === "" ? "" : `: ${text.slice(0, 200)}`}`);
 		if (text === "") return {};

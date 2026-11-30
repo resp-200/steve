@@ -22,6 +22,7 @@ import {
 	serializeWechatSession,
 	SESSION_EXPIRED_CODE,
 	POLL_TIMEOUT_MS,
+	QR_STATUS_TIMEOUT_MS,
 	WechatError,
 	type WechatEvent,
 	type WechatSession,
@@ -119,6 +120,14 @@ export function createWechatClient(session: WechatSession, logger?: Logger): Wec
 	};
 }
 
+/** The one wording for "nobody scanned in time", wherever the budget ran out. */
+function timeoutMessage(timeoutMs: number): never {
+	throw new Error(`wechat login timed out after ${Math.round(timeoutMs / 1000)}s (no scan confirmed)`);
+}
+
+/** Below this much time left, polling for a status that cannot arrive is skipped. */
+const POLL_FLOOR_MS = 2_000;
+
 export interface LoginOptions {
 	/** Called once with the QR payload so the caller can render it however it likes. */
 	onQrCode: (qr: { image: string; key: string }) => void;
@@ -152,16 +161,37 @@ export async function loginWechat(options: LoginOptions): Promise<WechatSession>
 		if (qr === undefined) throw new Error("ClawBot did not return a QR code (login endpoint changed?)");
 		options.onQrCode(qr);
 
-		const deadline = Date.now() + timeoutMs;
+		// One budget for the whole login: a per-round deadline restarted the clock
+		// and could run 45s over a 45s timeout (the status poll alone can hold 30s).
+		const deadline = started + timeoutMs;
 		while (Date.now() < deadline) {
 			await sleep(pollMs);
-			const status = await callIlink(`ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qr.key)}`, undefined, { ...(baseUrl !== undefined ? { baseUrl } : {}) });
+			const remaining = deadline - Date.now();
+			// Too little time left for a real answer: ending the login is honest, a
+			// timeout here would be our own deadline reported as a network failure.
+			// This has to leave the outer loop too, or the login would fetch a fresh
+			// QR code and spin until the budget runs out (thousands of requests).
+			if (remaining < POLL_FLOOR_MS) return timeoutMessage(timeoutMs);
+			let status: Record<string, unknown>;
+			try {
+				status = await callIlink(`ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qr.key)}`, undefined, {
+					// Long poll: a 15s timeout here aborted every login before the user
+					// could finish scanning.
+					timeoutMs: Math.min(QR_STATUS_TIMEOUT_MS, remaining),
+					...(baseUrl !== undefined ? { baseUrl } : {}),
+				});
+			} catch (error) {
+				// The clock ran out while this poll was in flight; that is the same
+				// event as the deadline below, not a failure to report.
+				if (Date.now() >= deadline - 1_000) break;
+				throw error;
+			}
 			const read = readQrStatus(status);
 			if (read.session !== undefined) return read.session;
 			if (read.status === "expired") break;
 		}
 	}
-	throw new Error(`wechat login timed out after ${Math.round(timeoutMs / 1000)}s (no scan confirmed)`);
+	return timeoutMessage(timeoutMs);
 }
 
 export interface PollOptions {
