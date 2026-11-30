@@ -7,8 +7,8 @@
  * and scripts/mock-server.mjs stands in for the model provider.
  */
 import { spawn } from "node:child_process";
-import { createHash, createCipheriv } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createHash, createCipheriv, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,6 +22,7 @@ const SERVE_PORT = 8942;
 const ENCRYPTED_PORT = 8944;
 const MOCK_PORT = 8943;
 const FEISHU_PORT = 8941;
+const VISION_SERVE_PORT = 8949;
 const WS_PORT = 8946;
 const WS_SERVE_PORT = 8947;
 const FATAL_SERVE_PORT = 8948;
@@ -113,6 +114,13 @@ function startFakeFeishu() {
 	const replies = [];
 	const tokenCalls = [];
 	const endpointCalls = [];
+	/** One HTTP response for the image-download endpoint; tests replace it. */
+	const images = new Map();
+	const imageRequests = [];
+	const imageQueries = [];
+	// When on, a card 2.0 request is answered the way an old platform would.
+	let rejectCardV2 = false;
+	const rejectedCards = [];
 	const server = createServer((request, response) => {
 		const chunks = [];
 		request.on("data", (chunk) => chunks.push(chunk));
@@ -146,14 +154,74 @@ function startFakeFeishu() {
 			}
 			if (request.url !== undefined && /^\/open-apis\/im\/v1\/messages\/[^/]+\/reply$/.test(request.url)) {
 				replies.push({ path: request.url, body: parsed, authorization: request.headers.authorization, at: Date.now() });
+				// Tenants on an older platform reject card JSON 2.0 with 200621. The
+				// switch lets a test pretend to be one, so the 1.0 retry is exercised.
+				const isCardV2Request = parsed.msg_type === "interactive" && String(parsed.content ?? "").includes('"schema":"2.0"');
+				if (rejectCardV2 && isCardV2Request) {
+					rejectedCards.push(parsed);
+					reply(200, { code: 200621, msg: "parse card json err" });
+					return;
+				}
 				reply(200, { code: 0, msg: "success", data: { message_id: "om_reply" } });
+				return;
+			}
+			const imageMatch = request.url === undefined ? null : /^\/open-apis\/im\/v1\/messages\/([^/?]+)\/resources\/([^/?]+)/.exec(request.url);
+			if (imageMatch !== null) {
+				const messageId = decodeURIComponent(imageMatch[1]);
+				const key = decodeURIComponent(imageMatch[2]);
+				const parsedUrl = new URL(request.url, "http://127.0.0.1");
+				const kind = parsedUrl.searchParams.get("type") ?? "";
+				const range = request.headers.range;
+				imageRequests.push({ key, messageId, kind, range });
+				imageQueries.push({ key, url: request.url });
+				const entry = images.get(key);
+				if (entry === undefined) {
+					// Feishu answers 234001 "Invalid request param." for a key that does
+					// not belong to the app — it is a parameter error, not a 404.
+					reply(400, { code: 234_001, msg: "Invalid request param." });
+					return;
+				}
+				if (entry.failMessageId !== undefined && entry.failMessageId !== messageId) {
+					// Resources are scoped to the message that carries them.
+					reply(403, { code: 23_002, msg: "no permission" });
+					return;
+				}
+				const bytes = entry.bytes;
+				const rangeMatch = range === undefined ? null : /^bytes=(\d+)-(\d+)$/.exec(range);
+				if (rangeMatch !== null && entry.supportsRange !== false) {
+					const start = Number(rangeMatch[1]);
+					const end = Math.min(Number(rangeMatch[2]), bytes.length - 1);
+					response.writeHead(206, {
+						"content-type": entry.mimeType,
+						"content-range": `bytes ${start}-${end}/${bytes.length}`,
+					});
+					response.end(bytes.subarray(start, end + 1));
+					return;
+				}
+				response.writeHead(200, { "content-type": entry.mimeType });
+				// The real endpoint answers with the raw file, not the JSON envelope.
+				response.end(bytes);
 				return;
 			}
 			reply(404, { code: 404, msg: "not found" });
 		});
 	});
 	return new Promise((resolve) => {
-		server.listen(FEISHU_PORT, "127.0.0.1", () => resolve({ server, replies, tokenCalls, endpointCalls }));
+		server.listen(FEISHU_PORT, "127.0.0.1", () =>
+			resolve({
+				server,
+				replies,
+				tokenCalls,
+				endpointCalls,
+				images,
+				imageRequests,
+				imageQueries,
+				rejectedCards,
+				rejectCardV2: (on) => {
+					rejectCardV2 = on;
+				},
+			}),
+		);
 	});
 }
 
@@ -187,7 +255,7 @@ async function postCallback(port, payload, headers = callbackHeaders()) {
 	return { status: response.status, text, ms: Date.now() - startedAt };
 }
 
-function messageEvent({ eventId = "evt_feishu_1", text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN } = {}) {
+function messageEvent({ eventId = "evt_feishu_1", text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN, content } = {}) {
 	return {
 		schema: "2.0",
 		header: { event_id: eventId, event_type: "im.message.receive_v1", token, create_time: String(Date.now()), app_id: APP_ID, tenant_key: "tenant" },
@@ -198,7 +266,7 @@ function messageEvent({ eventId = "evt_feishu_1", text = "你好", messageType =
 				chat_id: CHAT_ID,
 				chat_type: "p2p",
 				message_type: messageType,
-				content: JSON.stringify({ text }),
+				content: content !== undefined ? JSON.stringify(content) : JSON.stringify({ text }),
 				create_time: String(Date.now()),
 			},
 		},
@@ -243,11 +311,14 @@ function readStreamEvents(streamsDir, streamId) {
 
 const workspace = mkdtempSync(join(tmpdir(), "steve-feishu-"));
 const home = mkdtempSync(join(tmpdir(), "steve-feishu-home-"));
-const streamsDir = join(workspace, ".steve", "streams");
+// Streams are global now: the spawned serve runs with HOME=home, so they land
+// in this scratch home rather than the workspace.
+const streamsDir = join(home, ".steve", "streams");
 mkdirSync(streamsDir, { recursive: true });
 
 const children = [];
 let fakeFeishu;
+let visionWorkspace;
 
 try {
 	fakeFeishu = await startFakeFeishu();
@@ -261,7 +332,9 @@ try {
 	);
 	const serve = start("serve", process.execPath, [join(ROOT, "dist", "entries", "serve.js"), "--port", String(SERVE_PORT), "--token", TOKEN], {
 		cwd: workspace,
-		env: { ...process.env, ...mockEnv, ...feishuEnv, HOME: home, MOCK_PORT: String(MOCK_PORT) },
+		// Vision is on by default now; this instance opts out on purpose so the
+		// "model cannot see" path stays covered by a test.
+		env: { ...process.env, ...mockEnv, ...feishuEnv, HOME: home, MOCK_PORT: String(MOCK_PORT), LLM_IMAGES: "0" },
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	children.push(serve);
@@ -320,21 +393,196 @@ try {
 	check("stream 含 run.settled", events.some((event) => event.type === "run.settled"));
 	check("stream 含 assistant 输出", events.some((event) => event.type === "text_delta" || event.type === "run.turn.settled"));
 
+	// B1. Markdown: Feishu only renders it in a `post` message.
+	// Sent as `text`, headings and tables arrive as source: the bug this fixes.
+	const repliesBeforeMarkdown = fakeFeishu.replies.length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_md", text: "回显 markdown" }));
+	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeMarkdown ? fakeFeishu.replies : false), { label: "markdown reply" });
+	const markdownReply = fakeFeishu.replies.at(-1);
+	check("结构化回答走 post 消息类型", markdownReply?.body.msg_type === "post", String(markdownReply?.body.msg_type));
+	let markdownBody = {};
+	try {
+		markdownBody = JSON.parse(markdownReply?.body.content ?? "{}");
+	} catch {
+		// reported below
+	}
+	const markdownRows = markdownBody.zh_cn?.content ?? [];
+	const markdownText = Array.isArray(markdownRows) ? markdownRows.map((row) => row.map((element) => element.text).join("")).join("\n") : "";
+	check("post 正文是 zh_cn/content 的 md 元素", Array.isArray(markdownRows) && markdownRows.every((row) => row.every((element) => element.tag === "md")), JSON.stringify(markdownBody).slice(0, 160));
+	check("标题表格粗体原样交给 Feishu 渲染", markdownText.includes("## 标题在这里") && markdownText.includes("| 列一 | 列二 |") && markdownText.includes("**加粗**"), markdownText.slice(0, 200));
+
+	// A plain answer stays `text`: sending prose as post would cost a rendering
+	// pass for nothing, and changes how links and line breaks behave.
+	const plainReply = fakeFeishu.replies[0];
+	check("纯文本回答仍然走 text 消息类型", plainReply?.body.msg_type === "text", String(plainReply?.body.msg_type));
+
+	// B1b. Over-long answers are split, not truncated: the tail of a long answer
+	// is usually the conclusion.
+	const repliesBeforeLong = fakeFeishu.replies.length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_long", text: "回显长文" }));
+	const longStreamId = streamIdForChat(CHAT_ID);
+	const settledBeforeLong = readStreamEvents(streamsDir, longStreamId).filter((event) => event.type === "run.settled").length;
+	await waitFor(
+		() => readStreamEvents(streamsDir, longStreamId).filter((event) => event.type === "run.settled").length > settledBeforeLong,
+		{ label: "long run settled", timeout: 30_000 },
+	);
+	// Several replies share one chat stream; wait until the split half is over.
+	await sleepAsync(600);
+
+	const longReplies = fakeFeishu.replies.slice(repliesBeforeLong);
+	check("超长回答拆成多条消息", longReplies.length >= 2, `${longReplies.length} replies`);
+	const longTexts = longReplies.map((entry) => {
+		try {
+			const content = JSON.parse(entry.body.content);
+			return entry.body.msg_type === "post" ? (content.zh_cn?.content ?? []).map((row) => row.map((element) => element.text).join("")).join("\n") : String(content.text ?? "");
+		} catch {
+			return "";
+		}
+	});
+	check("每条都不超过单条上限", longTexts.every((text) => text.length <= 8_000), longTexts.map((text) => text.length).join(","));
+	check("分段带 (1/N) 标号", longTexts[0]?.endsWith(`(1/${longTexts.length})`) === true, String(longTexts[0]?.slice(-20)));
+	check("长文结尾没有被截掉", longTexts.at(-1)?.includes("## 长文结束") === true, String(longTexts.at(-1)?.slice(-80)));
+
+	// B2. Cards: the model decides, and the tool only exists on a Feishu run
+	const repliesBeforeCard = fakeFeishu.replies.length;
+	const cardAck = await postCallback(
+		SERVE_PORT,
+		messageEvent({ eventId: "evt_feishu_card", text: "用卡片回复 feishu_card" }),
+	);
+	check("发卡片的消息回调 200", cardAck.status === 200, `status ${cardAck.status}`);
+	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeCard ? fakeFeishu.replies : false), { label: "card reply" });
+	const cardReply = fakeFeishu.replies.find((reply) => reply.body.msg_type === "interactive");
+	check("卡片走 messages/:id/reply", cardReply?.path === `/open-apis/im/v1/messages/${MESSAGE_ID}/reply`, String(cardReply?.path));
+	let cardBody = {};
+	try {
+		cardBody = JSON.parse(cardReply?.body.content ?? "{}");
+	} catch {
+		// reported below
+	}
+	check("卡片 header 标题与颜色", cardBody.header?.title?.content === "卡片回复" && cardBody.header?.template === "green", JSON.stringify(cardBody.header));
+	const cardMarkdown = (cardBody.elements ?? []).find((element) => element.tag === "markdown")?.content ?? "";
+	check("卡片正文 Markdown 原样下发", cardMarkdown.includes("**第一行**") && cardMarkdown.includes("- 一条列表"), cardMarkdown);
+	check("发了卡片就不再补纯文本", fakeFeishu.replies.filter((reply) => reply.body.msg_type === "text" && reply.at >= (cardReply?.at ?? 0)).length === 0);
+
+	// B3. Card 2.0 and the 1.0 retry. A card whose body has a code block must be
+	// sent as 2.0 (1.0's markdown element shows the fence as literal backticks),
+	// and when a tenant rejects 2.0 the retry must still arrive as a card.
+	//
+	// Let the previous card run settle first: a chat's runs are serial, and a new
+	// message that lands mid-run cancels the old one — which then leaves the
+	// transcript ending on an assistant turn and the next `continue` fails.
+	await waitFor(
+		() => {
+			const settled = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter(
+				(event) => event.type === "run.settled" || event.type === "run.failed" || event.type === "run.cancelled",
+			);
+			return settled.length;
+		},
+		{ label: "card run settled" },
+	).catch(() => 0);
+	await sleepAsync(800);
+	const settledBeforeCodeCard = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter(
+		(event) => event.type === "run.settled" || event.type === "run.failed" || event.type === "run.cancelled",
+	).length;
+	const repliesBeforeCodeCard = fakeFeishu.replies.length;
+	// The mock matches on the newest user message, which the running chat stream
+	// keeps appending to — so the trigger text must be whole and unambiguous.
+	const codeCardRequest = "请发一张带代码的卡片";
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_card_code", text: codeCardRequest }));
+	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeCodeCard ? fakeFeishu.replies : false), { label: "code card reply" });
+	const codeCardReply = fakeFeishu.replies.slice(repliesBeforeCodeCard).find((reply) => reply.body.msg_type === "interactive");
+	let codeCard = {};
+	try {
+		codeCard = JSON.parse(codeCardReply?.body.content ?? "{}");
+	} catch {
+		// reported below
+	}
+	check("含代码的卡片按 2.0 结构发送", codeCard.schema === "2.0", JSON.stringify(Object.keys(codeCard)));
+	check("2.0 卡片把元素放在 body 里", Array.isArray(codeCard.body?.elements), JSON.stringify(Object.keys(codeCard)));
+	const codeElement = (codeCard.body?.elements ?? []).find((element) => element.tag === "code_block");
+	check("代码块是 code_block 元素", codeElement !== undefined, JSON.stringify(codeCard.body?.elements));
+	check("code_block 带语言和正文", codeElement?.language === "typescript" && codeElement?.text === "const a = 1;", JSON.stringify(codeElement));
+
+	// Now pretend to be an old tenant: 2.0 is refused, the retry must be 1.0.
+	// Same reason as above — the card run has to finish before the chat takes the
+	// next message, or the new one cancels it and never gets answered.
+	await waitFor(
+		() =>
+			readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter(
+				(event) => event.type === "run.settled" || event.type === "run.failed" || event.type === "run.cancelled",
+			).length > settledBeforeCodeCard,
+		{ label: "code card run settled" },
+	).catch(() => false);
+	await sleepAsync(800);
+	fakeFeishu.rejectCardV2(true);
+	const repliesBeforeFallback = fakeFeishu.replies.length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_card_code_fallback", text: codeCardRequest }));
+	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeFallback ? fakeFeishu.replies : false), { label: "card fallback reply" });
+	fakeFeishu.rejectCardV2(false);
+	const rejected = fakeFeishu.rejectedCards.at(-1);
+	check("老租户拒绝 2.0 卡片（200621）", rejected !== undefined, `${fakeFeishu.rejectedCards.length} rejected`);
+	const fallbackReply = fakeFeishu.replies.slice(repliesBeforeFallback).filter((reply) => reply.body.msg_type === "interactive").at(-1);
+	let fallbackCard = {};
+	try {
+		fallbackCard = JSON.parse(fallbackReply?.body.content ?? "{}");
+	} catch {
+		// reported below
+	}
+	check("2.0 被拒后重试 1.0 卡片", fallbackCard.schema === undefined && Array.isArray(fallbackCard.elements), JSON.stringify(Object.keys(fallbackCard)));
+	check("降级后代码以围栏 markdown 保留", (fallbackCard.elements ?? []).some((element) => String(element.content ?? "").includes("```typescript")), JSON.stringify(fallbackCard.elements));
+
 	// C. Dedupe: Feishu retries the same event id
+	// The card run writes into the same chat stream, so let it settle first:
+	// measured any earlier, its tail would look like the duplicate's events.
+	await sleepAsync(1200);
 	const beforeDuplicate = readStreamEvents(streamsDir, streamId).length;
+	const repliesBeforeDuplicate = fakeFeishu.replies.length;
 	const duplicate = await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_1" }));
 	check("重复 event_id 仍然 200", duplicate.status === 200, `status ${duplicate.status}`);
 	await sleepAsync(1500);
-	check("重复 event_id 不再产生回复", fakeFeishu.replies.length === 1, `${fakeFeishu.replies.length} replies`);
+	check("重复 event_id 不再产生回复", fakeFeishu.replies.length === repliesBeforeDuplicate, `${fakeFeishu.replies.length - repliesBeforeDuplicate} extra replies`);
 	check("重复 event_id 不再写入事件", readStreamEvents(streamsDir, streamId).length === beforeDuplicate);
 
-	// D. Events a bot should not answer
-	const imageEvent = await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_2", messageType: "image" }));
-	check("非文本消息 200 但忽略", imageEvent.status === 200);
+	// D. Images: a text-only model is told why, rather than answering blind.
+	// This serve runs with LLM_IMAGES=0, so the model declares no vision.
+	fakeFeishu.images.set("img_png", { mimeType: "image/png", bytes: Buffer.alloc(2048, 3) });
+	const imageEvent = await postCallback(
+		SERVE_PORT,
+		messageEvent({ eventId: "evt_feishu_2", messageType: "image", content: { image_key: "img_png" } }),
+	);
+	check("image 消息 200", imageEvent.status === 200, `status ${imageEvent.status}`);
+	await sleepAsync(1500);
+	const visionReply = fakeFeishu.replies.at(-1);
+	check(
+		"关闭图片支持时说明原因",
+		visionReply !== undefined && String(visionReply.body.content ?? "").includes("不支持图片"),
+		String(visionReply?.body.content ?? "").slice(0, 120),
+	);
+	// Feishu sends a picture *with words* as rich text, never as `message_type:
+	// image`. Ignoring `post` is why "发一张图片他不识别" looked like a vision bug.
+	const postEvent = await postCallback(
+		SERVE_PORT,
+		messageEvent({
+			eventId: "evt_feishu_post",
+			messageType: "post",
+			content: { content: [[{ tag: "text", text: "这张图里是什么？" }, { tag: "img", image_key: "img_png" }]] },
+		}),
+	);
+	check("富文本（post）图片消息 200 并被处理", postEvent.status === 200, `status ${postEvent.status}`);
+	await sleepAsync(1500);
+	const postReply = fakeFeishu.replies.at(-1);
+	check(
+		"富文本里的图片同样被认出来",
+		postReply !== undefined && String(postReply.body.content ?? "").includes("不支持图片"),
+		String(postReply?.body.content ?? "").slice(0, 160),
+	);
 	const appEvent = await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_3", senderType: "app" }));
 	check("app 自己发的消息 200 但忽略", appEvent.status === 200);
+	const beforeIgnoreCheck = fakeFeishu.replies.length;
 	await sleepAsync(1200);
-	check("被忽略的事件不产生回复", fakeFeishu.replies.length === 1, `${fakeFeishu.replies.length} replies`);
+	// Relative to the image reply above: only the app message may have added another.
+	const afterIgnored = fakeFeishu.replies.length;
+	check("被忽略的事件不产生回复", afterIgnored === beforeIgnoreCheck, `${beforeIgnoreCheck} -> ${afterIgnored} replies`);
 
 	const badHeaderToken = await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_4", token: "wrong" }));
 	check("事件头 token 错误返回 401", badHeaderToken.status === 401, `status ${badHeaderToken.status}`);
@@ -525,6 +773,190 @@ try {
 		await stop(fatalServe.child);
 	}
 
+	// F2. Vision: the same chat on a serve that declares image support. The file
+	// has to survive download -> user.message event -> fold -> provider payload,
+	// which is exactly what the mock's "回显图片" route reports back.
+	visionWorkspace = join(tmpdir(), `steve-feishu-vision-${randomBytes(4).toString("hex")}`);
+	mkdirSync(visionWorkspace, { recursive: true });
+	const visionServe = start("serve-vision", process.execPath, [join(ROOT, "dist", "entries", "serve.js"), "--port", String(VISION_SERVE_PORT), "--token", TOKEN], {
+		cwd: visionWorkspace,
+		env: { ...process.env, ...mockEnv, ...feishuEnv, HOME: home, MOCK_PORT: String(MOCK_PORT), LLM_IMAGES: "1" },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	children.push(visionServe);
+	await waitForPort(VISION_SERVE_PORT, "vision serve /health", TOKEN);
+
+	fakeFeishu.images.set("img_jpeg", { mimeType: "image/jpeg", bytes: Buffer.alloc(4096, 9) });
+	const beforeVisionReplies = fakeFeishu.replies.length;
+	const seen = await postCallback(
+		VISION_SERVE_PORT,
+		messageEvent({ eventId: "evt_feishu_vision_1", messageType: "image", content: { image_key: "img_jpeg" } }),
+	);
+	check("视觉模型：image 消息 200", seen.status === 200, `status ${seen.status}`);
+	await waitFor(async () => fakeFeishu.replies.length > beforeVisionReplies, { label: "vision reply", timeout: 8_000 });
+	const visionAnswer = String(fakeFeishu.replies.at(-1)?.body.content ?? "");
+	check("视觉模型：图片真的送到了 provider", visionAnswer.includes("图片数量：1"), visionAnswer.slice(0, 160));
+	check("视觉模型：mime 类型随图送到", visionAnswer.includes("image/jpeg"), visionAnswer.slice(0, 160));
+	check("视觉模型：收到的字节数和原图一致", visionAnswer.includes("大小：4096"), visionAnswer.slice(0, 160));
+
+	// Streams live under the shared scratch HOME, not under each serve's cwd.
+	const runEvents = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID));
+	const userMessages = runEvents.filter((event) => event?.type === "user.message");
+	const userMessage = userMessages.filter((event) => Array.isArray(event.images) && event.images.length > 0).at(-1) ?? userMessages.at(-1);
+	check(
+		"视觉模型：图片写进了 user.message 事件",
+		Array.isArray(userMessage?.images) && userMessage.images.length === 1,
+		JSON.stringify(userMessages.map((event) => ({ text: String(event.text).slice(0, 20), images: event.images?.length ?? 0 }))),
+	);
+	check(
+		"视觉模型：纯图片消息也带一句提示文本",
+		typeof userMessage?.text === "string" && userMessage.text !== "",
+		String(userMessage?.text),
+	);
+
+	// A rich-text message carries the caption *and* the picture; both must survive
+	// parsing, or the model sees a question with no picture or a picture with no
+	// question.
+	fakeFeishu.images.set("img_post", { mimeType: "image/png", bytes: Buffer.alloc(512, 9) });
+	const beforePost = fakeFeishu.replies.length;
+	await postCallback(
+		VISION_SERVE_PORT,
+		messageEvent({
+			eventId: "evt_feishu_vision_post",
+			messageType: "post",
+			content: {
+				title: "",
+				content: [
+					[{ tag: "text", text: "这是截图，" }, { tag: "text", text: "帮我看看这个报错。" }],
+					[{ tag: "img", image_key: "img_post" }],
+				],
+			},
+		}),
+	);
+	await waitFor(async () => fakeFeishu.replies.length > beforePost, { label: "post reply", timeout: 8_000 });
+	const postAnswer = String(fakeFeishu.replies.at(-1)?.body.content ?? "");
+	check("富文本：图片真的送到了 provider", postAnswer.includes("图片数量：1"), postAnswer.slice(0, 160));
+	check("富文本：图片大小按原图算", postAnswer.includes("大小：512"), postAnswer.slice(0, 160));
+	const postRequest = fakeFeishu.imageRequests.filter((request) => request.key === "img_post").at(-1);
+	check("富文本：走消息资源接口而不是 im/v1/images", String(postRequest?.messageId ?? "") !== "" && postRequest?.kind === "image", JSON.stringify(postRequest));
+	const postUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID))
+		.filter((event) => event?.type === "user.message")
+		.filter((event) => Array.isArray(event.images) && event.images.length > 0)
+		.at(-1);
+	const postText = String(postUserMessage?.text ?? "");
+	check("富文本：同段落的文字被拼起来", postText.includes("这是截图，帮我看看这个报错。"), postText);
+	check("富文本：纯图片消息才补默认提示", !postText.includes("请看这张图片"), postText);
+
+	// The download URL is what made the user's real-world 400. Feishu scopes a
+	// resource read to the message carrying it, so `im/v1/images/{key}` (no
+	// message id) answers 234001 for keys that this endpoint serves fine.
+	fakeFeishu.images.set("img_query", { mimeType: "image/png", bytes: Buffer.alloc(300, 2) });
+	const beforeQuery = fakeFeishu.replies.length;
+	const queryEvent = messageEvent({ eventId: "evt_feishu_vision_query", messageType: "image", content: { image_key: "img_query" } });
+	await postCallback(VISION_SERVE_PORT, queryEvent);
+	await waitFor(async () => fakeFeishu.replies.length > beforeQuery, { label: "query-string reply", timeout: 8_000 });
+	const queryRequest = fakeFeishu.imageRequests.filter((entry) => entry.key === "img_query").at(-1);
+	const queryUrl = String(fakeFeishu.imageQueries.filter((entry) => entry.key === "img_query").at(-1)?.url ?? "");
+	const queryMessageId = String(queryEvent.event.message.message_id);
+	check("取图走 messages/{message_id}/resources/{key}", queryUrl.includes(`/open-apis/im/v1/messages/${queryMessageId}/resources/img_query`), queryUrl);
+	check("取图 URL 只带一个 type", (queryUrl.match(/type=/g) ?? []).length === 1, queryUrl);
+	check("取图的 type 是 image", /[?&]type=image$/.test(queryUrl), queryUrl);
+	check("取图请求的 message_id 就是收到的那条消息", queryRequest?.messageId === queryMessageId, JSON.stringify(queryRequest));
+
+	// A picture the model cannot use is refused with a reason rather than a 500.
+	fakeFeishu.images.set("img_heic", { mimeType: "image/heic", bytes: Buffer.alloc(1024, 1) });
+	const beforeHeic = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_vision_2", messageType: "image", content: { image_key: "img_heic" } }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeHeic, { label: "heic reply", timeout: 8_000 });
+	const heicAnswer = String(fakeFeishu.replies.at(-1)?.body.content ?? "");
+	check("不支持的格式回具体原因", heicAnswer.includes("image/heic"), heicAnswer.slice(0, 160));
+
+	// Screenshots routinely exceed Feishu's ~2 MiB single-GET cap, where a plain
+	// download comes back truncated (code 234037). With Range honoured, the bytes
+	// must be reassembled exactly. Sized just over the cap: a real 9 MiB picture
+	// would also blow the mock model's context window and fail for an unrelated
+	// reason.
+	const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 123, 7);
+	fakeFeishu.images.set("img_big", { mimeType: "image/png", bytes: bigBytes });
+	const beforeBig = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_vision_big", messageType: "image", content: { image_key: "img_big" } }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeBig, { label: "big image reply", timeout: 20_000 });
+	const bigAnswer = String(fakeFeishu.replies.at(-1)?.body.content ?? "");
+	check("超过 2 MiB 的图片按 Range 分块取回", bigAnswer.includes(`大小：${bigBytes.length}`), bigAnswer.slice(0, 200));
+
+	// The picture must not travel through the stream log inline: a 2 MiB image is
+	// ~2.7 MB of base64, which the 64 KiB single-event cap would truncate — and a
+	// truncated user message used to be dropped from the transcript entirely,
+	// leaving an assistant turn at the end that the next run could not continue
+	// from. So the log holds a reference and the bytes live in `blobs/`.
+	const bigUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID))
+		.filter((event) => event?.type === "user.message")
+		.at(-1);
+	const bigImages = Array.isArray(bigUserMessage?.images) ? bigUserMessage.images : [];
+	check(
+		"大图的 user.message 没有被截断",
+		bigUserMessage !== undefined && bigUserMessage.truncated !== true,
+		JSON.stringify({ truncated: bigUserMessage?.truncated, images: bigImages.length }),
+	);
+	check(
+		"日志里存的是 blob 引用而不是图片正文",
+		bigImages.length === 1 && typeof bigImages[0]?.ref === "string" && bigImages[0].ref.startsWith("blob:") && bigImages[0].data === undefined,
+		JSON.stringify(bigImages).slice(0, 200),
+	);
+	const blobDir = join(home, ".steve", "blobs");
+	const bigRef = String(bigImages[0]?.ref ?? "").replace(/^blob:/, "");
+	const bigBlobPath = join(blobDir, bigRef);
+	check(
+		"图片正文落到了 blobs/<sha256>",
+		bigRef.length === 64 && existsSync(bigBlobPath) && statSync(bigBlobPath).size === bigBytes.length,
+		`${bigBlobPath} exists=${existsSync(bigBlobPath)}`,
+	);
+	// The next run reads the transcript back through the fold, so the picture has
+	// to come back out of the blob — that is what makes the conversation usable
+	// after a restart, not just live.
+	const afterBig = fakeFeishu.replies.length;
+	await postCallback(
+		VISION_SERVE_PORT,
+		messageEvent({ eventId: "evt_feishu_vision_after_big", text: "刚才那张图多大？", messageType: "text" }),
+	);
+	await waitFor(async () => fakeFeishu.replies.length > afterBig, { label: "after-big reply", timeout: 20_000 });
+	const afterBigUser = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID))
+		.filter((event) => event?.type === "user.message")
+		.at(-1);
+	check("后续消息能正常处理（不会再撞上 assistant 结尾）", afterBigUser?.text === "刚才那张图多大？", JSON.stringify(afterBigUser).slice(0, 200));
+
+	// A server that ignores Range still has to work: it answers 200 with the whole
+	// body and there is nothing to assemble.
+	fakeFeishu.images.set("img_norange", { mimeType: "image/png", bytes: Buffer.alloc(777, 5), supportsRange: false });
+	const beforeNoRange = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_vision_norange", messageType: "image", content: { image_key: "img_norange" } }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeNoRange, { label: "no-range reply", timeout: 8_000 });
+	const noRangeAnswer = String(fakeFeishu.replies.at(-1)?.body.content ?? "");
+	check("服务端不支持 Range 时也能取到图", noRangeAnswer.includes("大小：777"), noRangeAnswer.slice(0, 160));
+
+	// A key this app cannot use at all answers 234001 on the resource endpoint
+	// too. One attempt, then a clear failure — retrying a different URL shape
+	// only adds latency to a guaranteed failure (it did, for a whole release).
+	const beforeBadKey = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_vision_badkey", messageType: "image", content: { image_key: "img_from_another_app" } }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeBadKey, { label: "bad key reply", timeout: 8_000 });
+	const badKeyRequests = fakeFeishu.imageRequests.filter((entry) => entry.key === "img_from_another_app");
+	check("key 不可用（234001）时只请求一次", badKeyRequests.length === 1, JSON.stringify(badKeyRequests));
+
+	// An image_key Feishu itself cannot serve must not take the whole bot down.
+	const beforeMissing = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_vision_3", messageType: "image", content: { image_key: "img_missing" } }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeMissing, { label: "missing image reply", timeout: 8_000 });
+	const missingAnswer = String(fakeFeishu.replies.at(-1)?.body.content ?? "");
+	check("图片下载失败也有回复", missingAnswer.includes("图片下载失败"), missingAnswer.slice(0, 160));
+	// The reply is for the user; the log is for whoever has to fix it. Without the
+	// URL and Feishu's own code the log line is just "it failed".
+	check(
+		"下载失败的日志带 URL 与飞书错误码",
+		/image fetch .*img_missing.*type=image.*-> 400.*code 234001/.test(visionServe.stderr + visionServe.stdout),
+		(visionServe.stderr + visionServe.stdout).slice(-600),
+	);
+
 	// G. Disabled without credentials
 	const disabledServe = start(
 		"serve-no-feishu",
@@ -547,5 +979,6 @@ try {
 	for (const child of children) await stop(child.child);
 	if (fakeFeishu !== undefined) await new Promise((resolve) => fakeFeishu.server.close(resolve));
 	rmSync(workspace, { recursive: true, force: true });
+	if (visionWorkspace !== undefined) rmSync(visionWorkspace, { recursive: true, force: true });
 	rmSync(home, { recursive: true, force: true });
 }

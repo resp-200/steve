@@ -2,8 +2,7 @@
  * Extension host: discovers plugin files, loads them, and runs their hooks.
  *
  * Plugins live outside the build:
- *   <cwd>/.steve/extensions/*.mjs   project-local
- *   ~/.steve/extensions/*.mjs       global
+ *   ~/.steve/extensions/*.mjs       global (the one state directory)
  *   explicit paths                  `--extension <file>` / `STEVE_EXTENSIONS`
  *
  * A plugin is an ES module whose default export is `(api) => void`. Everything it
@@ -41,10 +40,12 @@ import {
 } from "./api.js";
 import { demoTools } from "./builtin/demo-tools.js";
 import { localTools } from "./builtin/local-tools.js";
+import { webTools } from "./builtin/web-tools.js";
 import { mcpConfig } from "./builtin/mcp-config.js";
 import { watchConfig } from "./builtin/watch-config.js";
 import { sessionCommands } from "./builtin/session-commands.js";
 import { discoverExtensionFiles, discoveryEnabled, pluginPaths } from "./discovery.js";
+import { ADMIN_SETTING_IDS, type AdminSettingId, type AdminSurfaceRegistry, type SearchSettingsApi } from "./settings.js";
 
 // Re-exported: discovery is part of the host's surface, the implementation lives next door.
 export { discoverExtensionFiles, discoveryEnabled, pluginPaths };
@@ -62,7 +63,7 @@ export interface ExtensionHostOptions {
 	sessionId?: string;
 	/** Explicit plugin files or directories. */
 	paths?: string[];
-	/** Set false to skip the `.steve/extensions` directories. Default: true. */
+	/** Set false to skip the `~/.steve/extensions` directory. Default: true. */
 	discover?: boolean;
 	/** Load the in-repo plugins (session commands, local tools, demo tools, mcp.json). Default: true. */
 	builtins?: boolean;
@@ -103,6 +104,12 @@ export interface ExtensionHost {
 	hasCommand(name: string): boolean;
 	/** MCP servers the plugins asked for (the core connects them). */
 	readonly mcpServers: PluginMcpServer[];
+	/**
+	 * Settings surfaces the plugins contributed for the admin console, keyed by id.
+	 * A front end asks this for the surface it draws, so it never imports a
+	 * capability to read that capability's config.
+	 */
+	readonly adminSettings: AdminSurfaceRegistry;
 	/** Watch triggers the plugins declared (the core registers them). */
 	readonly triggers: TriggerRegistration[];
 	/** Tool names plugins marked as needing approval. */
@@ -136,6 +143,22 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 	const errors: ExtensionLoadError[] = [];
 	const loaded: LoadedPlugin[] = [];
 
+	// Admin surfaces contributed through `ctx.admin`. The first provider of an id
+	// wins, so the console shows one owner per setting and a user plugin cannot
+	// silently take over a built-in capability's config.
+	const surfaces = new Map<AdminSettingId, SearchSettingsApi>();
+	const collectSurfaces = (ctx: ExtensionContext, label: string): void => {
+		for (const id of ADMIN_SETTING_IDS) {
+			const surface = ctx.admin.get(id);
+			if (!surface) continue;
+			if (surfaces.has(id)) {
+				options.log(`[plugin ${label}] admin setting "${id}" already provided; ignoring`);
+				continue;
+			}
+			surfaces.set(id, surface);
+		}
+	};
+
 	const inRepo: { label: string; factory: PluginFactory }[] = [
 		...(options.inline ?? []).map((entry) => ({ label: entry.name, factory: entry.factory })),
 		...(options.builtins === false
@@ -144,6 +167,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 					{ label: "builtin:session-commands", factory: sessionCommands as PluginFactory },
 					{ label: "builtin:local-tools", factory: localTools as PluginFactory },
 					{ label: "builtin:demo-tools", factory: demoTools as PluginFactory },
+					{ label: "builtin:web-tools", factory: webTools as PluginFactory },
 					{ label: "builtin:mcp-config", factory: mcpConfig as PluginFactory },
 					{ label: "builtin:watch-config", factory: watchConfig as PluginFactory },
 				]),
@@ -163,6 +187,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 			const { api, records } = createExtensionAPI(ctx);
 			await entry.factory(api);
 			loaded.push({ file: entry.label, records, ctx });
+			collectSurfaces(ctx, entry.label);
 			options.log(`[extensions] loaded ${entry.label}`);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -191,6 +216,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 			const { api, records } = createExtensionAPI(ctx);
 			await module.default(api);
 			loaded.push({ file, records, ctx });
+			collectSurfaces(ctx, label);
 			options.log(`[extensions] loaded ${label}`);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -236,6 +262,11 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 		mcpServers,
 		triggers,
 		counts,
+		/** Admin console surfaces the plugins contributed (empty when none loaded). */
+		adminSettings: {
+			provide: (id, surface) => surfaces.set(id, surface),
+			get: (id: string) => surfaces.get(id as AdminSettingId),
+		} as AdminSurfaceRegistry,
 
 		permissionRequired: () => tools.filter((tool) => tool.permission === "ask").map((tool) => tool.name),
 

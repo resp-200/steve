@@ -396,6 +396,8 @@ textarea.mono, input.mono, select.mono { font-family: var(--mono); font-size: 12
 .modal-foot { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .modal-foot .muted { flex: 1; }
 .picker-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 140px; max-height: 46vh; }
+.wechat-qr { display: flex; align-items: center; justify-content: center; min-height: 232px; background: #ffffff; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.wechat-qr img { width: 220px; height: 220px; image-rendering: pixelated; }
 .picker-row { display: grid; grid-template-columns: auto minmax(0, 1.5fr) minmax(0, 1fr); align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; font-weight: 400; }
 .picker-row:hover { background: var(--bg-hover); }
 .picker-row.selected { border-color: var(--primary); background: var(--primary-soft); }
@@ -566,6 +568,7 @@ pre.code {
         <a class="nav-item" href="#overview" data-view="overview"><span class="nav-icon" aria-hidden="true">📊</span><span>概览</span></a>
         <a class="nav-item" href="#providers" data-view="providers"><span class="nav-icon" aria-hidden="true">🧠</span><span>模型供应商</span></a>
         <a class="nav-item" href="#gateways" data-view="gateways"><span class="nav-icon" aria-hidden="true">🌉</span><span>网关</span></a>
+        <a class="nav-item" href="#search" data-view="search"><span class="nav-icon" aria-hidden="true">🔍</span><span>联网搜索</span></a>
         <a class="nav-item" href="#schedules" data-view="schedules"><span class="nav-icon" aria-hidden="true">⏰</span><span>定时任务</span></a>
         <a class="nav-item" href="#system" data-view="system"><span class="nav-icon" aria-hidden="true">⚙️</span><span>系统</span></a>
       </nav>
@@ -617,6 +620,7 @@ pre.code {
                 <th>默认模型</th>
                 <th>可用模型</th>
                 <th>思考</th>
+                <th>图片</th>
                 <th>请求头</th>
                 <th>状态</th>
                 <th>操作</th>
@@ -668,6 +672,10 @@ pre.code {
               </div>
               <div class="field full">
                 <label class="check"><input type="checkbox" id="pv-reasoning"> 开启思考（reasoning）</label>
+              </div>
+              <div class="field full">
+                <label class="check"><input type="checkbox" id="pv-images"> 支持图片（vision）</label>
+                <span class="hint">默认开启：发给模型的图片才会被看见。只有确认这个模型是纯文本模型时才取消勾选。</span>
               </div>
               <div class="field full">
                 <div class="label-row">
@@ -749,6 +757,22 @@ pre.code {
             </div>
           </form>
         </div>
+        <div class="card card-pad mt">
+          <div class="card-head">
+            <div>
+              <div class="card-title">微信 ClawBot <span id="wechatStatus"></span></div>
+              <div class="card-sub">用手机微信扫码登录，登录记录写在 <span class="mono" id="wechatFile">~/.steve/wechat.json</span>；保存后需重启服务生效。默认只有扫码的那个号能让它做事。</div>
+            </div>
+          </div>
+          <div class="kv-list" id="wechatDetails">
+            <div class="loading">加载中…</div>
+          </div>
+          <div class="form-actions">
+            <button type="button" class="btn primary" id="wechatLoginBtn">扫码登录</button>
+            <button type="button" class="btn secondary" id="wechatLogoutBtn">退出登录</button>
+            <span class="muted small" id="wechatHint">登录用的是 ClawBot 官方二维码；扫码后本机保存 token。</span>
+          </div>
+        </div>
         <div class="planned-grid">
           <div class="planned">
             <h3>💬 企业微信</h3>
@@ -758,6 +782,67 @@ pre.code {
             <h3>🐧 QQ</h3>
             <p>规划中：QQ 机器人接入。</p>
           </div>
+        </div>
+      </section>
+
+      <!-- 联网搜索 -->
+      <section class="view" id="view-search" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">联网搜索</h1>
+            <p class="page-desc">决定 <span class="mono">web_search</span> 用谁的数据。不配任何 key 也能搜（走 DuckDuckGo），配了 key 的会自动优先；保存后<b>下一个会话</b>即生效，无需重启。</p>
+          </div>
+        </div>
+        <div class="card card-pad">
+          <div class="card-head">
+            <div>
+              <div class="card-title">当前搜索源 <span id="searchActive"></span></div>
+              <div class="card-sub" id="searchActiveNote"></div>
+            </div>
+          </div>
+          <div class="kv-list" id="searchProviders">
+            <div class="loading">加载中…</div>
+          </div>
+        </div>
+        <div class="card card-pad mt">
+          <div class="card-head">
+            <div>
+              <div class="card-title">API Key</div>
+              <div class="card-sub">写入 <span class="mono">~/.steve/.env</span>；key 保存后不回显，留空表示保持不变。</div>
+            </div>
+          </div>
+          <form id="searchForm" novalidate>
+            <div class="form-grid">
+              <div class="field">
+                <label for="search-tavily">Tavily API Key（<a href="https://app.tavily.com" target="_blank" rel="noopener">获取</a>，每月 1000 次免费）</label>
+                <input id="search-tavily" type="password" placeholder="留空保持不变" autocomplete="new-password">
+              </div>
+              <div class="field">
+                <label for="search-exa">Exa API Key（<a href="https://dashboard.exa.ai" target="_blank" rel="noopener">获取</a>）</label>
+                <input id="search-exa" type="password" placeholder="留空保持不变" autocomplete="new-password">
+              </div>
+              <div class="field">
+                <label for="search-brave">Brave API Key（<a href="https://brave.com/search/api" target="_blank" rel="noopener">获取</a>，有免费额度）</label>
+                <input id="search-brave" type="password" placeholder="留空保持不变" autocomplete="new-password">
+              </div>
+              <div class="field">
+                <label for="search-provider">优先使用</label>
+                <select id="search-provider">
+                  <option value="">自动（有 key 用有 key 的）</option>
+                  <option value="tavily">Tavily</option>
+                  <option value="exa">Exa</option>
+                  <option value="brave">Brave</option>
+                  <option value="duckduckgo">DuckDuckGo（无 key）</option>
+                  <option value="wikipedia">Wikipedia（无 key）</option>
+                  <option value="none">关闭搜索</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn primary" id="searchSaveBtn">保存</button>
+              <span class="muted small">点名但不填 key 会关掉搜索，不会偷偷换成别家。</span>
+            </div>
+          </form>
         </div>
       </section>
 
@@ -883,6 +968,33 @@ pre.code {
           <div class="card card-pad">
             <div class="card-head">
               <div>
+                <div class="card-title">上下文窗口</div>
+                <div class="card-sub">模型一次能装下多少 token，以及单次回复最多写多少。史蒂夫按窗口决定何时压缩历史：值太小会早早丢上下文，值大过模型真实能力则请求会被服务商拒绝。保存后需要重启服务才生效。</div>
+              </div>
+              <span id="contextWindowBadge" class="badge muted">加载中</span>
+            </div>
+            <form id="contextForm" novalidate>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="contextWindow">窗口大小（tokens）</label>
+                  <input id="contextWindow" type="number" class="mono" min="1000" max="10000000" step="1000" placeholder="350000" inputmode="numeric">
+                  <div class="card-sub" id="contextWindowHint"></div>
+                </div>
+                <div class="field">
+                  <label for="maxTokens">单次回复上限（tokens）</label>
+                  <input id="maxTokens" type="number" class="mono" min="1000" max="10000000" step="1000" placeholder="8192" inputmode="numeric">
+                  <div class="card-sub" id="maxTokensHint"></div>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="contextSaveBtn">保存窗口设置</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
                 <div class="card-title">角色设定</div>
                 <div class="card-sub">史蒂夫自带身份与工作方式；这里写你的额外要求，会叠加在内置提示词之上。留空表示不加。</div>
               </div>
@@ -964,13 +1076,32 @@ pre.code {
       </div>
     </div>
   </div>
+  <div class="modal-backdrop" id="wechatLogin" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="wechatLoginTitle">
+      <div class="modal-head">
+        <div class="modal-title" id="wechatLoginTitle">微信扫码登录</div>
+        <button type="button" class="icon-btn" id="wechatLoginClose" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small" id="wechatLoginNote">用手机微信扫描下面的二维码，并在手机上确认登录。</p>
+        <div class="wechat-qr" id="wechatQr">
+          <div class="loading" id="wechatQrLoading">正在获取二维码…</div>
+          <img id="wechatQrImage" alt="微信登录二维码" hidden>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted small" id="wechatLoginStatus">等待扫码…</span>
+        <button type="button" class="btn ghost" id="wechatLoginCancel">取消</button>
+      </div>
+    </div>
+  </div>
   <div class="toasts" id="toasts" aria-live="polite"></div>
 </div>
 <script>
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -989,6 +1120,7 @@ pre.code {
     catalogUrl: "",
     pickerSelected: {},
     gateways: null,
+    search: null,
     schedules: [],
     watchFile: "",
     editingScheduleName: "",
@@ -1334,6 +1466,7 @@ pre.code {
     }
     if (state.current === "providers") loadProviders();
     else if (state.current === "gateways") loadGateways();
+    else if (state.current === "search") loadSearch();
     else if (state.current === "schedules") loadSchedules();
     else if (state.current === "system") loadSystem();
     else loadOverview();
@@ -1464,6 +1597,7 @@ pre.code {
       html += '<td class="cell-mono">' + escapeHtml(display(provider.defaultModel)) + "</td>";
       html += '<td><span title="' + escapeHtml(modelTitle) + '">' + escapeHtml(String(models.length)) + " 个</span></td>";
       html += "<td>" + (provider.reasoning === true ? badge("开启", "ok") : badge("关闭", "muted")) + "</td>";
+      html += "<td>" + (provider.images === false ? badge("不支持", "muted") : badge("支持", "ok")) + "</td>";
       // Header names only: values are on the edit form, and the row stays narrow.
       var headerNames = provider && provider.headers && typeof provider.headers === "object" ? Object.keys(provider.headers) : [];
       html += "<td>" + (headerNames.length === 0 ? badge("无", "muted") : badge(String(headerNames.length) + " 个", "info") + ' <span class="hint" title="' + escapeHtml(headerNames.join(", ")) + '">' + escapeHtml(headerNames.slice(0, 2).join(", ")) + (headerNames.length > 2 ? " …" : "") + "</span>") + "</td>";
@@ -1542,6 +1676,8 @@ pre.code {
     enrichModelRows(provider);
     var reasoningInput = byId("pv-reasoning");
     if (reasoningInput) reasoningInput.checked = !!(provider && provider.reasoning);
+    var imagesInput = byId("pv-images");
+    if (imagesInput) imagesInput.checked = !(provider && provider.images === false);
     var headersInput = byId("pv-headers");
     if (headersInput) headersInput.value = headersToText(provider && provider.headers);
     var hostsInput = byId("pv-hosts");
@@ -1776,7 +1912,8 @@ pre.code {
       baseUrl: valueOf("pv-baseUrl").trim(),
       defaultModel: valueOf("pv-defaultModel").trim(),
       models: state.modelRows.map(function (row) { return String(row.id || "").trim(); }).filter(function (id) { return id !== ""; }),
-      reasoning: !!(byId("pv-reasoning") && byId("pv-reasoning").checked)
+      reasoning: !!(byId("pv-reasoning") && byId("pv-reasoning").checked),
+      images: !!(byId("pv-images") && byId("pv-images").checked)
     };
     var headers = parseHeadersText(valueOf("pv-headers"));
     if (headers === null) {
@@ -1881,6 +2018,143 @@ pre.code {
     }
     var apiBaseInput = byId("gw-apiBase");
     if (apiBaseInput) apiBaseInput.value = feishu.apiBase || "";
+    renderWechat(data.wechat || {});
+  }
+
+  function renderWechat(wechat) {
+    var statusElement = byId("wechatStatus");
+    if (statusElement) {
+      if (wechat.willAnswer === true) statusElement.innerHTML = badge("已登录", "ok");
+      else if (wechat.enabled === true) statusElement.innerHTML = badge("登录了但谁都不答", "warn");
+      else statusElement.innerHTML = badge("未登录", "muted");
+    }
+    var fileElement = byId("wechatFile");
+    if (fileElement && wechat.sessionFile) fileElement.textContent = wechat.sessionFile;
+    var details = byId("wechatDetails");
+    if (details) {
+      var rows = "";
+      rows += kvRow("登录状态", wechat.enabled === true ? badge("已登录", "ok") : badge("未登录", "muted"));
+      rows += kvRow("本进程是否启用", wechat.loginConfigured === true ? badge("启用", "ok") : badge("未启用", "warn"));
+      rows += kvRow("扫码的号", '<span class="mono">' + escapeHtml(display(wechat.ownerId)) + "</span>");
+      rows += kvRow("机器人 ID", '<span class="mono">' + escapeHtml(display(wechat.botId)) + "</span>");
+      rows += kvRow("服务地址", '<span class="mono">' + escapeHtml(display(wechat.baseUrl)) + "</span>");
+      rows += kvRow("登录时间", escapeHtml(display(wechat.loginTime)));
+      var allowed = Array.isArray(wechat.allowList) ? wechat.allowList : [];
+      rows += kvRow("额外的白名单", allowed.length > 0 ? '<span class="mono">' + escapeHtml(allowed.join(", ")) + "</span>" : badge("无", "muted"));
+      if (wechat.note) rows += kvRow("提示", '<span class="small">' + escapeHtml(String(wechat.note)) + "</span>");
+      details.innerHTML = rows;
+    }
+    var loginBtn = byId("wechatLoginBtn");
+    if (loginBtn) loginBtn.disabled = wechat.enabled === true;
+    var logoutBtn = byId("wechatLogoutBtn");
+    if (logoutBtn) logoutBtn.disabled = wechat.enabled !== true;
+  }
+
+  var wechatLoginPolling = false;
+  var wechatLoginTimer = null;
+
+  // The QR is fetched first and the scan is polled second, so both steps are
+  // ordinary short requests: a single blocking call could only show the code
+  // after the user had already scanned it, and it held the console's login lock
+  // the whole time.
+  function wechatLoginRequest(method, path) {
+    return api(path, { method: method });
+  }
+
+  function showWechatQr(qr) {
+    var image = byId("wechatQrImage");
+    var loading = byId("wechatQrLoading");
+    if (image) {
+      if (qr && qr.image) {
+        image.setAttribute("src", String(qr.image));
+        image.hidden = false;
+      } else {
+        image.removeAttribute("src");
+        image.hidden = true;
+      }
+    }
+    if (loading) loading.hidden = true;
+  }
+
+  function setWechatLoginStatus(text) {
+    var status = byId("wechatLoginStatus");
+    if (status) status.textContent = text;
+  }
+
+  function pollWechatLogin() {
+    if (!wechatLoginPolling) return;
+    wechatLoginRequest("GET", "/admin/api/gateways/wechat/login/status").then(function (data) {
+      if (!wechatLoginPolling) return;
+      if (data && data.state === "confirmed") {
+        wechatLoginPolling = false;
+        closeWechatLogin();
+        toast("微信登录成功，重启服务后生效", "success");
+        showRestartBanner();
+        loadGateways();
+        return;
+      }
+      if (data && data.state === "expired") {
+        showWechatQr(data.qr);
+        setWechatLoginStatus("二维码已过期，已换一张，请重新扫描");
+      }
+      wechatLoginTimer = window.setTimeout(pollWechatLogin, 1200);
+    }).catch(function (error) {
+      if (!wechatLoginPolling) return;
+      // 409 means the server already dropped the login (timeout, cancel, or a
+      // restart): stopping the poll is the honest response, not retrying.
+      wechatLoginPolling = false;
+      closeWechatLogin();
+      toast("微信登录失败：" + (error && error.message ? error.message : String(error)), "error");
+    });
+  }
+
+  function openWechatLogin() {
+    var backdrop = byId("wechatLogin");
+    if (!backdrop) return;
+    backdrop.hidden = false;
+    var image = byId("wechatQrImage");
+    var loading = byId("wechatQrLoading");
+    if (image) { image.hidden = true; image.removeAttribute("src"); }
+    if (loading) loading.hidden = false;
+    setWechatLoginStatus("正在向微信申请二维码…");
+    wechatLoginRequest("POST", "/admin/api/gateways/wechat/login").then(function (data) {
+      showWechatQr(data && data.qr);
+      setWechatLoginStatus("用手机微信扫描上面的二维码，并在手机上确认登录");
+      wechatLoginPolling = true;
+      wechatLoginTimer = window.setTimeout(pollWechatLogin, 1200);
+    }).catch(function (error) {
+      closeWechatLogin();
+      toast("微信登录失败：" + (error && error.message ? error.message : String(error)), "error");
+    });
+  }
+
+  function closeWechatLogin() {
+    var wasPolling = wechatLoginPolling;
+    wechatLoginPolling = false;
+    if (wechatLoginTimer) {
+      window.clearTimeout(wechatLoginTimer);
+      wechatLoginTimer = null;
+    }
+    var backdrop = byId("wechatLogin");
+    if (backdrop) backdrop.hidden = true;
+    // Tell the server nobody is waiting, or the next click would be refused
+    // because the abandoned login still holds the lock.
+    if (wasPolling) wechatLoginRequest("POST", "/admin/api/gateways/wechat/login/cancel").catch(function () {});
+  }
+
+  function logoutWechat() {
+    if (!window.confirm("确定退出微信登录吗？退出后微信消息将不再被处理，需要重新扫码。")) return;
+    var button = byId("wechatLogoutBtn");
+    setBusy(button, true, "退出中…");
+    api("/admin/api/gateways/wechat/logout", { method: "POST" }).then(function () {
+      setBusy(button, false);
+      toast("已退出微信登录，重启服务后生效", "success");
+      showRestartBanner();
+      return loadGateways();
+    }).catch(function (error) {
+      setBusy(button, false);
+      fail(error);
+    });
   }
 
   function saveGateway() {
@@ -1941,6 +2215,119 @@ pre.code {
     }).catch(function (error) {
       setBusy(button, false);
       fail(error);
+    });
+  }
+
+  /* ---------- 联网搜索 ---------- */
+
+  function loadSearch() {
+    return api("/admin/api/search").then(function (data) {
+      state.search = data || {};
+      renderSearch();
+    }).catch(fail);
+  }
+
+  function renderSearch() {
+    var data = state.search || {};
+    var providers = Array.isArray(data.providers) ? data.providers : [];
+    var active = data.active;
+    var badgeElement = byId("searchActive");
+    if (badgeElement) {
+      if (!active) badgeElement.innerHTML = badge("已关闭", "warn");
+      else {
+        var current = providers.filter(function (item) { return item.id === active; })[0];
+        badgeElement.innerHTML = badge((current ? current.label : active), current && !current.keyless ? "ok" : "muted") +
+          (current && !current.keyless ? "" : ' <span class="muted small">无 key，可能不稳定</span>');
+      }
+    }
+    var note = byId("searchActiveNote");
+    if (note) {
+      var pinnedWithoutKey = data.pinned && !active;
+      if (pinnedWithoutKey) {
+        note.innerHTML = '已指定 <span class="mono">WEB_SEARCH_PROVIDER=' + escapeHtml(String(data.requested)) + '</span>，但它需要的 key 没有配置，所以 <span class="mono">web_search</span> 不会注册。填上 key 或把「优先使用」改回自动。';
+      } else if (!active) {
+        note.textContent = "web_search 已关闭，只保留 web_fetch。";
+      } else {
+        note.textContent = data.pinned ? "已显式指定，不会自动换源。" : "自动选择：有 key 的优先于无 key 的。";
+      }
+    }
+
+    var list = byId("searchProviders");
+    if (list) {
+      var rows = "";
+      providers.forEach(function (provider) {
+        var status = provider.hasKey ? badge("已配置", "ok") : provider.keyless ? badge("无需 key", "muted") : badge("未配置", "muted");
+        rows += kvRow(
+          escapeHtml(provider.label),
+          status + (provider.hasKey && provider.envKey
+            ? ' <button type="button" class="btn small secondary" data-clear-search="' + escapeHtml(provider.id) + '">清除</button>'
+            : "") + ' <button type="button" class="btn small secondary" data-test-search="' + escapeHtml(provider.id) + '">测试</button>' +
+            '<div class="muted small">' + escapeHtml(provider.blurb) + (provider.envKey ? ' · <span class="mono">' + escapeHtml(provider.envKey) + "</span>" : "") + "</div>"
+        );
+      });
+      rows += '<div class="muted small" id="searchTestResult"></div>';
+      list.innerHTML = rows;
+    }
+
+    var select = byId("search-provider");
+    if (select) select.value = data.requested ? String(data.requested) : "";
+  }
+
+  function saveSearch() {
+    var body = {};
+    ["tavily", "exa", "brave"].forEach(function (id) {
+      var value = valueOf("search-" + id).trim();
+      if (value) body[id] = value;
+    });
+    var select = byId("search-provider");
+    var provider = select ? select.value : "";
+    var current = state.search || {};
+    var currentRequested = current.requested ? String(current.requested) : "";
+    if (provider !== currentRequested) body.provider = provider;
+    if (Object.keys(body).length === 0) {
+      toast("没有需要保存的改动", "error");
+      return;
+    }
+    var button = byId("searchSaveBtn");
+    setBusy(button, true, "保存中…");
+    api("/admin/api/search/save", { method: "POST", body: body }).then(function () {
+      setBusy(button, false);
+      ["tavily", "exa", "brave"].forEach(function (id) {
+        var input = byId("search-" + id);
+        if (input) input.value = "";
+      });
+      toast("已保存，下一个会话生效", "success");
+      return loadSearch();
+    }).catch(function (error) {
+      setBusy(button, false);
+      fail(error);
+    });
+  }
+
+  function clearSearchKey(id) {
+    if (!window.confirm("确定清除 " + id + " 的 API Key 吗？")) return;
+    api("/admin/api/search/save", { method: "POST", body: { clear: id } }).then(function () {
+      toast("已清除 " + id + " 的 key", "success");
+      return loadSearch();
+    }).catch(fail);
+  }
+
+  function testSearch(id) {
+    var target = byId("searchTestResult");
+    if (target) target.textContent = "正在用 " + id + " 发一次真实查询…";
+    var draftInput = byId("search-" + id);
+    var body = { provider: id, query: "web search connectivity check" };
+    if (draftInput && draftInput.value.trim()) body.key = draftInput.value.trim();
+    api("/admin/api/search/test", { method: "POST", body: body }).then(function (data) {
+      if (!target) return;
+      if (data && data.ok) {
+        var titles = (data.sample || []).map(function (item) { return item.title; }).join(" / ");
+        target.innerHTML = '<span style="color:var(--success)">✓ ' + escapeHtml(id) + " 可用，" + data.count + " 条结果，" + data.elapsedMs + 'ms</span> <span class="muted small">' + escapeHtml(titles) + "</span>";
+      } else {
+        target.innerHTML = '<span style="color:var(--danger)">✗ ' + escapeHtml(id) + " 不可用：" + escapeHtml(String((data && data.error) || "unknown error")) + "</span>";
+      }
+    }).catch(function (error) {
+      if (target) target.innerHTML = '<span style="color:var(--danger)">✗ ' + escapeHtml(String(error && error.message ? error.message : error)) + "</span>";
     });
   }
 
@@ -2128,6 +2515,7 @@ pre.code {
       state.system = data || {};
       state.sysFiles = Array.isArray(data && data.files) ? data.files : [];
       renderSystem();
+      renderContextWindow();
       return loadSelectedFile();
     }).catch(fail);
   }
@@ -2194,6 +2582,80 @@ pre.code {
     });
   }
 
+  function formatWindow(value) {
+    var number = Number(value);
+    if (!isFinite(number) || number <= 0) return "-";
+    if (number >= 1000000 && number % 100000 === 0) return (number / 1000000) + "M";
+    if (number >= 1000 && number % 1000 === 0) return (number / 1000) + "k";
+    return String(number);
+  }
+
+  function renderContextWindow() {
+    var system = state.system || {};
+    var windowInput = byId("contextWindow");
+    if (windowInput) windowInput.value = system.contextWindow ? String(system.contextWindow) : "";
+    var replyInput = byId("maxTokens");
+    if (replyInput) replyInput.value = system.maxTokens ? String(system.maxTokens) : "";
+    var source = system.contextWindowSource ? String(system.contextWindowSource) : "default";
+    var window = system.contextWindow ? Number(system.contextWindow) : 0;
+    var badgeElement = byId("contextWindowBadge");
+    if (badgeElement) {
+      if (source === "env") badgeElement.innerHTML = badge("来自环境变量", "warn");
+      else if (source === "admin") badgeElement.innerHTML = badge("来自 admin.json", "muted");
+      else badgeElement.innerHTML = badge("默认值", "muted");
+    }
+    var hint = byId("contextWindowHint");
+    if (hint) {
+      if (source === "env") {
+        hint.textContent = "当前生效 " + formatWindow(window) + "：进程读到了 LLM_CONTEXT_WINDOW=" + Number(system.contextWindowEnv || 0) +
+          "，它的优先级高于这里。要在这里改，先从 ~/.steve/.env 里删掉 LLM_CONTEXT_WINDOW 再重启。";
+      } else {
+        hint.textContent = "当前生效 " + formatWindow(window) + "（约 " + formatWindow(Math.floor(window * 0.75)) + " 时开始压缩历史）。上限 " +
+          formatWindow(system.contextWindowMax || 10000000) + "。";
+      }
+    }
+    var replyHint = byId("maxTokensHint");
+    if (replyHint) {
+      if (system.maxTokensSource === "env") {
+        replyHint.textContent = "当前生效 " + formatWindow(system.maxTokens) + "：进程读到了 LLM_MAX_TOKENS=" + Number(system.maxTokensEnv || 0) +
+          "，它的优先级高于这里。要在这里改，先从 ~/.steve/.env 里删掉 LLM_MAX_TOKENS 再重启。";
+      } else {
+        replyHint.textContent = "当前生效 " + formatWindow(system.maxTokens || 8192) + "。太大会拖长每次请求，太小会截断长回答。";
+      }
+    }
+  }
+
+  function saveContextWindow() {
+    var raw = valueOf("contextWindow").trim().replace(/[,\uFF0C_\s]/g, "");
+    var rawReply = valueOf("maxTokens").trim().replace(/[,\uFF0C_\s]/g, "");
+    var button = byId("contextSaveBtn");
+    if (raw === "" || !/^[0-9]+$/.test(raw)) {
+      toast("请填写窗口大小（正整数 tokens）", "warn");
+      return;
+    }
+    if (rawReply === "" || !/^[0-9]+$/.test(rawReply)) {
+      toast("请填写单次回复上限（正整数 tokens）", "warn");
+      return;
+    }
+    setBusy(button, true, "保存中…");
+    api("/admin/api/system/save", { method: "POST", body: { contextWindow: Number(raw), maxTokens: Number(rawReply) } }).then(function (data) {
+      setBusy(button, false);
+      if (data && data.restartRequired) {
+        toast("窗口设置已保存，重启服务后生效", "success");
+        showRestartBanner();
+      } else {
+        toast("窗口设置未变化", "success");
+      }
+      if (data && (data.contextWindowSource === "env" || data.maxTokensSource === "env")) {
+        toast("注意：LLM_CONTEXT_WINDOW / LLM_MAX_TOKENS 仍然优先生效，需从 .env 删除后重启", "warn");
+      }
+      return loadSystem();
+    }).catch(function (error) {
+      setBusy(button, false);
+      fail(error);
+    });
+  }
+
   function saveSystem() {
     var level = valueOf("logLevel") || "info";
     var logDir = valueOf("logDir").trim();
@@ -2235,14 +2697,43 @@ pre.code {
     if (banner) banner.hidden = true;
   }
 
+  /* 重启：服务自己会退出并拉起新进程（steve start 的父进程看管，或者派生一个
+     steve-reload）。页面这边只需要等到它回来 —— 轮询 /admin/api/system 直到成功。 */
+  var RESTART_POLL_MS = 1000;
+  var RESTART_GIVE_UP_MS = 60000;
+
+  function waitForServiceBack() {
+    var started = Date.now();
+    function tick() {
+      if (Date.now() - started > RESTART_GIVE_UP_MS) {
+        setConn("bad", "没等到服务");
+        toast("重启后 60 秒仍未恢复连接，请用 steve status 在终端确认", "error");
+        return;
+      }
+      setTimeout(function () {
+        api("/admin/api/system").then(function () {
+          setConn("ok", "已连接");
+          hideRestartBanner();
+          toast("服务已重启", "success");
+          loadOverview();
+        }).catch(function () {
+          // 正常：旧进程正在退出或新进程还没监听，继续等。
+          tick();
+        });
+      }, RESTART_POLL_MS);
+    }
+    tick();
+  }
+
   function restartService(button) {
-    if (!window.confirm("确定要重启 Steve 服务吗？重启由 supervisor 接管，进行中的请求可能中断。")) return;
+    if (!window.confirm("确定要重启 Steve 服务吗？进行中的请求可能中断，重启后页面会自动重连。")) return;
     setBusy(button, true, "提交中…");
     api("/admin/api/system/restart", { method: "POST", body: {} }).then(function () {
       setBusy(button, false);
       hideRestartBanner();
       setConn("idle", "重启中…");
-      toast("重启指令已提交，服务将由 supervisor 接管", "success");
+      toast("重启指令已提交，正在等服务回来…", "success");
+      waitForServiceBack();
     }).catch(function (error) {
       setBusy(button, false);
       fail(error);
@@ -2382,6 +2873,33 @@ pre.code {
     });
     var gatewayClearBtn = byId("gatewayClearBtn");
     if (gatewayClearBtn) gatewayClearBtn.addEventListener("click", clearGateway);
+    var wechatLoginBtn = byId("wechatLoginBtn");
+    if (wechatLoginBtn) wechatLoginBtn.addEventListener("click", openWechatLogin);
+    var wechatLogoutBtn = byId("wechatLogoutBtn");
+    if (wechatLogoutBtn) wechatLogoutBtn.addEventListener("click", logoutWechat);
+    var wechatLoginClose = byId("wechatLoginClose");
+    if (wechatLoginClose) wechatLoginClose.addEventListener("click", closeWechatLogin);
+    var wechatLoginCancel = byId("wechatLoginCancel");
+    if (wechatLoginCancel) wechatLoginCancel.addEventListener("click", closeWechatLogin);
+    var wechatLoginBackdrop = byId("wechatLogin");
+    if (wechatLoginBackdrop) wechatLoginBackdrop.addEventListener("click", function (event) {
+      if (event.target === wechatLoginBackdrop) closeWechatLogin();
+    });
+
+    var searchForm = byId("searchForm");
+    if (searchForm) searchForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      saveSearch();
+    });
+    var searchProviders = byId("searchProviders");
+    if (searchProviders) searchProviders.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var clearId = target.getAttribute("data-clear-search");
+      var testId = target.getAttribute("data-test-search");
+      if (clearId) clearSearchKey(clearId);
+      else if (testId) testSearch(testId);
+    });
 
     var scheduleNewBtn = byId("scheduleNewBtn");
     if (scheduleNewBtn) scheduleNewBtn.addEventListener("click", function () {
@@ -2401,6 +2919,12 @@ pre.code {
     if (logForm) logForm.addEventListener("submit", function (event) {
       event.preventDefault();
       saveSystem();
+    });
+
+    var contextForm = byId("contextForm");
+    if (contextForm) contextForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      saveContextWindow();
     });
 
     var personaForm = byId("personaForm");

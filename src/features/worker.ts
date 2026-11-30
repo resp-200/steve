@@ -27,6 +27,10 @@ import type { EnvironmentSnapshot } from "./environment.js";
 import { normalizeKernelEvent } from "./normalize.js";
 import { foldTranscript } from "./state-fold.js";
 import { runTurn, type PromptOptions, type TurnDriver } from "./retry.js";
+import { createContextCompactor } from "./compaction-hook.js";
+import { resolveCompactionPolicy } from "./compaction.js";
+import { createSummaryStreamer } from "./compaction-summary.js";
+import { createStreamFn } from "../model/stream.js";
 import { isStreamId, type StreamEventInput, type StreamLog } from "./stream-log.js";
 import type { Logger } from "../types.js";
 
@@ -40,7 +44,12 @@ export interface RunInput {
 	 */
 	append?: boolean;
 	/** Channel the run answers on, when it answers a person rather than a timer. */
-	scene?: "feishu";
+	scene?: "feishu" | "wechat";
+	/**
+	 * Tools only this run may use. A Feishu run gets `send_feishu_card` here
+	 * because a card can only answer the message that started the run.
+	 */
+	extraTools?: readonly AgentTool<any>[];
 }
 
 export interface SubmitResult {
@@ -80,7 +89,12 @@ export interface RunAgentContext {
 	tools: AgentTool<any>[];
 	config: AppConfig;
 	/** Set by the host when the run answers a message on that channel; picks the scene prompt. */
-	scene?: "feishu";
+	scene?: "feishu" | "wechat";
+	/**
+	 * The transcript at the moment a compaction happened, read back by the
+	 * worker so `onCompaction` can log the summary the model actually saw.
+	 */
+	transcript?: AgentMessage[];
 	/** Ends the run as cancelled (used when a parked approval times out). */
 	cancel?: (reason?: string) => void;
 }
@@ -98,6 +112,8 @@ export interface RunWorkerOptions {
 	 * second read of data it already has.
 	 */
 	readState?(streamId: string): Promise<AgentMessage[]>;
+	/** Resolves `blob:` references when the transcript is folded from the log. */
+	readBlob?: (reference: string) => { data: string; mimeType: string } | undefined;
 	resolveEnvironment(streamId: string, mode: RunMode): Promise<EnvironmentSnapshot>;
 	/**
 	 * Tool catalog of this process; runs only get the ones their snapshot allows.
@@ -110,6 +126,12 @@ export interface RunWorkerOptions {
 	 * user watching, so the prompt says so instead of letting the model ask.
 	 */
 	systemPrompt?: string;
+	/**
+	 * When `systemPrompt` is a fixed string (a caller-supplied override), this
+	 * supplies the editable parts (persona, identity) that still change between
+	 * runs; called per run.
+	 */
+	refreshPrompt?: () => { persona?: string; identity?: string } | undefined | Promise<{ persona?: string; identity?: string } | undefined>;
 	/** Kernel hooks the host assembles (extension gate, permissions, context). */
 	hooks?: KernelHooks;
 	retries?: number;
@@ -125,8 +147,15 @@ export interface RunWorkerOptions {
 	 * (HTTP endpoint, CLI prompt, ACP client) through an approval gate.
 	 */
 	approvals?: (context: RunAgentContext, request: { toolName: string; args: unknown }) => Promise<WorkerApproval>;
+	/**
+	 * Called once per compaction in a run. A background run's transcript comes
+	 * from the stream, so a compaction that the log never hears about is undone
+	 * by the next run's fold — this is where a host appends the `compaction`
+	 * event.
+	 */
+	onCompaction?: (context: RunAgentContext, result: { droppedMessages: number; keptMessages: number; before: number; after: number }) => void | Promise<void>;
 	/** Test seam; the default builds a one-shot kernel agent. */
-	createAgent?: (context: RunAgentContext) => WorkerAgent;
+	createAgent?: (context: RunAgentContext) => WorkerAgent | Promise<WorkerAgent>;
 }
 
 /** How one run ended, as the log records it (§4.2). */
@@ -239,11 +268,18 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 		}
 	};
 
-	/** Tools the run may use: exactly the ones its snapshot names. */
-	const selectTools = (environment: EnvironmentSnapshot): AgentTool<any>[] => {
+	/**
+	 * Tools the run may use: exactly the ones its snapshot names, plus any the
+	 * input brought along. Per-run tools bypass the snapshot on purpose — they are
+	 * not part of the process catalog and cannot outlive the run that added them.
+	 */
+	const selectTools = (environment: EnvironmentSnapshot, extra: readonly AgentTool<any>[] = []): AgentTool<any>[] => {
 		const allowed = new Set(environment.tools.map((tool) => tool.name));
 		const catalog = typeof options.tools === "function" ? options.tools() : options.tools ?? [];
-		return catalog.filter((tool) => allowed.has(tool.name));
+		const selected = catalog.filter((tool) => allowed.has(tool.name));
+		const known = new Set(selected.map((tool) => tool.name));
+		for (const tool of extra) if (!known.has(tool.name)) selected.push(tool);
+		return selected;
 	};
 
 	/**
@@ -283,17 +319,72 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 	 * message, so the scene comes from the context: a message run talks to a person,
 	 * anything else runs unattended.
 	 */
-	const systemPromptFor = (context: { scene?: "feishu"; config: AppConfig }): string => {
+	const systemPromptFor = (
+		context: { scene?: "feishu" | "wechat"; config: AppConfig },
+		editable: { persona?: string; identity?: string } = {},
+	): string => {
 		if (options.systemPrompt !== undefined) return options.systemPrompt;
+		const identity = editable.identity ?? context.config.identity;
+		const persona = editable.persona ?? context.config.persona;
 		const shared = {
-			...(context.config.identity !== undefined ? { identity: context.config.identity } : {}),
-			...(context.config.persona !== undefined ? { persona: context.config.persona } : {}),
+			...(identity !== undefined ? { identity } : {}),
+			...(persona !== undefined ? { persona } : {}),
 		};
-		return context.scene === "feishu" ? composeSystemPrompt({ scene: "feishu", ...shared }) : composeSystemPrompt({ scene: "worker", ...shared });
+		if (context.scene === "feishu") return composeSystemPrompt({ scene: "feishu", ...shared });
+		if (context.scene === "wechat") return composeSystemPrompt({ scene: "wechat", ...shared });
+		return composeSystemPrompt({ scene: "worker", ...shared });
 	};
 
-	const defaultAgent = (context: RunAgentContext): WorkerAgent => {
-		const hooks = hooksFor(context);
+	const defaultAgent = async (context: RunAgentContext): Promise<WorkerAgent> => {
+		const base = hooksFor(context);
+		// A compaction replaces the history this run started from, so the log has to
+		// learn about it: the next run folds the stream, and an uncompacted stream
+		// would hand it the same overflowing transcript again.
+		const headerHook =
+			base?.beforeProviderHeaders === undefined
+				? undefined
+				: (headers: Record<string, string>, model: { id: string; api: string }): void =>
+						base.beforeProviderHeaders!(headers, model as never);
+		const compactor =
+			options.onCompaction === undefined
+				? undefined
+				: createContextCompactor({
+						policy: resolveCompactionPolicy({
+							contextWindow: context.config.model.contextWindow ?? 128_000,
+							maxTokens: context.config.model.maxTokens ?? 8_192,
+						}),
+						summarize: createSummaryStreamer(
+							createStreamFn(
+								() => context.config.apiKey,
+								context.config.authStyle,
+								headerHook,
+								() => context.config.requestHeaders,
+							),
+							context.config.model,
+							headerHook,
+						),
+						log: logger,
+						onCompact: (result) => options.onCompaction!(context, result),
+					});
+		const hooks: KernelHooks | undefined =
+			compactor === undefined
+				? base
+				: {
+						...base,
+						transformContext: async (messages) => (base?.transformContext ? await base.transformContext(messages) : messages),
+						beforePrompt: () => {
+							compactor.beginRun();
+							base?.beforePrompt?.();
+						},
+					};
+		if (compactor !== undefined) {
+			const inner = hooks!.transformContext;
+			hooks!.transformContext = async (messages, signal) => {
+				const refined = inner !== undefined ? await inner(messages, signal) : messages;
+				return compactor.apply(refined, signal);
+			};
+		}
+		const editable = options.refreshPrompt !== undefined ? (await options.refreshPrompt()) ?? {} : {};
 		const agent = createKernelAgent({
 			// Provider request headers follow the background run, not the session:
 			// the run's stream id is the conversation the provider sees.
@@ -302,10 +393,13 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 					? options.config
 					: { ...options.config, requestHeaders: { ...options.config.requestHeaders, sessionId: context.streamId } },
 			tools: context.tools,
-			systemPrompt: systemPromptFor(context),
+			systemPrompt: systemPromptFor(context, editable),
 			...(hooks !== undefined ? { hooks } : {}),
 		});
 		agent.state.messages = [...context.messages];
+		// Hand the hook a live view: by the time it runs, the model's transcript is
+		// the agent's, and that is what the event has to quote.
+		context.transcript = agent.state.messages;
 		return {
 			messages: () => agent.state.messages,
 			setMessages: (messages) => {
@@ -324,8 +418,10 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			const environment = await options.resolveEnvironment(streamId, mode);
 			await options.log.append(streamId, [{ type: "run.started", runId, inputCause, environment, mode }]);
 			const messages =
-				options.readState !== undefined ? await options.readState(streamId) : foldTranscript(await options.log.read(streamId));
-			const tools = selectTools(environment);
+				options.readState !== undefined
+					? await options.readState(streamId)
+					: foldTranscript(await options.log.read(streamId), options.readBlob);
+			const tools = selectTools(environment, input.extraTools);
 			const context: RunAgentContext = {
 				streamId,
 				runId,
@@ -341,7 +437,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 					run.agent?.abort();
 				},
 			};
-			const agent = (options.createAgent ?? defaultAgent)(context);
+			const agent = await (options.createAgent ?? defaultAgent)(context);
 			run.agent = agent;
 
 			// Lifecycle events are appended as they happen; assistant messages only
@@ -361,7 +457,11 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 
 			const driver: TurnDriver = {
 				messages: () => agent.messages(),
-				setMessages: (next) => agent.setMessages(next),
+				setMessages: (next) => {
+				agent.setMessages(next);
+				// The wrapper owns the array it was handed; keep the hook's view current.
+				context.transcript = agent.messages();
+			},
 				prompt: () => agent.proceed(),
 				abort: () => agent.abort(),
 			};

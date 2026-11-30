@@ -92,6 +92,15 @@ function responseEvents(text) {
 }
 
 /* --------------------------------- server -------------------------------- */
+/** True when any message in the payload carries an image block, in either dialect. */
+function payloadHasImage(list) {
+	return list.some(
+		(message) =>
+			Array.isArray(message?.content) &&
+			message.content.some((block) => block?.type === "image" || block?.type === "input_image" || block?.type === "image_url"),
+	);
+}
+
 /* ---------------------------- anthropic messages -------------------------- */
 
 function anthropicEvents(blocks, stopReason, usage) {
@@ -152,6 +161,30 @@ function planToolCall(text) {
 	// Error path: an out-of-workspace path, so the tool result comes back isError.
 	if (text.includes("boom")) return { name: "read_file", input: { path: "/nonexistent/boom.txt" } };
 	if (/\btime\b|几点|时间/i.test(text)) return { name: "get_current_time", input: {} };
+	// Card replies that carry code: card JSON 2.0 is what renders a code block, and
+	// an old tenant rejects it — this is the shape the 1.0 fallback has to survive.
+	if (/\u5e26\u4ee3\u7801\u7684\u5361\u7247|card-with-code/i.test(text)) {
+		return {
+			name: "send_feishu_card",
+			input: {
+				title: "代码卡片",
+				theme: "blue",
+				body: "下面是一段代码：\n\n```ts\nconst a = 1;\n```\n\n以上。",
+			},
+		};
+	}
+	// Feishu card replies: the tool is only offered to runs started by a Feishu
+	// message, so this also proves the per-run tool reached the model.
+	if (/\bcard\b|卡片|feishu_card/i.test(text)) {
+		return {
+			name: "send_feishu_card",
+			input: {
+				title: "卡片回复",
+				theme: "green",
+				body: "**第一行**\n\n- 一条列表\n- 第二条",
+			},
+		};
+	}
 	return undefined;
 }
 
@@ -220,6 +253,107 @@ createServer((req, res) => {
 						: { error: { type: "rate_limit_error", message: "gateway_concurrency_limit", code: "rate_limit_exceeded" } },
 				),
 			);
+			return;
+		}
+
+		// "回显图片" reports what image blocks the model actually received. It is the
+		// only place a test can see that a picture survived every hop: the front end
+		// downloaded it, the run event carried it, the fold rebuilt it as a block.
+		if (asked.includes("回显图片") || payloadHasImage(list)) {
+			// Only the newest message with pictures: a conversation accumulates
+			// earlier turns' images, and counting those would make every turn after
+			// the first report one picture too many.
+			const newest = [...list].reverse().find((message) => Array.isArray(message?.content) && message.content.some((block) => block?.type === "image"));
+			let count = 0;
+			let bytes = 0;
+			let mimeType = "none";
+			for (const block of Array.isArray(newest?.content) ? newest.content : []) {
+				if (block?.type !== "image") continue;
+				const source = block.source ?? block;
+				const data = typeof source.data === "string" ? source.data : "";
+				count += 1;
+				const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+				bytes = Math.max(bytes, Math.floor((data.length * 3) / 4) - pad);
+				mimeType = String(source.media_type ?? source.mimeType ?? block.mimeType ?? "unknown");
+			}
+			const summary = count === 0 ? "图片数量：0" : `图片数量：${count} 类型：${mimeType} 大小：${bytes}`;
+			const events = pathname.endsWith("/messages")
+				? anthropicText(summary)
+				: responsesApi
+					? responseEvents(summary)
+					: completionEvents(summary);
+			streamEvents(res, events);
+			return;
+		}
+
+		// "回显系统提示词" makes the mock quote the prompt back, so an end-to-end
+		// test can see which prompt a live run actually used (prompt edits must
+		// reach a running service, not just a new one).
+		if (/\u56de\u663e\u7cfb\u7edf\u63d0\u793a\u8bcd|echo-system/i.test(asked)) {
+			// Each wire format carries the system prompt somewhere else: Chat
+			// Completions puts it in a leading `system`/`developer` message,
+			// Anthropic and Responses use a top-level field.
+			const leading = list[0];
+			const leadingRole = leading?.role;
+			const leadingSystem =
+				leadingRole === "system" || leadingRole === "developer"
+					? Array.isArray(leading.content)
+						? leading.content.map((block) => (typeof block === "string" ? block : block?.text ?? "")).join("\n")
+						: String(leading.content ?? "")
+					: undefined;
+			const raw = leadingSystem ?? payload.system ?? payload.system_instruction ?? payload.instructions;
+			const system =
+				typeof raw === "string"
+					? raw
+					: Array.isArray(raw)
+						? raw.map((block) => (typeof block === "string" ? block : block?.text ?? "")).join("\n")
+						: "";
+			const quoted = system.includes("# 用户的额外要求") ? "系统提示词包含角色设定：是" : "系统提示词包含角色设定：否";
+			const events = pathname.endsWith("/messages")
+				? anthropicText(quoted)
+				: responsesApi
+					? responseEvents(quoted)
+					: completionEvents(quoted);
+			streamEvents(res, events);
+			return;
+		}
+
+		// "回显 markdown" answers with the constructs Feishu only renders in a
+		// `post` message: a heading, a pipe table, bold, and an inline code span.
+		// If the adapter sends this as `text`, the user reads the source.
+		if (/\u56de\u663e\s*markdown|echo-markdown/i.test(asked)) {
+			const markdown = [
+				"## 标题在这里",
+				"",
+				"| 列一 | 列二 |",
+				"| --- | --- |",
+				"| a | 1 |",
+				"| b | 2 |",
+				"",
+				"**加粗** 和 `行内代码`",
+			].join("\n");
+			const events = pathname.endsWith("/messages")
+				? anthropicText(markdown)
+				: responsesApi
+					? responseEvents(markdown)
+					: completionEvents(markdown);
+			streamEvents(res, events);
+			return;
+		}
+
+		// "回显长文" answers with more than one Feishu message holds, so the split
+		// path (and its `(1/N)` markers) can be seen end to end.
+		if (/\u56de\u663e\u957f\u6587|echo-long/i.test(asked) && !sawToolResult) {
+			// Just over two messages' worth: enough to exercise the split without
+			// the mock's per-event delay turning the reply into a minute of stream.
+			const filler = Array.from({ length: 420 }, () => "这是一段很长的回答，用来撑过单条消息的上限。");
+			const longText = ["## 长文开始", "", ...filler, "", "## 长文结束"].join("\n");
+			const events = pathname.endsWith("/messages")
+				? anthropicText(longText)
+				: responsesApi
+					? responseEvents(longText)
+					: completionEvents(longText);
+			streamEvents(res, events);
 			return;
 		}
 

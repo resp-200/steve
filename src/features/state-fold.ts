@@ -12,6 +12,7 @@
  * a newer log still opens in an older process.
  */
 import type { AgentMessage } from "./contract.js";
+import { COMPACTION_PREFIX } from "./compaction.js";
 import type { PromptImage, RunMode, StreamEvent, TurnUsage } from "./events.js";
 
 /** A read-only projection of a stream, for status endpoints and UIs. */
@@ -59,12 +60,40 @@ const addUsage = (total: TurnUsage, usage: TurnUsage): TurnUsage => ({
 	reasoning: total.reasoning + usage.reasoning,
 });
 
+/**
+ * Images arrive either inline (a small picture written before blob storage
+ * existed) or as a `blob:<sha>` reference. Resolving is the caller's job — the
+ * fold is pure — so an unresolved reference simply drops out of the transcript
+ * rather than becoming a block with no data.
+ */
+type StoredImage = PromptImage | { ref: string; mimeType: string };
+
+function resolveImages(images: readonly StoredImage[] | undefined, read: BlobReader | undefined): PromptImage[] {
+	if (images === undefined || images.length === 0) return [];
+	const resolved: PromptImage[] = [];
+	for (const image of images) {
+		const inline = (image as { data?: unknown }).data;
+		if (typeof inline === "string") {
+			resolved.push({ mimeType: image.mimeType, data: inline });
+			continue;
+		}
+		const reference = (image as { ref?: unknown }).ref;
+		const found = typeof reference === "string" ? read?.(reference) : undefined;
+		if (found !== undefined) resolved.push(found);
+	}
+	return resolved;
+}
+
+/** Resolves a `blob:<sha>` reference to its payload. */
+export type BlobReader = (reference: string) => { data: string; mimeType: string } | undefined;
+
 /** Rebuilds user content: plain text when there are no images, blocks otherwise. */
-function userContent(text: string, images: readonly PromptImage[] | undefined): string | unknown[] {
-	if (images === undefined || images.length === 0) return text;
+function userContent(text: string, images: readonly StoredImage[] | undefined, read: BlobReader | undefined): string | unknown[] {
+	const pictures = resolveImages(images, read);
+	if (pictures.length === 0) return text;
 	const blocks: unknown[] = [];
 	if (text !== "") blocks.push({ type: "text", text });
-	for (const image of images) blocks.push({ type: "image", data: image.data, mimeType: image.mimeType });
+	for (const image of pictures) blocks.push({ type: "image", data: image.data, mimeType: image.mimeType });
 	return blocks;
 }
 
@@ -86,16 +115,21 @@ function isAgentMessage(value: unknown): value is AgentMessage {
  * Events → model context. Only messages that the model actually saw produce a
  * message: streaming deltas are rendering detail, and a failed turn that never
  * ran a tool leaves no trace (the old `messages.slice(0, before)` rollback).
+ *
+ * `truncated` means the event was too big to store and lost detail — it does
+ * not mean the message is up for debate. A user message is the backbone of the
+ * conversation: dropping it leaves an assistant turn ending the transcript, and
+ * the next run cannot continue from there. So truncation clips payloads, and
+ * the message itself always survives.
  */
-export function foldTranscript(events: readonly StreamEvent[]): AgentMessage[] {
+export function foldTranscript(events: readonly StreamEvent[], read?: BlobReader): AgentMessage[] {
 	const messages: AgentMessage[] = [];
 	for (const event of events) {
-		if (event.truncated === true) continue;
 		switch (event.type) {
 			case "user.message": {
 				messages.push({
 					role: "user",
-					content: userContent(event.text, event.images),
+					content: userContent(event.text ?? "", event.images as readonly StoredImage[] | undefined, read),
 					timestamp: event.ts,
 				} as AgentMessage);
 				break;
@@ -104,12 +138,35 @@ export function foldTranscript(events: readonly StreamEvent[]): AgentMessage[] {
 				if (isAgentMessage(event.message)) messages.push(event.message);
 				break;
 			}
+			case "compaction": {
+				// The log replays what the model saw: the summary replaced everything
+				// before it, so folding the untouched history would undo the compaction
+				// and walk straight back into the overflow it was there to prevent.
+				// The event names how many trailing messages the model kept, so the
+				// ones before them are exactly what the summary speaks for. Anything
+				// older that somehow survived goes too: the summary already covers it,
+				// and keeping both would undo the compaction on the next restore.
+				const kept = typeof event.keptMessages === "number" && event.keptMessages >= 0 ? event.keptMessages : 0;
+				// A claimed tail longer than the messages folded so far means the log lost
+				// messages; keeping the ones it does hold would resurrect history that the
+				// summary already replaced, so keep nothing in that case.
+				const from = kept === 0 || kept > messages.length ? messages.length : messages.length - kept;
+				const retained = messages.slice(from);
+				messages.length = 0;
+				const summaryMessage: AgentMessage = {
+					role: "user",
+					content: `${COMPACTION_PREFIX}\n\n${event.summary ?? ""}`,
+					timestamp: event.ts,
+				} as AgentMessage;
+				messages.push(summaryMessage, ...retained);
+				break;
+			}
 			case "tool_end": {
 				messages.push({
 					role: "toolResult",
 					toolCallId: event.id,
 					toolName: event.name,
-					content: toolContent(event.text, event.images),
+					content: toolContent(event.text ?? "", resolveImages(event.images as readonly StoredImage[] | undefined, read)),
 					...(event.details !== undefined ? { details: event.details } : {}),
 					isError: event.isError,
 					timestamp: event.ts,

@@ -4,6 +4,8 @@ import { createInterface } from "node:readline";
 import { discoveryEnabled, pluginPaths } from "../extensions/discovery.js";
 import { loadExtensions, type ExtensionHost } from "../extensions/host.js";
 import type { AgentTool } from "../features/contract.js";
+import { checkImage, imageMimeTypeForPath } from "../model/image.js";
+import type { PromptImage } from "../features/events.js";
 import { connectMcpServers } from "../features/mcp.js";
 import type { PermissionDecision, PermissionRequest } from "../features/permissions.js";
 import { createAgentRuntime, type AgentRuntime } from "../features/runtime.js";
@@ -11,13 +13,14 @@ import { createSessionStore, isSessionId, sessionRecord } from "../features/sess
 import { snapshotEnvironment } from "../features/environment.js";
 import { DEFAULT_POLICIES, project, type Audience, type ProjectionHooks } from "../features/projection.js";
 import { modelInfo, workspacePolicy } from "../features/session-policy.js";
-import { readAdminConfig, withPersona } from "../features/admin-config.js";
-import { loadConfig, type AppConfig } from "../model/config.js";
+import { readAdminConfig, resolveRuntimeConfig } from "../features/admin-config.js";
+import { loadConfig, steveHomeDir, type AppConfig } from "../model/config.js";
 import { VERSION } from "../model/version.js";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { color, Renderer } from "./render.js";
+import { isServiceCommand, startCommand, statusCommand, stopCommand } from "./service.js";
 
 const HELP = `
 Commands
@@ -26,13 +29,19 @@ Commands
   /help          the full command list — provided by the session-commands plugin,
                  so it also works in ACP clients and cannot go stale here
 
+Service (background) — full help with \`steve start --help\`
+  start [--port n] [--cwd dir]   在后台启动，写 pidfile，关掉终端也继续跑
+  stop  [--port n]               停掉（POSIX 发 SIGTERM，Windows 用 taskkill /T）
+  status [--port n]              看它是不是还活着
+  restart                        重启；本命令会提示改用 steve-reload restart
+
 Flags
   --read-only    no write_file / edit_file / run_command (so no approval prompts)
   --yes, -y      approve every write/exec without asking
   --audience <user|full|audit>  how much internal detail the terminal shows
                  (default: user — no thinking, no raw tool arguments or output)
   --resume <id>  continue a previous session (the id is printed on exit)
-  --session-dir  where transcripts live (default <cwd>/.steve/sessions)
+  --session-dir  where transcripts live (default ~/.steve/sessions)
   --no-sessions  do not read or write any transcript
   --help, -h     show this help
   --version, -v  print the version and exit
@@ -53,7 +62,7 @@ interface CliOptions {
 	autoApprove: boolean;
 	/** Transcript to resume (`--resume <id>`); new sessions get a generated id. */
 	resume?: string;
-	/** Where transcripts live (default `<cwd>/.steve/sessions`). */
+	/** Where transcripts live (default `~/.steve/sessions`). */
 	sessionDir?: string;
 	/** `--no-sessions`: nothing is read or written. */
 	noSessions: boolean;
@@ -213,7 +222,7 @@ function banner(context: ReplContext): void {
 		options.audience === "user"
 			? color.dim("user (internal detail hidden · --audience full to show it)")
 			: options.audience === "audit"
-				? color.yellow("audit (raw events also appended to .steve/audit.jsonl)")
+				? color.yellow("audit (raw events also appended to ~/.steve/audit.jsonl)")
 				: color.yellow("full (thinking + raw tool arguments and output)");
 
 	process.stdout.write(
@@ -286,14 +295,52 @@ async function runCommand(context: ReplContext, input: string): Promise<boolean>
 
 /* --------------------------------- modes --------------------------------- */
 
-async function runOneShot(chat: AgentRuntime, input: string): Promise<void> {
-	const result = await chat.prompt(input, { onRetry });
+/**
+ * Turns a typed line into a prompt plus any pictures it referred to.
+ *
+ * Terminals cannot paste a picture, so the usual way to show one is to type its
+ * path (or drag it in, which pastes an absolute path). Paths are only taken from
+ * the start of the line — `请看这张图 /tmp/a.png` is readable, and treating every
+ * space-separated token as a path would swallow ordinary words.
+ */
+function extractImages(line: string, supportsImages: boolean): { text: string; images: PromptImage[] } {
+	if (!supportsImages) return { text: line, images: [] };
+	const images: PromptImage[] = [];
+	let rest = line;
+	for (;;) {
+		const match = /^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+|$)/.exec(rest);
+		if (match === null) break;
+		const candidate = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+		const mimeType = candidate === "" ? undefined : imageMimeTypeForPath(candidate);
+		if (mimeType === undefined) break;
+		let bytes: Buffer;
+		try {
+			bytes = readFileSync(candidate);
+		} catch {
+			// A missing file is left in the text: the model can be asked about a path.
+			break;
+		}
+		const checked = checkImage({ mimeType, data: bytes.toString("base64"), label: candidate });
+		if (!checked.ok) {
+			process.stdout.write(color.yellow(`${checked.reason}\n`));
+			return { text: rest.slice(match[0].length).trim(), images };
+		}
+		images.push(checked.image);
+		rest = rest.slice(match[0].length);
+	}
+	return { text: rest.trim(), images };
+}
+
+async function runOneShot(chat: AgentRuntime, input: string, supportsImages: boolean): Promise<void> {
+	const { text, images } = extractImages(input, supportsImages);
+	const result = await chat.prompt(text, { onRetry, ...(images.length > 0 ? { images } : {}) });
 	process.exitCode = result.failed ? 1 : 0;
 }
 
 async function runRepl(context: ReplContext): Promise<void> {
-	const { chat } = context;
+	const { chat, config } = context;
 	banner(context);
+	const supportsImages = config.model.input.includes("image");
 
 	const interactive = process.stdin.isTTY === true;
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -351,8 +398,9 @@ async function runRepl(context: ReplContext): Promise<void> {
 
 			running = true;
 			// Keep reading stdin while the turn runs: the permission prompt needs it.
+			const attached = extractImages(input, supportsImages);
 			void chat
-				.prompt(input, { onRetry })
+				.prompt(attached.text, { onRetry, ...(attached.images.length > 0 ? { images: attached.images } : {}) })
 				.catch((error: unknown) => {
 					process.stdout.write(`${color.red("fatal")} ${error instanceof Error ? error.message : String(error)}\n`);
 				})
@@ -370,7 +418,33 @@ async function runRepl(context: ReplContext): Promise<void> {
 	}
 }
 
+/** Runs `steve start|stop|status`; returns the exit code. */
+async function runServiceCommand(name: string, rest: string[]): Promise<number> {
+	try {
+		if (name === "start") return await startCommand(rest);
+		if (name === "stop") return await stopCommand(rest);
+		return statusCommand(rest);
+	} catch (error) {
+		process.stderr.write(`steve: ${error instanceof Error ? error.message : String(error)}\n`);
+		return 1;
+	}
+}
+
 async function main(): Promise<void> {
+	// `steve start|stop|status` are service commands, not chat sessions: they must
+	// not load config, plugins or a model just to park a process in the background.
+	const [subcommand, ...rest] = process.argv.slice(2);
+	if (subcommand !== undefined && isServiceCommand(subcommand)) {
+		process.exitCode = await runServiceCommand(subcommand, rest);
+		return;
+	}
+	if (subcommand === "restart") {
+		// Restart is start-after-stop, and stopping must not outlive the caller's
+		// process — it lives in steve-reload, which the console calls too.
+		process.stderr.write("steve: 重启由 `steve-reload restart` 执行（先停后启，命令本身先返回、旧进程由新进程接管）\n");
+		process.exitCode = 3;
+		return;
+	}
 	const argv = parseArgv(process.argv.slice(2));
 	if (argv === "help") {
 		process.stdout.write(`${HELP}\n`);
@@ -391,7 +465,9 @@ async function main(): Promise<void> {
 	const cwd = process.cwd();
 	// The console's persona applies here too: a role the user wrote once should not
 	// depend on which entry point they happen to start.
-	const config = withPersona(loadConfig(), await readAdminConfig(cwd));
+	const adminConfig = await readAdminConfig();
+	// Configure once in the admin console: a saved provider wins over ~/.steve/.env here too.
+	const config = resolveRuntimeConfig(loadConfig, adminConfig, (message) => process.stderr.write(`[config] ${message}\n`));
 
 	// Transcript persistence, same store and file format the ACP server uses.
 	// A run never resumes on its own: it gets a fresh id, prints it, and the exit
@@ -399,7 +475,7 @@ async function main(): Promise<void> {
 	const store = parsed.noSessions
 		? undefined
 		: createSessionStore({
-				dir: parsed.sessionDir ?? join(cwd, ".steve", "sessions"),
+				dir: parsed.sessionDir ?? join(steveHomeDir(), "sessions"),
 				logger: (message) => process.stderr.write(`${color.dim(message)}\n`),
 			});
 	const sessionId = parsed.resume ?? newSessionId();
@@ -478,6 +554,12 @@ async function main(): Promise<void> {
 		extensions,
 		mcpServers: mcp.servers,
 		logger: pluginLog,
+		// A role edited in the console applies from the next turn on, without
+		// restarting the CLI: re-read the file rather than trusting the snapshot.
+		refreshPrompt: async () => {
+			const admin = await readAdminConfig();
+			return admin.persona === undefined ? undefined : { persona: admin.persona };
+		},
 		// Tools declare their own approval requirement and preview.
 		permissions: {
 			mode: permissionMode,
@@ -532,8 +614,8 @@ async function main(): Promise<void> {
 	// §4.5): the default `user` audience hides thinking and raw tool I/O, while
 	// `--audience full` reproduces the pre-projection view exactly.
 	const policy = environment.projection;
-	const auditFile = policy.audience === "audit" ? join(cwd, ".steve", "audit.jsonl") : undefined;
-	if (auditFile) mkdirSync(join(cwd, ".steve"), { recursive: true });
+	const auditFile = policy.audience === "audit" ? join(steveHomeDir(), "audit.jsonl") : undefined;
+	if (auditFile) mkdirSync(steveHomeDir(), { recursive: true });
 	const hooks: ProjectionHooks = {
 		kindFor: (toolName) => chat.toolRegistry().kindFor(toolName),
 		titleFor: (toolName, args) => chat.toolRegistry().titleFor(toolName, args),
@@ -544,8 +626,9 @@ async function main(): Promise<void> {
 		for (const projected of project(event, policy, hooks)) renderer.handle(projected);
 	});
 
+	const supportsImages = config.model.input.includes("image");
 	if (parsed.prompt) {
-		await runOneShot(chat, parsed.prompt);
+		await runOneShot(chat, parsed.prompt, supportsImages);
 		await saveSession();
 		printResumeHint();
 		await closeMcp();

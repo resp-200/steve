@@ -4,9 +4,9 @@
 一个内嵌 HTML 直接返回。它面向的是**这台机器上的运维者**，用来配置模型供应商、网关、
 定时任务、日志和服务重启。
 
-> 设计原则：后台只改**配置文件**（`.steve/admin.json`、`.steve/.env`、
-> `.steve/watch.json`），不绕过任何功能层——供应商切换、网关、定时任务写完都提示
-> 「需要重启」，重启由 supervisor 完成；日志级别是唯一可热更新的设置。
+> 设计原则：后台只改**配置文件**（`~/.steve/admin.json`、`~/.steve/.env`、
+> `~/.steve/watch.json`），不绕过任何功能层——供应商切换、网关、定时任务写完都提示
+> 「需要重启」，重启由服务自己的看管进程（`steve start`）或 `steve-reload` 完成；日志级别是唯一可热更新的设置。
 
 ## 启动与访问
 
@@ -26,7 +26,7 @@ steve-serve --port 8892 --token <你的-token>
   （仅回环地址允许）时接口直接开放。
 - 不想启用后台时加 `--no-admin`。
 
-## 五个板块
+## 六个板块
 
 ### 1. 概览
 
@@ -36,7 +36,15 @@ steve-serve --port 8892 --token <你的-token>
 ### 2. 模型供应商
 
 每个供应商包含：名称、Base URL、API Key、默认模型、可用模型列表、是否开启思考
-（reasoning）。可以新增 / 编辑 / 删除，并**一键激活**一个供应商。
+（reasoning）、是否支持图片（vision）。可以新增 / 编辑 / 删除，并**一键激活**一个供应商。
+
+「支持图片」是一个**声明**，不是探测，而且**默认勾上**：图片本来就应该能发出去，要关的是少数
+纯文本模型。取消勾选后，收到图片会回一条「这张图没有发给模型」并说明怎么打开，而不是把图发过去
+等网关报 400。用 `.env` 里的 `LLM_*` 直连时，对应开关是 `LLM_IMAGES`（默认开，`LLM_IMAGES=0` 才关）。
+图片格式限 PNG / JPEG / GIF / WebP，单张上限 10 MB。
+
+勾着但对方其实不认图时，网关返回的 400 会被翻译成「这张图没能发给模型 + 你该怎么办」，网关原话
+附在最后 —— 直接甩 `image_url is not supported` 谁也看不出该去点哪个开关。
 
 「可用模型」是一张可编辑列表，每行是模型 ID 与它的规格（上下文长度 / 最大输出，
 供应商返回时展示，否则显示「规格未知」）。
@@ -50,9 +58,12 @@ steve-serve --port 8892 --token <你的-token>
 - 编辑供应商时 API Key 留空会复用已保存的 Key；上游不可达或鉴权失败时弹窗给出
   可读错误，不影响手动填写。
 
-- 数据保存在 `.steve/admin.json` 的 `providers` 与 `activeProviderId`。
-- 激活的供应商优先于 `.steve/.env` 里的 `LLM_*`；第一次部署时可以完全没有 `.env`，
-  直接在后台填一个供应商就能跑（仍建议保留 `.env` 作为兜底）。
+- 数据保存在 `~/.steve/admin.json` 的 `providers` 与 `activeProviderId`。
+- 激活的供应商优先于 `~/.steve/.env` 里的 `LLM_*`，**所有入口**都这样解析（`steve`、
+  `steve-acp`、`steve-serve`）：后台里配好一次，CLI 与编辑器插件也跟着用同一个模型。
+- 第一次部署时可以完全没有 `.env`：直接在后台填一个已激活的供应商就能启动。此时日志会
+  有一条 `environment config unavailable (...); using provider "..."` 的 warn，属正常；
+  仍有 `.env` 时两者会合并（保留 `.env` 的上下文窗口/最大输出，换上供应商的 key 与模型）。
 - 编辑时 API Key 留空表示**保持原值**；列表和接口只返回 `****xxxx` 掩码。
 - 切换后需要重启服务生效（页面会提示并给出重启按钮）。
 
@@ -61,7 +72,7 @@ steve-serve --port 8892 --token <你的-token>
 有些网关要求在请求里带自己的头（路由、归因、配额分桶、会话亲和）。供应商表单里的
 「自定义请求头」就是这件事的标准入口：
 
-- **写法**：每行一个 `名称: 值`，存成 `.steve/admin.json` 里的 `headers` 对象。
+- **写法**：每行一个 `名称: 值`，存成 `~/.steve/admin.json` 里的 `headers` 对象。
 - **模板**：值支持占位符 `${sessionId}`（别名 `${session}`、`${conversationId}`、
   `${threadId}`、`${chatId}`），发送时替换成当前会话 id。其他 `${...}` 一律在保存时报错，
   避免把手误写成的字面量发给网关。
@@ -84,19 +95,54 @@ steve-serve --port 8892 --token <你的-token>
 
 ### 3. 网关
 
-目前只有**飞书机器人**，其它（企业微信 / QQ）是灰掉的「规划中」占位，架子已经按
+目前有两个可用的网关：**飞书机器人**和**微信 ClawBot**；企业微信 / QQ 是灰掉的「规划中」占位，架子已经按
 `available / planned` 返回，后续新增网关不需要改页面结构。
+
+**飞书机器人**
 
 - 展示飞书是否已配置、App ID 掩码、secret / verification token / encrypt key 是否已
   设置、API Base，以及**事件接收方式**（长连接 / HTTP 回调）与长连接实时状态
   （已连接 / 重试中 / 凭据错误导致的「已停止（配置错误）」）。
 - 事件接收方式可选「长连接」（默认，不需要公网地址与 Verification Token）或
   「HTTP 回调」（需要公网地址与 Verification Token），保存时写 `FEISHU_MODE`。
-- 表单保存写入 `.steve/.env` 的 `FEISHU_*`，留空表示保持不变；「清空网关配置」会删掉
+- 表单保存写入 `~/.steve/.env` 的 `FEISHU_*`，留空表示保持不变；「清空网关配置」会删掉
   全部 `FEISHU_*` 行（含 `FEISHU_MODE`）。
 - 建应用与事件订阅步骤见 [serve.md](./serve.md#飞书机器人)。保存后需重启。
 
-### 4. 定时任务
+**微信 ClawBot**
+
+- 「扫码登录」按钮会在弹窗里显示 ClawBot 的二维码（服务端把登录网址编码成 PNG 后以 data URL 下发——接口给的 `qrcode_img_content` 本身是个用 JavaScript 画码的网页，塞进 `<img>` 只会显示空白），
+  手机扫完确认后服务端把登录写进 `~/.steve/wechat.json`（权限 600），页面提示重启生效。和终端里
+  跑 `steve-wechat` 写的是同一个文件，两边可以任选。扫码是**两步**：先取二维码立刻返回，再轮询
+  状态——写成一次阻塞请求会让弹窗在扫码完成前一直空转。二维码过期会自动换一张，关掉弹窗会
+  取消这次登录并释放独占锁。
+- 卡片展示：登录状态、「本进程是否启用」（`--no-wechat` 启动时这里是「未启用」）、扫码的
+  号、机器人 ID、服务地址、登录时间、`STEVE_WECHAT_ALLOW` 额外白名单，以及一句提示。
+- 三种状态一眼能分辨：**未登录** / **登录了但谁都不答**（登录文件里没有扫码人身份，
+  按 fail-closed 拒绝所有人，提示重新扫一次）/ **已登录**。
+- 「退出登录」删掉登录文件（幂等）。登录态**从不回传 token**，只回 `enabled`、
+  `ownerId`、`botId` 等展示字段。
+- 同一时刻只允许一次扫码登录：第二次请求返回 409，因为两次扫码会互相覆盖 token，而后台
+  的重启读的正好是这一个文件。详见 [serve.md](./serve.md#微信-clawbot)。
+
+### 4. 联网搜索
+
+决定 `web_search` 用谁的数据。默认**不开箱即用也开箱即用**：一个 key 都不配时走
+DuckDuckGo，配了任一 key 就自动换成那一家。
+
+- 列出五个源（Tavily / Exa / Brave / DuckDuckGo / Wikipedia），标出哪些已配 key、
+  当前实际用的是哪个。**key 本身不回传**，只显示「已配置 / 未配置」。
+- 三个输入框写 `TAVILY_API_KEY` / `EXA_API_KEY` / `BRAVE_API_KEY` 到 `~/.steve/.env`，
+  留空表示保持不变；有 key 的行可以单独「清除」。
+- 「优先使用」写 `WEB_SEARCH_PROVIDER`。**点名是绑定的**：选了 Brave 却没配 key，
+  搜索直接被关掉而不是偷换成别家——页面会明说「不会注册」，而不是假装在用 Brave。
+- 每行有「测试」按钮，发一次真实查询并回报条数、耗时与前三条标题；还没保存的 key 也
+  可以先测（只用于这一次请求，不落盘）。失败时原样显示对方的错误，比如
+  `Tavily returned HTTP 401`。
+- **不需要重启**：插件在会话启动时解析 provider，所以下一个会话就生效，正在进行的
+  会话继续用旧的。
+
+### 5. 定时任务
 
 业内常见做法就是把「定时任务」实现为一条 **cron 触发器**：到点向某个流投递一条提示
 词，由运行执行器在后台跑一轮，结果写进该流的事件日志（可被网关或前端消费）。本后台
@@ -104,7 +150,7 @@ steve-serve --port 8892 --token <你的-token>
 
 - 任务字段：名称、cron（5 段：分 时 日 月 周）、时区（可选，如 `Asia/Shanghai`）、
   目标流、模式（`background` 默认 / `foreground`）、提示词。
-- 保存写入 `.steve/watch.json` 的 `triggers`，由 `watch-config` 插件在启动时注册，
+- 保存写入 `~/.steve/watch.json` 的 `triggers`，由 `watch-config` 插件在启动时注册，
   所以**保存后需要重启生效**。
 - 「立即运行」不依赖 cron 调度：直接向目标流提交一次后台 run，返回 `runId`，方便验证
   提示词效果。
@@ -112,25 +158,29 @@ steve-serve --port 8892 --token <你的-token>
 - 生产建议：目标流固定、模式用 `background`；需要审批的工具在后台 run 中会挂起为
   `approval.pending`（10 分钟超时），可在流里通过 `POST /streams/:id/approvals` 放行。
 
-### 5. 系统
+### 6. 系统
 
 - 版本 / Node / PID / 工作目录 / streams 目录。
 - **日志**：级别 `debug|info|warn|error` 与**日志目录**（只接受文件夹路径，留空用默认的
-  `<cwd>/.steve/logs`）。日志始终同时写 stderr，并按**小时**在目录下切分文件：
+  `~/.steve/logs`）。日志始终同时写 stderr，并按**小时**在目录下切分文件：
   `<dir>/<YYYY-MM-DD>/steve-<YYYY-MM-DD>T<HH>.log`（本地时间，目录按天分层）。级别
   **立即生效**，目录也立即切换（下一次写日志时创建目录与文件）。设置持久化到
-  `.steve/admin.json` 的 `logLevel` / `logDir`，`--log-level` / `--log-dir` 可临时覆盖。
+  `~/.steve/admin.json` 的 `logLevel` / `logDir`，`--log-level` / `--log-dir` 可临时覆盖。
   路径不可写时只告警一次并退回 stderr，绝不影响进程。
 - **角色设定**（`persona`）：用户自己的额外要求，叠加在内置提示词的身份层之后
-  （`# 用户的额外要求`）。留空表示不加；清空会从 `admin.json` 删除该字段。它**只在下一次
-  会话生效**——提示词在每个会话启动时组装一次，运行中的会话保留原样。层级与场景说明见
-  README「系统提示词：四层组装」。
-- **原始配置文件**：查看 `.steve/.env`、`.steve/admin.json`、`.steve/watch.json`、
-  `.steve/mcp.json`。默认掩码 `API_KEY` / `SECRET` / `TOKEN` / `ENCRYPT_KEY` 一类值，
+  （`# 用户的额外要求`）。留空表示不加；清空会从 `admin.json` 删除该字段。保存后**从下一个
+  turn 起生效**，不用重启、也不用开新会话：每个 turn 开始时会重新读一遍配置并替换提示词，
+  历史消息保留。层级与场景说明见 README「系统提示词：四层组装」。
+- **原始配置文件**：查看 `~/.steve/.env`、`~/.steve/admin.json`、`~/.steve/watch.json`、
+  `~/.steve/mcp.json`（接口返回绝对路径，`?path=` 也接受裸文件名）。默认掩码 `API_KEY` / `SECRET` / `TOKEN` / `ENCRYPT_KEY` 一类值，
   勾选「显示敏感值」才返回原文。
-- **重启服务**：`POST /admin/api/system/restart` 返回 `202` 后以退出码 **75** 退出，
-  由 systemd / pm2 / docker 等 supervisor 拉起。直接 `npm run serve:dev` 前台跑时，
-  进程会退出，需要自己重新启动。
+- **重启服务**：`POST /admin/api/system/restart` 先回 `202`（按钮要立刻有反馈），再按服务是怎么起的
+  分两种方式拉起新进程——`steve start` / `--supervised` 起的（有父进程看管）就以退出码 **75** 退出，
+  父进程 300ms 后重新拉起；终端里直接 `steve-serve` 起的，就派生一个脱离终端的
+  `steve-reload restart`（读 `~/.steve/run/steve-<port>.pid` → 停旧进程 → 起新进程）。两条路都不需要
+  systemd / pm2 / docker，macOS、Linux、Windows 一样。页面随后每秒轮询 `/admin/api/system`，
+  服务回来就提示「服务已重启」，60 秒没回来提示去终端跑 `steve status`。详见
+  [README 的后台服务一节](../README.md#后台服务steve-start--stop--steve-reload)。
 
 ## API
 
@@ -142,11 +192,19 @@ steve-serve --port 8892 --token <你的-token>
 | GET | `/admin/api/overview` | 概览 |
 | GET | `/admin/api/providers` | 供应商列表（掩码） |
 | POST | `/admin/api/providers/models` | 拉取供应商的 `/v1/models`（返回 `models` 与带规格的 `items`） |
-| POST | `/admin/api/providers/save` | 新增 / 编辑 `{provider:{id?,name,baseUrl,apiKey?,defaultModel,models,reasoning,headers?,hosts?,requestSessionHeader?}}`，响应带 `sentHeaders` 预览 |
+| POST | `/admin/api/providers/save` | 新增 / 编辑 `{provider:{id?,name,baseUrl,apiKey?,defaultModel,models,reasoning,images?,headers?,hosts?,requestSessionHeader?}}`，响应带 `sentHeaders` 预览 |
 | POST | `/admin/api/providers/delete` | 删除 `{id}` |
 | POST | `/admin/api/providers/activate` | 激活 `{id}` |
-| GET | `/admin/api/gateways` | 网关状态 |
+| GET | `/admin/api/gateways` | 网关状态（`feishu` 与 `wechat`） |
 | POST | `/admin/api/gateways/save` | 保存 `{feishu:{appId?,appSecret?,verificationToken?,encryptKey?,apiBase?}}` 或 `{clear:true}` |
+| GET | `/admin/api/gateways/wechat` | 微信 ClawBot 登录状态 `{status:{enabled,loginConfigured,ownerId?,botId?,loginTime?,willAnswer,allowList,sessionFile,note?}}`（从不返回 token） |
+| POST | `/admin/api/gateways/wechat/login` | 第一步：取一张二维码，**立即返回** `{ok,qr:{image,key},expiresInMs}`（`image` 是 `data:image/png;base64,…`，直接给 `<img src>`）；已有一次登录在进行时返回 409 |
+| GET | `/admin/api/gateways/wechat/login/status` | 第二步：查一次扫码状态（长轮询，最多挂 40s）→ `{state:"waiting",qr}` / `{state:"expired",qr}`（已换新码）/ `{state:"confirmed",login:{ownerId,loginTime,restartRequired,willAnswer},status}`；超时 410，没有进行中的登录 409 |
+| POST | `/admin/api/gateways/wechat/login/cancel` | 放弃登录并释放锁 → `{ok,cancelled}`（关弹窗时调用，否则下一次点扫码会被 409 挡住） |
+| POST | `/admin/api/gateways/wechat/logout` | 删除 `~/.steve/wechat.json`（幂等）→ `{ok,restartRequired,status}` |
+| GET | `/admin/api/search` | 联网搜索：`{providers:[{id,label,keyless,envKey?,hasKey,signup?,blurb}],keyless,active,requested,pinned}` |
+| POST | `/admin/api/search/save` | 保存 `{tavily?,exa?,brave?,provider?}`（留空保持不变）或 `{clear:"<provider>"}` |
+| POST | `/admin/api/search/test` | 用某 provider 发一次真实查询 `{provider,query?,key?}` → `{ok,count,elapsedMs,sample}` |
 | GET | `/admin/api/schedules` | 定时任务列表 |
 | POST | `/admin/api/schedules/save` | 保存 `{name,cron,timezone?,prompt,targetStream,mode?}` |
 | POST | `/admin/api/schedules/delete` | 删除 `{name}` |
@@ -154,7 +212,7 @@ steve-serve --port 8892 --token <你的-token>
 | GET | `/admin/api/system` | 系统信息与配置文件列表 |
 | POST | `/admin/api/system/save` | `{logLevel?,logDir?,persona?}`；`persona` 传空串即清除 |
 | GET | `/admin/api/files?path=...&reveal=0\|1` | 读取白名单配置文件 |
-| POST | `/admin/api/system/restart` | 重启（退出码 75） |
+| POST | `/admin/api/system/restart` | 重启：回 202 `{ok,restarting}`，随后由看管进程或 `steve-reload` 拉起新进程 |
 
 ```bash
 TOKEN=...

@@ -22,9 +22,25 @@ const fast = process.argv.includes("--fast");
 const results = [];
 const children = [];
 
+const IS_WINDOWS = process.platform === "win32";
+
+/**
+ * npm ships as a shell script (`npm`) and a batch file (`npm.cmd`), and Windows
+ * `spawn` does not consult PATHEXT — so the command has to be spelled out there.
+ */
+function executable(command) {
+	return IS_WINDOWS && command === "npm" ? "npm.cmd" : command;
+}
+
 function run(label, command, args) {
 	const started = Date.now();
-	const child = spawnSync(command, args, { cwd: ROOT, encoding: "utf8" });
+	// `npm.cmd` on Windows must be spawned through a shell: Node refuses to run
+	// batch files directly since CVE-2024-27980.
+	const child = spawnSync(executable(command), args, {
+		cwd: ROOT,
+		encoding: "utf8",
+		...(IS_WINDOWS && command === "npm" ? { shell: true } : {}),
+	});
 	const output = `${child.stdout ?? ""}${child.stderr ?? ""}`;
 	const summary = output.match(/^.*checks passed.*$/m)?.[0]?.trim();
 	const ok = child.status === 0;
@@ -36,14 +52,20 @@ function run(label, command, args) {
 
 /** 起一个后台进程（带 mock 环境变量，绝不落到真实网关）并等它听上端口。 */
 async function boot(command, args, env) {
-	children.push(spawn(command, args, { cwd: ROOT, stdio: "ignore", env: { ...process.env, ...env } }));
+	children.push(spawn(command, args, { cwd: ROOT, stdio: "ignore", windowsHide: true, env: { ...process.env, ...env } }));
 	await new Promise((resolve) => setTimeout(resolve, 1500));
 }
 
+/**
+ * Windows 没有可发送的 SIGTERM（`kill` 就是强杀），而且强杀父进程带不走它起的
+ * 子进程——mock/ACP server 会占着端口留下来，所以走 `taskkill /T`。
+ */
 function stopAll() {
 	for (const child of children) {
+		if (!child.pid) continue;
 		try {
-			child.kill("SIGTERM");
+			if (IS_WINDOWS) spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+			else child.kill("SIGTERM");
 		} catch {
 			/* 已经退出 */
 		}
@@ -55,8 +77,10 @@ const mockEnv = {
 	LLM_API_KEY: "mock",
 	LLM_MODEL_ID: "mock",
 	LLM_BASE_URL: `http://127.0.0.1:${MOCK_PORT}/anthropic`,
-	// 隔离 ~/.steve（全局插件 / mcp.json / .env）：本机配置不该影响回归结果
+	// 隔离 ~/.steve（全局插件 / mcp.json / .env）：本机配置不该影响回归结果。
+	// Windows 上 `os.homedir()` 读的是 USERPROFILE 而不是 HOME，所以两个都给。
 	HOME: mkdtempSync(join(tmpdir(), "steve-verify-home-")),
+	STEVE_HOME: mkdtempSync(join(tmpdir(), "steve-verify-home-")),
 };
 
 /* ------------------------------------------------------------------ */
@@ -67,15 +91,24 @@ run("架构契约", "node", ["scripts/arch-test.mjs"]);
 run("UI 内联客户端同步", "node", ["scripts/sync-ui-client.mjs", "--check"]);
 run("配置（.env 链）", "node", ["scripts/config-test.mjs"]);
 run("服务商请求头", "node", ["scripts/request-headers-test.mjs"]);
+run("微信渠道（wechat）", "node", ["scripts/wechat-test.mjs"]);
 run("本地工具", "node", ["scripts/local-tools-test.mjs"]);
+run("网络工具", "node", ["scripts/web-tools-test.mjs"]);
 run("插件", "node", ["scripts/plugin-test.mjs"]);
 run("会话持久化", "node", ["scripts/session-test.mjs"]);
 run("事件日志（stream-log + 兼容层）", "node", ["scripts/stream-log-test.mjs"]);
 run("状态折叠（state-fold）", "node", ["scripts/state-fold-test.mjs"]);
+run("上下文压缩（compaction）", "node", ["scripts/compaction-test.mjs"]);
 run("触发器（trigger）", "node", ["scripts/trigger-test.mjs"]);
 run("常驻服务（serve）", "node", ["scripts/serve-test.mjs"]);
+run("后台服务启停（service）", "node", ["scripts/service-test.mjs"]);
 run("飞书机器人（feishu）", "node", ["scripts/feishu-test.mjs"]);
 run("系统提示词（prompt）", "node", ["scripts/prompt-test.mjs"]);
+run("提示词热更新（prompt-hot）", "node", ["scripts/prompt-hot-test.mjs"]);
+run("图片规则（image）", "node", ["scripts/image-test.mjs"]);
+run("飞书卡片构建（feishu-card）", "node", ["scripts/feishu-card-test.mjs"]);
+run("飞书卡片工具（feishu-card-tool）", "node", ["scripts/feishu-card-tool-test.mjs"]);
+run("飞书消息格式（feishu-markdown）", "node", ["scripts/feishu-markdown-test.mjs"]);
 run("管理后台（admin）", "node", ["scripts/admin-test.mjs"]);
 run("事件投影（projection）", "node", ["scripts/projection-test.mjs"]);
 run("环境快照（environment）", "node", ["scripts/environment-test.mjs"]);

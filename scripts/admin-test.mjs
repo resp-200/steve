@@ -3,12 +3,12 @@
  * Admin console acceptance test: the page, the JSON API and the files it owns.
  *
  * Everything runs offline: `scripts/mock-server.mjs` is the model, the console
- * writes into a temp workspace (`.steve/admin.json`, `.steve/.env`,
- * `.steve/watch.json`) and the restart endpoint is checked by observing the
+ * writes into the HOMed state directory (`admin.json`, `.env`, `watch.json`
+ * under `$HOME/.steve`) and the restart endpoint is checked by observing the
  * process exit code a supervisor would act on.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,6 +21,7 @@ const VERSION = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).ver
 const MOCK_PORT = 8951;
 const SERVE_PORT = 8952;
 const MODELS_PORT = 8953;
+const ENV_LESS_PORT = 8954;
 const TOKEN = "admin-test-token";
 const RAW_KEY = "sk-admin-test-1234567890";
 
@@ -107,6 +108,34 @@ const modelsServer = createServer((req, res) => {
 });
 await new Promise((resolve) => modelsServer.listen(MODELS_PORT, "127.0.0.1", resolve));
 
+// A fake ClawBot: the console's scan login is exercised without touching the
+// real WeChat endpoints, so this test passes offline and cannot be rate-limited.
+// Port 0: the OS picks a free one. A fixed port collided with a server still
+// shutting down from an earlier run and failed an unrelated assertion.
+const WECHAT_PORT = 0;
+let wechatStatusReads = 0;
+let wechatQrCodes = 0;
+const wechatServer = createServer((req, res) => {
+	const url = new URL(req.url, "http://127.0.0.1");
+	const send = (payload) => {
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ ret: 0, ...payload }));
+	};
+	if (url.pathname === "/ilink/bot/get_bot_qrcode") {
+		wechatQrCodes += 1;
+		send({ qrcode: `fake-key-${wechatQrCodes}`, qrcode_img_content: `${wechatBaseUrl}/qr/${wechatQrCodes}.png` });
+		return;
+	}
+	if (url.pathname === "/ilink/bot/get_qrcode_status") {
+		wechatStatusReads += 1;
+		send({ status: "waiting" });
+		return;
+	}
+	res.writeHead(404).end();
+});
+await new Promise((resolve) => wechatServer.listen(WECHAT_PORT, "127.0.0.1", resolve));
+const wechatBaseUrl = `http://127.0.0.1:${wechatServer.address().port}`;
+
 async function request(method, path, { body, headers = auth, port = SERVE_PORT } = {}) {
 	const response = await fetch(`http://127.0.0.1:${port}${path}`, {
 		method,
@@ -125,6 +154,9 @@ async function request(method, path, { body, headers = auth, port = SERVE_PORT }
 
 const workspace = mkdtempSync(join(tmpdir(), "steve-admin-"));
 mkdirSync(join(workspace, ".steve"), { recursive: true });
+// Every entry point reads the same global directory: point it at the scratch
+// workspace so the test never touches the developer's real ~/.steve.
+const steveHome = join(workspace, ".steve");
 const adminFile = join(workspace, ".steve", "admin.json");
 const envFile = join(workspace, ".steve", ".env");
 const watchFile = join(workspace, ".steve", "watch.json");
@@ -139,6 +171,7 @@ const serve = start("serve", process.execPath, [join(ROOT, "dist", "entries", "s
 	env: {
 		...process.env,
 		HOME: workspace,
+		STEVE_HOME: steveHome,
 		STEVE_DISCOVERY: "off",
 		LLM_API_KEY: "mock",
 		LLM_MODEL_ID: "mock-model",
@@ -146,9 +179,11 @@ const serve = start("serve", process.execPath, [join(ROOT, "dist", "entries", "s
 		FEISHU_APP_ID: "cli_admin_test",
 		FEISHU_APP_SECRET: "feishu-secret-1234",
 		FEISHU_VERIFICATION_TOKEN: "feishu-verify-1234",
+		STEVE_WECHAT_API_BASE: wechatBaseUrl,
 	},
 	stdio: ["ignore", "pipe", "pipe"],
 });
+const extraChildren = [];
 
 try {
 	await waitFor(() => serve.stderr.includes("listening on"), { label: "serve boot" });
@@ -209,6 +244,7 @@ try {
 				defaultModel: "test-model",
 				models: ["test-model", "test-model-2"],
 				reasoning: true,
+				images: true,
 			},
 		},
 	});
@@ -219,6 +255,57 @@ try {
 	const first = listed.body.providers[0];
 	check("供应商列表包含新增项", listed.body.providers.length === 1 && first.name === "Test Provider" && first.models.length === 2);
 	check("供应商默认未激活", first.active === false && first.hasApiKey === true);
+	check("「支持图片」显式勾选后读回 true", first.images === true, JSON.stringify(first.images));
+
+	const textOnly = await request("POST", "/admin/api/providers/save", {
+		body: {
+			provider: {
+				name: "Text Only",
+				baseUrl: "https://api2.example.com/v1",
+				apiKey: RAW_KEY,
+				defaultModel: "text-model",
+				models: ["text-model"],
+			},
+		},
+	});
+	check("未传 images 时保存成功", textOnly.status === 200, describe(textOnly.body));
+	const textListed = await request("GET", "/admin/api/providers");
+	const textOnlyProvider = textListed.body.providers.find((provider) => provider.name === "Text Only");
+	// Vision is the default now: a provider only leaves it behind on purpose.
+	check("未传 images 时按支持图片处理", textOnlyProvider.images === true, JSON.stringify(textOnlyProvider?.images));
+	const disabled = await request("POST", "/admin/api/providers/save", {
+		body: {
+			provider: {
+				name: "Vision Off",
+				baseUrl: "https://api2.example.com/v1",
+				apiKey: RAW_KEY,
+				defaultModel: "text-model",
+				models: ["text-model"],
+				images: false,
+			},
+		},
+	});
+	check("显式关掉图片时保存成功", disabled.status === 200, describe(disabled.body));
+	const disabledListed = await request("GET", "/admin/api/providers");
+	const disabledProvider = disabledListed.body.providers.find((provider) => provider.name === "Vision Off");
+	check("显式关掉后读回 false", disabledProvider.images === false, JSON.stringify(disabledProvider?.images));
+	// Rename it without sending `images` at all: absence must keep the opt-out,
+	// otherwise any unrelated save silently turns vision back on.
+	await request("POST", "/admin/api/providers/save", {
+		body: {
+			provider: {
+				id: disabledProvider.id,
+				name: "Vision Off Renamed",
+				baseUrl: "https://api2.example.com/v1",
+				defaultModel: "text-model",
+				models: ["text-model"],
+			},
+		},
+	});
+	const afterOmitted = (await request("GET", "/admin/api/providers")).body.providers.find((provider) => provider.id === disabledProvider.id);
+	check("编辑时不传 images 会保留关闭状态", afterOmitted.images === false, JSON.stringify(afterOmitted?.images));
+	await request("POST", "/admin/api/providers/delete", { body: { id: disabledProvider.id } });
+	await request("POST", "/admin/api/providers/delete", { body: { id: textOnlyProvider.id } });
 
 	const activated = await request("POST", "/admin/api/providers/activate", { body: { id: first.id } });
 	check("激活供应商成功", activated.status === 200 && activated.body.activeProviderId === first.id);
@@ -306,9 +393,9 @@ try {
 	});
 	check("保存网关配置成功并要求重启", gatewaySaved.status === 200 && gatewaySaved.body.restartRequired === true);
 	const envText = readFileSync(envFile, "utf8");
-	check(".steve/.env 写入新的 secret", envText.includes('FEISHU_APP_SECRET="new-secret-5678"') || envText.includes("FEISHU_APP_SECRET=new-secret-5678"));
-	check(".steve/.env 写入 encryptKey 与 apiBase", /FEISHU_ENCRYPT_KEY=/.test(envText) && /FEISHU_API_BASE=/.test(envText));
-	check(".steve/.env 保留未修改的 App ID 不在文件里（留空=保持不变）", !envText.includes("FEISHU_APP_ID"));
+	check("~/.steve/.env 写入新的 secret", envText.includes('FEISHU_APP_SECRET="new-secret-5678"') || envText.includes("FEISHU_APP_SECRET=new-secret-5678"));
+	check("~/.steve/.env 写入 encryptKey 与 apiBase", /FEISHU_ENCRYPT_KEY=/.test(envText) && /FEISHU_API_BASE=/.test(envText));
+	check("~/.steve/.env 保留未修改的 App ID 不在文件里（留空=保持不变）", !envText.includes("FEISHU_APP_ID"));
 	const echoed = await request("GET", "/admin/api/gateways");
 	check("保存后网关状态立即回显 secret", echoed.body.feishu.hasSecret === true);
 	check("保存后网关状态立即回显 encryptKey 与 apiBase", echoed.body.feishu.hasEncryptKey === true && echoed.body.feishu.apiBase === "http://127.0.0.1:8951");
@@ -325,6 +412,156 @@ try {
 		body: { feishu: { appId: "cli_admin_test", appSecret: "new-secret-5678", encryptKey: "enc-key-9999", apiBase: "http://127.0.0.1:8951" } },
 	});
 	check("恢复网关配置成功", gatewayRestored.status === 200 && gatewayRestored.body.restartRequired === true);
+
+	/* ---------------------------------------------------------------- */
+	/* C1. 微信 ClawBot 网关                                             */
+	/* ---------------------------------------------------------------- */
+	// 没有登录文件时是「未登录」，并且不允许登录态冒充。
+	const wechatFile = join(steveHome, "wechat.json");
+	const wechatInitial = await request("GET", "/admin/api/gateways/wechat");
+	check("微信网关未登录时状态为未登录", wechatInitial.status === 200 && wechatInitial.body.status.enabled === false && wechatInitial.body.status.willAnswer === false);
+	check("微信网关在网关列表里可见", Array.isArray(gateways.body.available) && gateways.body.available.includes("wechat"));
+	check("微信网关不回传 token", !JSON.stringify(wechatInitial.body).includes("botToken"));
+
+	// 一个没有 owner 的登录：能连上，但谁都不答——这正是控制台要说明的那种状态。
+	writeFileSync(
+		wechatFile,
+		JSON.stringify({ botToken: "test-bot-token", loginTime: "2026-11-27T00:00:00.000Z" }),
+		{ mode: 0o600 },
+	);
+	const wechatOwnerless = await request("GET", "/admin/api/gateways");
+	check("有登录但没有 owner 时状态是「登录了但不答」", wechatOwnerless.body.wechat.enabled === true && wechatOwnerless.body.wechat.willAnswer === false);
+	check("没有 owner 时给出解释", typeof wechatOwnerless.body.wechat.note === "string" && wechatOwnerless.body.wechat.note.length > 0);
+
+	// 带上扫码人身份：这是真正的可用状态。
+	writeFileSync(
+		wechatFile,
+		JSON.stringify({ botToken: "test-bot-token", ownerId: "wxid_owner", botId: "bot-1", loginTime: "2026-11-27T00:00:00.000Z" }),
+		{ mode: 0o600 },
+	);
+	const wechatReady = await request("GET", "/admin/api/gateways/wechat");
+	check("有 owner 时微信网关回答该号", wechatReady.body.status.enabled === true && wechatReady.body.status.willAnswer === true);
+	check("微信网关显示扫码的号与机器人 ID", wechatReady.body.status.ownerId === "wxid_owner" && wechatReady.body.status.botId === "bot-1");
+	check("微信网关显示登录文件路径", String(wechatReady.body.status.sessionFile).endsWith("wechat.json"));
+	check("可用状态下不再提示拒绝", wechatReady.body.status.note === undefined);
+
+	// 退出登录：文件被删，状态回到未登录；再次执行也不报错（幂等）。
+	const wechatLogout = await request("POST", "/admin/api/gateways/wechat/logout", { body: {} });
+	check("微信退出登录成功并要求重启", wechatLogout.status === 200 && wechatLogout.body.restartRequired === true);
+	check("退出登录后文件消失", !existsSync(wechatFile));
+	const wechatAfterLogout = await request("GET", "/admin/api/gateways/wechat");
+	check("退出登录后状态回到未登录", wechatAfterLogout.body.status.enabled === false);
+	const wechatLogoutAgain = await request("POST", "/admin/api/gateways/wechat/logout", { body: {} });
+	check("重复退出登录不报错", wechatLogoutAgain.status === 200);
+
+	// 扫码登录是多步的：先拿二维码（立即返回图片），再轮询状态。旧版把它做成
+	// 一个阻塞请求，页面永远停在「正在获取二维码…」，关掉弹窗后锁也不释放。
+	const wechatStart = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });
+	// The image must be something an <img> can draw. ClawBot hands back a web page
+	// that draws itself with JavaScript, so the server encodes the URL into a PNG.
+	const wechatStartBusy = String(wechatStart.body?.qr?.image ?? "").startsWith("data:image/png;base64,") && String(wechatStart.body?.qr?.key ?? "") !== "";
+	check("扫码登录立刻返回二维码图片而不是等扫码完成", wechatStart.status === 200 && wechatStartBusy, JSON.stringify(wechatStart.body).slice(0, 200));
+	check("扫码登录告诉页面要等多久", typeof wechatStart.body?.expiresInMs === "number" && wechatStart.body.expiresInMs > 0);
+	const wechatStartAgain = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });
+	check("已经有一次登录在进行时拒绝第二次", wechatStartAgain.status === 409);
+	const wechatWaiting = await request("GET", "/admin/api/gateways/wechat/login/status");
+	check("轮询状态返回 waiting 且带回同一张二维码", wechatWaiting.status === 200 && wechatWaiting.body.state === "waiting" && wechatWaiting.body.qr?.key === wechatStart.body?.qr?.key, JSON.stringify(wechatWaiting.body).slice(0, 200));
+	const wechatCancel = await request("POST", "/admin/api/gateways/wechat/login/cancel", { body: {} });
+	check("取消登录释放锁", wechatCancel.status === 200 && wechatCancel.body.cancelled === true);
+	const wechatAfterCancel = await request("GET", "/admin/api/gateways/wechat/login/status");
+	check("取消后没有进行中的登录", wechatAfterCancel.status === 409);
+	const wechatRestart = await request("POST", "/admin/api/gateways/wechat/login", { body: {} });
+	check("取消后可以重新发起登录", wechatRestart.status === 200);
+	await request("POST", "/admin/api/gateways/wechat/login/cancel", { body: {} });
+
+	/* ---------------------------------------------------------------- */
+	/* C2. 联网搜索                                                      */
+	/* ---------------------------------------------------------------- */
+	const searchInitial = await request("GET", "/admin/api/search");
+	check("搜索列出全部 provider", searchInitial.status === 200 && searchInitial.body.providers.length === 5, JSON.stringify(searchInitial.body.providers?.map((item) => item.id)));
+	check("无 key 时默认走无 key 源", searchInitial.body.active === "duckduckgo", String(searchInitial.body.active));
+	check("无 key 时未点名", searchInitial.body.pinned === false && searchInitial.body.requested === null);
+	check("无 key 源标注为无需 key", searchInitial.body.providers.filter((item) => item.keyless).map((item) => item.id).join(",") === "duckduckgo,wikipedia");
+	check("响应不回传 key 本身", !JSON.stringify(searchInitial.body).includes("tvly-"));
+
+	const searchSaved = await request("POST", "/admin/api/search/save", {
+		body: { tavily: "tvly-test-1234" },
+	});
+	check("保存搜索 key 成功", searchSaved.status === 200 && searchSaved.body.ok === true);
+	check("保存搜索 key 不需要重启", searchSaved.body.restartRequired === false);
+	const envSearch = readFileSync(envFile, "utf8");
+	check("~/.steve/.env 写入 TAVILY_API_KEY", /TAVILY_API_KEY=tvly-test-1234/.test(envSearch), envSearch.split("\n").filter((line) => line.includes("TAVILY")).join("|"));
+	const searchAfterKey = await request("GET", "/admin/api/search");
+	check("配了 key 后自动切到 Tavily", searchAfterKey.body.active === "tavily", String(searchAfterKey.body.active));
+	check("配了 key 后 provider 标记为已配置", searchAfterKey.body.providers.find((item) => item.id === "tavily")?.hasKey === true);
+
+	const pinned = await request("POST", "/admin/api/search/save", { body: { provider: "brave" } });
+	check("点名 provider 保存成功", pinned.status === 200);
+	const pinnedState = await request("GET", "/admin/api/search");
+	check("点名但缺 key 时搜索关闭而不是降级", pinnedState.body.active === null && pinnedState.body.pinned === true, JSON.stringify(pinnedState.body.active));
+	const unpinned = await request("POST", "/admin/api/search/save", { body: { provider: "" } });
+	check("清空点名恢复自动", unpinned.status === 200);
+	const autoAgain = await request("GET", "/admin/api/search");
+	check("清空点名后回到有 key 的源", autoAgain.body.active === "tavily" && autoAgain.body.pinned === false);
+
+	const clearedKey = await request("POST", "/admin/api/search/save", { body: { clear: "tavily" } });
+	check("清除单个 provider 的 key 成功", clearedKey.status === 200);
+	const afterClearKey = await request("GET", "/admin/api/search");
+	check("清除 key 后回落到无 key 源", afterClearKey.body.active === "duckduckgo", String(afterClearKey.body.active));
+	check("清除 key 后 .env 不再有该行", !readFileSync(envFile, "utf8").includes("TAVILY_API_KEY"));
+
+	const unknownProvider = await request("POST", "/admin/api/search/save", { body: { provider: "nope" } });
+	check("未知 provider 被拒绝", unknownProvider.status === 400);
+	const clearMissing = await request("POST", "/admin/api/search/save", { body: { clear: "exa" } });
+	check("清除不存在的 key 返回 400", clearMissing.status === 400);
+	const emptySave = await request("POST", "/admin/api/search/save", { body: {} });
+	check("空提交被拒绝", emptySave.status === 400);
+	const badTest = await request("POST", "/admin/api/search/test", { body: { provider: "exa" } });
+	check("测试未配 key 的 provider 时提示先填 key", badTest.status === 400, JSON.stringify(badTest.body));
+	const unknownTest = await request("POST", "/admin/api/search/test", { body: { provider: "nope" } });
+	check("测试未知 provider 返回 400", unknownTest.status === 400);
+
+	// The console renders the payload above; check the states it has to survive, using the
+	// page's own renderSearch lifted out of the inline script.
+	const pageScript = inlineScripts.join("\n");
+	const renderSource = (() => {
+		const start = pageScript.indexOf("function renderSearch(");
+		if (start < 0) return "";
+		let depth = 0;
+		const open = pageScript.indexOf("{", start);
+		for (let index = open; index < pageScript.length; index += 1) {
+			if (pageScript[index] === "{") depth += 1;
+			else if (pageScript[index] === "}" && --depth === 0) return pageScript.slice(start, index + 1);
+		}
+		return "";
+	})();
+	const renderWith = (search) => {
+		const nodes = new Map();
+		const byId = (id) => {
+			if (!nodes.has(id)) nodes.set(id, { id, innerHTML: "", textContent: "", value: "" });
+			return nodes.get(id);
+		};
+		const scope = {
+			byId,
+			state: { search },
+			escapeHtml: (value) => String(value).replace(/[&<>"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[character]),
+			badge: (text, tone) => `<span class="badge ${tone}">${text}</span>`,
+			kvRow: (label, value) => `<div class="kv"><span class="kv-key">${label}</span><span class="kv-val">${value}</span></div>`,
+		};
+		new Function(...Object.keys(scope), `${renderSource}\nrenderSearch();`)(...Object.values(scope));
+		return byId;
+	};
+	check("控制台渲染函数可从页面里提取", renderSource !== "");
+	const autoView = await request("GET", "/admin/api/search");
+	const rendered = renderWith(autoView.body);
+	check("控制台渲染出每个 provider 一行", rendered("searchProviders").innerHTML.split('class="kv"').length - 1 === 5);
+	check("控制台渲染出活跃源徽标", rendered("searchActive").innerHTML.includes("DuckDuckGo"), rendered("searchActive").innerHTML);
+	check("控制台为无 key 源标注不稳定", rendered("searchActive").innerHTML.includes("无 key"));
+	const pinnedView = renderWith({ ...autoView.body, active: null, requested: "brave", pinned: true });
+	check("点名缺 key 时控制台说清搜索不会注册", pinnedView("searchActiveNote").innerHTML.includes("不会注册"));
+	check("点名缺 key 时徽标显示已关闭", pinnedView("searchActive").innerHTML.includes("已关闭"));
+	const offView = renderWith({ ...autoView.body, active: null, requested: "none", pinned: false });
+	check("关闭搜索时提示只留 web_fetch", offView("searchActiveNote").textContent.includes("web_fetch"));
 
 	/* ---------------------------------------------------------------- */
 	/* D. 定时任务                                                       */
@@ -377,7 +614,11 @@ try {
 	/* ---------------------------------------------------------------- */
 	const system = await request("GET", "/admin/api/system");
 	check("系统信息返回版本与日志级别", system.status === 200 && system.body.version === VERSION && system.body.logLevel === "info");
-	check("系统信息列出配置文件", Array.isArray(system.body.files) && system.body.files.some((file) => file.path === ".steve/admin.json" && file.exists === true));
+	check("系统信息列出配置文件", Array.isArray(system.body.files) && system.body.files.some((file) => file.path === adminFile && file.exists === true));
+	// The state dir moved to ~/.steve; a leftover <cwd>/.steve/admin.json must not
+	// be read. Reporting the path is how a user with an empty provider list finds
+	// out which file the process actually uses.
+	check("系统信息报出实际读取的 admin.json 路径", system.body.adminFile === adminFile, String(system.body.adminFile));
 
 	const logsaved = await request("POST", "/admin/api/system/save", { body: { logLevel: "debug" } });
 	check("保存日志级别成功", logsaved.status === 200 && logsaved.body.logLevel === "debug");
@@ -403,10 +644,56 @@ try {
 	const personaGone = JSON.parse(readFileSync(adminFile, "utf8"));
 	check("清空后 admin.json 不再保留该字段", personaGone.persona === undefined, JSON.stringify(personaGone.persona));
 
-	const maskedFile = await request("GET", "/admin/api/files?path=.steve%2F.env&reveal=0");
+	/* ---------------------------------------------------------------- */
+	/* F. 只靠控制台也能启动（没有 .env）                                  */
+	/* ---------------------------------------------------------------- */
+	// The console writes providers; an entry point must then start from that
+	// alone, otherwise a fresh machine can never be configured from the UI.
+	// Earlier sections delete the only provider, so save and activate one again:
+	// this is the state a real user is in after configuring the console.
+	const consoleProvider = await request("POST", "/admin/api/providers/save", {
+		body: {
+			provider: {
+				name: "Console Only",
+				baseUrl: `http://127.0.0.1:${MODELS_PORT}/v1`,
+				apiKey: "sk-console-only",
+				defaultModel: "console-model",
+				models: ["console-model"],
+				reasoning: false,
+			},
+		},
+	});
+	check("为启动检查保存一个供应商", consoleProvider.status === 200, describe(consoleProvider.body));
+	await request("POST", "/admin/api/providers/activate", { body: { id: consoleProvider.body.provider.id } });
+	const savedProvider = JSON.parse(readFileSync(adminFile, "utf8"));
+	check("控制台里留着激活的供应商", savedProvider.activeProviderId !== undefined && savedProvider.providers.length >= 1, JSON.stringify(savedProvider.activeProviderId));
+	// Keep the contents: the file viewer below checks masking against this file.
+	const envBackup = readFileSync(envFile, "utf8");
+	rmSync(envFile, { force: true });
+	const noEnv = start("serve-noenv", process.execPath, [join(ROOT, "dist", "entries", "serve.js"), "--port", String(ENV_LESS_PORT)], {
+		cwd: workspace,
+		env: {
+			...process.env,
+			HOME: workspace,
+			STEVE_HOME: steveHome,
+			STEVE_DISCOVERY: "off",
+			LLM_API_KEY: "",
+			LLM_MODEL_ID: "",
+			LLM_BASE_URL: "",
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	extraChildren.push(noEnv.child);
+	const booted = await waitFor(() => (noEnv.stderr.includes("listening on") ? true : undefined), { timeout: 10_000, label: "serve boot without .env" }).catch(() => false);
+	check("没有 .env 时用控制台里的供应商启动", booted === true, noEnv.stderr.slice(-300));
+	check("启动日志说明环境配置不可用", noEnv.stderr.includes("environment config unavailable"), noEnv.stderr.slice(-200));
+	await stop(noEnv.child);
+	writeFileSync(envFile, envBackup);
+
+	const maskedFile = await request("GET", `/admin/api/files?path=${encodeURIComponent(envFile)}&reveal=0`);
 	check("文件查看默认掩码", maskedFile.status === 200 && maskedFile.body.masked === true && String(maskedFile.body.content).includes("****5678"), describe(maskedFile.body));
 	check("掩码内容不含明文 secret", !String(maskedFile.body.content).includes("new-secret-5678"));
-	const revealed = await request("GET", "/admin/api/files?path=.steve%2F.env&reveal=1");
+	const revealed = await request("GET", `/admin/api/files?path=${encodeURIComponent(envFile)}&reveal=1`);
 	check("显式 reveal=1 返回原文", revealed.body.masked === false && String(revealed.body.content).includes("new-secret-5678"));
 	const badFile = await request("GET", "/admin/api/files?path=..%2F..%2Fetc%2Fpasswd");
 	check("文件查看拒绝白名单外路径", badFile.status === 400);
@@ -422,6 +709,9 @@ try {
 	check("测试执行未抛异常", false, describe(error));
 } finally {
 	modelsServer.close();
+	wechatServer.closeAllConnections?.();
+	wechatServer.close();
+	for (const child of extraChildren) await stop(child);
 	await stop(serve.child);
 	await stop(mock.child);
 	if (existsSync(workspace)) rmSync(workspace, { recursive: true, force: true });

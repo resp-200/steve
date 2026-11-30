@@ -56,7 +56,17 @@ const SHARED = new Set(["types.ts"]);
 /** 功能层 → 拓展层：只允许这两个文件（worker 需要 attachSession 等钩子），且必须是 `import type`。 */
 const LATERAL_TO_EXTENSIONS = new Set(["features/runtime.ts", "features/worker.ts", "features/agent-assembly.ts"]);
 /** 拓展层 → 功能层：只允许这几个契约文件（工具契约 / 事件词表 / 工具声明 / 触发器与环境快照）。 */
-const CONTRACTS_FOR_EXTENSIONS = new Set(["contract.ts", "events.ts", "tool-annotations.ts", "trigger.ts", "environment.ts"]);
+const CONTRACTS_FOR_EXTENSIONS = new Set([
+	"contract.ts",
+	"events.ts",
+	"tool-annotations.ts",
+	"trigger.ts",
+	"environment.ts",
+	// 插件真正 import 的方向是 extensions → features；只有「插件交给前端的设置面」
+	// 这几个纯类型反着走（features 侧 import type extensions/settings.ts），因为
+	// 能力的配置必须由能力自己定义、由插件交出去，前端不该 import 能力实现。
+	"settings.ts",
+]);
 /** 运行时依赖白名单（功能层与协议层只许用这些第三方包 + node 内置）。 */
 const RUNTIME_DEPS = ["@agentclientprotocol/sdk", "@earendil-works/pi-agent-core", "@earendil-works/pi-ai"];
 
@@ -127,6 +137,16 @@ for (const { full, rel } of files) {
 		}
 		const targetLayer = layerOf(targetRel);
 		if (targetLayer <= layer || targetLayer === -1) continue; // 向下（或同层、或共享类型）都合法
+		// 唯一的向上声音：能力把自己的设置面交出去时引用插件侧的纯类型文件
+		// （见 CONTRACTS_FOR_EXTENSIONS 的注释）。只许 import type，且只许这一个文件。
+		if (
+			dir === "features" &&
+			targetRel.split("/").slice(0, -1).join("/") === "extensions" &&
+			targetRel.split("/").pop() === "settings.ts" &&
+			isTypeOnly
+		) {
+			continue;
+		}
 
 		// 向上依赖：只放行两条列明的横向例外
 		const targetDir = targetRel.includes("/") ? targetRel.slice(0, targetRel.lastIndexOf("/")) : "";
@@ -172,17 +192,29 @@ check(
 // A capability implementation may only be reached through its plugin: if an entry
 // or the protocol layer imported it directly, "everything is a plugin" would be a
 // lie for that capability (and the front end would know its options again).
-const CAPABILITY_IMPORTERS = { "local-tools": ["extensions/builtin/local-tools.ts"] };
+/**
+ * 能力实现只能被自己的插件引用。值里的第二个列表是该能力内部的模块：拆分后
+ * web-tools 的厂商层（search-providers）与控制台配置（search-config）仍是同一个
+ * 能力，彼此可以互相 import，但**对能力之外**依旧只有插件能碰。
+ */
+const CAPABILITY_IMPORTERS = {
+	"local-tools": { owners: ["extensions/builtin/local-tools.ts"], internal: [] },
+	"web-tools": {
+		owners: ["extensions/builtin/web-tools.ts"],
+		internal: ["features/search-providers.ts", "features/search-config.ts"],
+	},
+};
 const capabilityLeaks = [];
 for (const { full, rel } of files) {
 	const source = readFileSync(full, "utf8");
-	for (const [capability, allowed] of Object.entries(CAPABILITY_IMPORTERS)) {
+	for (const [capability, rule] of Object.entries(CAPABILITY_IMPORTERS)) {
 		if (!source.includes(`features/${capability}.js`)) continue;
-		if (!allowed.includes(rel)) capabilityLeaks.push(`${rel} → features/${capability}.js`);
+		if (rule.owners.includes(rel) || rule.internal.includes(rel)) continue;
+		capabilityLeaks.push(`${rel} → features/${capability}.js`);
 	}
 }
 check(
-	"能力实现只能被它的插件引用（本地工具不能被入口/协议层直接用）",
+	"能力实现只能被它的插件引用（本地工具/网络工具不能被入口/协议层直接用）",
 	capabilityLeaks.length === 0,
 	capabilityLeaks.slice(0, 5).join("; "),
 );
@@ -268,6 +300,9 @@ for (const { full, rel } of files) {
 		if (!fileByRel.has(targetRel)) continue;
 		const targetDir = targetRel.includes("/") ? targetRel.slice(0, targetRel.lastIndexOf("/")) : "";
 		if (rel.startsWith("features/") && targetDir === "extensions") {
+			// 能力把设置面交给前端时引用插件侧的纯类型（只许 import type）。
+			const settingsTypes = targetRel === "extensions/settings.ts" && match[1];
+			if (settingsTypes) continue;
 			if (!LATERAL_TO_EXTENSIONS.has(rel) || !match[1]) {
 				badLateralToExtensions.push(`${rel} → ${targetRel}${match[1] ? "" : "（缺 import type）"}`);
 			}
@@ -277,7 +312,7 @@ for (const { full, rel } of files) {
 			const targetName = targetRel.split("/").pop().replace(/\.ts$/, "");
 			const allowed =
 				CONTRACTS_FOR_EXTENSIONS.has(targetRel.split("/").pop()) ||
-				(CAPABILITY_IMPORTERS[targetName]?.includes(rel) ?? false);
+				(CAPABILITY_IMPORTERS[targetName]?.owners.includes(rel) ?? false);
 			if (!allowed) badLateralToFeatures.push(`${rel} → ${targetRel}`);
 		}
 	}

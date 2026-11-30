@@ -2,8 +2,8 @@
  * Admin console backend: the `/admin` page and the JSON API behind it.
  *
  * It is deliberately a thin host-level surface: providers and logging live in
- * `.steve/admin.json`, the Feishu gateway in `.steve/.env`, schedules in
- * `.steve/watch.json` — the same files a hand edit would change. Nothing here
+ * `~/.steve/admin.json`, the Feishu gateway in `~/.steve/.env`, schedules in
+ * `~/.steve/watch.json` — the same files a hand edit would change. Nothing here
  * re-implements stream, run or trigger semantics; the console drives the same
  * worker and log the HTTP API already uses.
  *
@@ -17,6 +17,9 @@ import process from "node:process";
 import {
 	activeProvider,
 	adminConfigPath,
+	configContextWindow,
+	configMaxTokens,
+	coerceContextWindow,
 	describe,
 	coerceHeaderFields,
 	envFilePath,
@@ -25,15 +28,32 @@ import {
 	readAdminConfig,
 	updateEnvFile,
 	writeAdminConfig,
+	envContextWindow,
+	envMaxTokens,
+	MAX_CONTEXT_WINDOW,
+	MIN_CONTEXT_WINDOW,
 	type AdminConfig,
 	type ProviderEntry,
 } from "../features/admin-config.js";
 import { isLogLevel, type LeveledLogger } from "../features/logging.js";
 import { isSessionId } from "../features/session-store.js";
+import {
+	clearWechatSession,
+	createWechatClient,
+	readWechatQrCodeStatus,
+	readWechatSession,
+	requestWechatQrCode,
+	wechatSessionPath,
+	writeWechatSession,
+	type WechatQrCode,
+} from "../features/wechat.js";
+import { parseAllowList, QR_STATUS_TIMEOUT_MS, type WechatSession } from "../model/wechat.js";
+import { renderQrPng } from "../features/qr.js";
 import type { StreamLog } from "../features/stream-log.js";
 import { isValidTimezone, parseCron } from "../features/trigger-schedule.js";
 import type { RunWorker } from "../features/worker.js";
-import { resolveApi } from "../model/config.js";
+import type { SearchSettingsApi } from "../extensions/settings.js";
+import { resolveApi, steveHomeDir } from "../model/config.js";
 import { applyHeaders, hostOf, providerHeaders } from "../model/request-headers.js";
 import { VERSION } from "../model/version.js";
 import type { HttpExchange, HttpRoute } from "../protocols/http/events.js";
@@ -49,6 +69,12 @@ export interface AdminDeps {
 	logger: LeveledLogger;
 	/** Called after the response for POST /admin/api/system/restart has flushed. */
 	restart: () => void;
+	/**
+	 * Web search settings, handed over by the plugin that owns the capability.
+	 * Absent when that plugin failed to load, in which case the console says so
+	 * instead of drawing a form that cannot save.
+	 */
+	search?: SearchSettingsApi;
 	/** Live Feishu transport state supplied by the server entry. */
 	feishuStatus?: () => {
 		mode?: "ws" | "http" | "off";
@@ -58,15 +84,44 @@ export interface AdminDeps {
 		fatal?: boolean;
 		lastError?: string;
 	};
+	/** Live WeChat ClawBot state: the saved login plus whether the poll is running. */
+	wechatStatus?: () => WechatStatus;
+	/** Where the ClawBot login endpoints live; tests point this at a fake server. */
+	wechatBaseUrl?: string;
+}
+
+/** What the console shows for ClawBot. Secrets never leave the server. */
+export interface WechatStatus {
+	/** A login file exists and the channel is enabled. */
+	enabled: boolean;
+	/** The channel is turned on for this process (`--no-wechat` turns it off). */
+	loginConfigured: boolean;
+	ownerId?: string;
+	botId?: string;
+	baseUrl?: string;
+	loginTime?: string;
+	/** The owner may drive the agent. False when the file has no owner and no allow list. */
+	willAnswer: boolean;
+	allowList: readonly string[];
+	sessionFile: string;
+	/** Why the channel is refusing everyone, when it is. */
+	note?: string;
 }
 
 export const ADMIN_PAGE_PATHS = ["/admin", "/admin/"] as const;
 export const ADMIN_API = "/admin/api";
-export const WATCH_FILE = ".steve/watch.json";
+export const WATCH_FILE = "watch.json";
 export const FEISHU_API_BASE_DEFAULT = "https://open.feishu.cn";
+/** How long a console-driven QR login stays open waiting for a scan. */
+export const WECHAT_LOGIN_TIMEOUT_MS = 120_000;
 
-/** Raw configuration files the console may display. */
-const RAW_FILES = [".steve/.env", ".steve/admin.json", ".steve/watch.json", ".steve/mcp.json"] as const;
+/** Raw configuration files the console may display (all inside `~/.steve`). */
+const RAW_FILE_NAMES = [".env", "admin.json", "watch.json", "mcp.json"] as const;
+
+/** Absolute path of a raw configuration file (`~/.steve/<name>`). */
+function rawFilePath(name: string): string {
+	return join(steveHomeDir(), name);
+}
 
 /** Keys whose values are always masked in the file viewer. */
 const SECRET_ENV_KEYS = new Set([
@@ -92,6 +147,18 @@ function fail(exchange: HttpExchange, status: number, message: string): void {
 	exchange.json(status, { error: message });
 }
 
+/**
+ * The web-tools plugin owns the search config; when it is not loaded (disabled
+ * build, or it threw while loading) there is nothing to read or write. Answered
+ * as a plain 503 so the console can say "not available" instead of showing an
+ * empty form whose save would silently do nothing.
+ */
+function requireSearch(exchange: HttpExchange, search: SearchSettingsApi | undefined): SearchSettingsApi | undefined {
+	if (search) return search;
+	fail(exchange, 503, "web-tools plugin not loaded: web search settings are unavailable");
+	return undefined;
+}
+
 function parseBody(exchange: HttpExchange): Record<string, unknown> {
 	if (exchange.request.body.trim() === "") return {};
 	let parsed: unknown;
@@ -113,11 +180,12 @@ function asString(value: unknown): string {
 	return typeof value === "string" ? value.trim() : "";
 }
 
-const watchFilePath = (cwd: string): string => join(cwd, WATCH_FILE);
+/** The trigger table lives next to the other global config: `~/.steve/watch.json`. */
+const watchFilePath = (): string => join(steveHomeDir(), WATCH_FILE);
 
-async function readWatchFile(cwd: string, logger: LeveledLogger): Promise<Record<string, unknown>> {
+async function readWatchFile(logger: LeveledLogger): Promise<Record<string, unknown>> {
 	try {
-		const text = await readFile(watchFilePath(cwd), "utf8");
+		const text = await readFile(watchFilePath(), "utf8");
 		const parsed: unknown = JSON.parse(text);
 		return asObject(parsed) ?? {};
 	} catch (error) {
@@ -126,8 +194,8 @@ async function readWatchFile(cwd: string, logger: LeveledLogger): Promise<Record
 	}
 }
 
-async function writeWatchFile(cwd: string, value: Record<string, unknown>): Promise<void> {
-	const file = watchFilePath(cwd);
+async function writeWatchFile(value: Record<string, unknown>): Promise<void> {
+	const file = watchFilePath();
 	await mkdir(dirname(file), { recursive: true });
 	const temporary = `${file}.${process.pid}.tmp`;
 	await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -216,7 +284,7 @@ function feishuMode(): "ws" | "http" {
 
 /**
  * Keep the running process' view in sync with what was just written to
- * `.steve/.env`, so the console echoes saved values before a restart.
+ * `~/.steve/.env`, so the console echoes saved values before a restart.
  * (Changes still need a restart to affect the live bot/connection.)
  */
 function applyEnvUpdates(updates: Record<string, string | undefined>): void {
@@ -224,6 +292,29 @@ function applyEnvUpdates(updates: Record<string, string | undefined>): void {
 		if (value === undefined || value === "") delete process.env[key];
 		else process.env[key] = value;
 	}
+}
+
+/** The ClawBot view when the server entry wired nothing (tests, standalone admin). */
+function defaultWechatStatus(): WechatStatus {
+	const session = readWechatSession();
+	const allowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
+	const willAnswer = session !== undefined && (session.ownerId !== undefined || allowList.length > 0);
+	return {
+		enabled: session !== undefined,
+		loginConfigured: session !== undefined,
+		...(session?.ownerId !== undefined ? { ownerId: session.ownerId } : {}),
+		...(session?.botId !== undefined ? { botId: session.botId } : {}),
+		...(session?.baseUrl !== undefined ? { baseUrl: session.baseUrl } : {}),
+		...(session?.loginTime !== undefined ? { loginTime: session.loginTime } : {}),
+		willAnswer,
+		allowList,
+		sessionFile: wechatSessionPath(),
+		...(session !== undefined && !willAnswer
+			? {
+					note: "登录记录里没有扫码人的身份，这台机器会拒绝所有微信消息；重新扫码登录一次即可。",
+				}
+			: {}),
+	};
 }
 
 function feishuState(): { mode: "ws" | "http"; configured: boolean; appId: string; appSecret: string; verificationToken: string; encryptKey: string; apiBase: string } {
@@ -304,10 +395,43 @@ function extractModels(payload: unknown): ModelCandidate[] {
 	return [...byId.values()].sort((left, right) => left.id.localeCompare(right.id));
 }
 
+/** A console-driven QR login between "code shown" and "scanned or given up". */
+interface WechatLoginState {
+	/** The code currently on screen; replaced when the previous one expired. */
+	qr: WechatQrCode;
+	/** When the whole login (not just this code) stops waiting. */
+	deadline: number;
+}
+
 export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 	const { cwd, logger } = deps;
+	// One QR login at a time: a second scan would overwrite the first token, and the
+	// poll loop that starts on the next boot reads exactly one file.
+	//
+	// The session lives in the route table rather than in the request that started
+	// it, because showing a QR code and waiting for a scan are two separate steps:
+	// a single blocking call left the page unable to render anything until the scan
+	// was already done.
+	let wechatLogin: WechatLoginState | undefined;
 
-	const readConfig = (): Promise<AdminConfig> => readAdminConfig(cwd, (message) => logger.warn(message));
+	const baseUrlOption = (): { baseUrl?: string } => (deps.wechatBaseUrl === undefined ? {} : { baseUrl: deps.wechatBaseUrl });
+
+	/**
+	 * The QR as the page should show it.
+	 *
+	 * ClawBot's `qrcode_img_content` is a web page that draws the code with its
+	 * own JavaScript, not an image — putting it in an `<img>` shows nothing. The
+	 * payload to encode is that page's URL, which is what the README documents for
+	 * the terminal flow too, so we encode it ourselves and hand over a data URL.
+	 */
+	const qrView = (qr: WechatQrCode): { image: string; key: string } => ({ image: renderQrPng(qr.image), key: qr.key });
+
+	/** Every way the console can see the login end; all of them drop the lock. */
+	const finishWechatLogin = (): void => {
+		wechatLogin = undefined;
+	};
+
+	const readConfig = (): Promise<AdminConfig> => readAdminConfig((message) => logger.warn(message));
 
 	return [
 		{
@@ -347,6 +471,17 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					logLevel: config.logLevel,
 					logDir: config.logDir ?? deps.logger.dir ?? "",
 					persona: config.persona ?? "",
+					// What the running process plans against, and where each number came
+					// from — a value in the file that the environment overrides would
+					// otherwise look like it is in effect when it is not.
+					contextWindow: configContextWindow(config),
+					contextWindowSource: envContextWindow() !== undefined ? "env" : config.contextWindow !== undefined ? "admin" : "default",
+					contextWindowEnv: envContextWindow() ?? null,
+					contextWindowMin: MIN_CONTEXT_WINDOW,
+					contextWindowMax: MAX_CONTEXT_WINDOW,
+					maxTokens: configMaxTokens(config),
+					maxTokensSource: envMaxTokens() !== undefined ? "env" : config.maxTokens !== undefined ? "admin" : "default",
+					maxTokensEnv: envMaxTokens() ?? null,
 					streams: streams.length,
 				});
 			},
@@ -468,7 +603,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				}
 				const providers = existing === undefined ? [...config.providers, provider] : config.providers.map((item) => (item.id === existing.id ? provider : item));
 				const next: AdminConfig = { ...config, providers };
-				await writeAdminConfig(cwd, next);
+				await writeAdminConfig(next);
 				logger.info(`[admin] saved provider "${provider.name}" (${provider.id})`);
 				exchange.json(200, {
 					ok: true,
@@ -508,9 +643,11 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					logLevel: config.logLevel,
 					...(config.logDir !== undefined ? { logDir: config.logDir } : {}),
 					...(config.persona !== undefined ? { persona: config.persona } : {}),
+					...(config.contextWindow !== undefined ? { contextWindow: config.contextWindow } : {}),
+					...(config.maxTokens !== undefined ? { maxTokens: config.maxTokens } : {}),
 					...(config.activeProviderId !== undefined && config.activeProviderId !== id ? { activeProviderId: config.activeProviderId } : {}),
 				};
-				await writeAdminConfig(cwd, next);
+				await writeAdminConfig(next);
 				logger.info(`[admin] deleted provider ${id}`);
 				exchange.json(200, { ok: true, restartRequired: true });
 			},
@@ -533,9 +670,85 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					fail(exchange, 404, `unknown provider "${id}"`);
 					return;
 				}
-				await writeAdminConfig(cwd, { ...config, activeProviderId: id });
+				await writeAdminConfig({ ...config, activeProviderId: id });
 				logger.info(`[admin] activated provider ${id}`);
 				exchange.json(200, { ok: true, activeProviderId: id, restartRequired: true });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/search`,
+			handle: (exchange) => {
+				if (!deps.search) {
+					exchange.json(200, { unavailable: "web-tools plugin not loaded" });
+					return;
+				}
+				exchange.json(200, deps.search.view());
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/search/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const search = requireSearch(exchange, deps.search);
+				if (!search) return;
+				try {
+					if (typeof body.clear === "string") {
+						const envKey = await search.clear(body.clear);
+						logger.info(`[admin] cleared ${envKey} from ~/.steve/.env`);
+					} else {
+						const keys: Record<string, string> = {};
+						for (const id of Object.keys(search.keyEnv)) {
+							if (body[id] !== undefined) keys[id] = asString(body[id]);
+						}
+						const changed = await search.save({
+							keys,
+							...(body.provider !== undefined ? { provider: asString(body.provider) } : {}),
+						});
+						logger.info(`[admin] saved web search settings (${changed.join(", ")})`);
+					}
+				} catch (error) {
+					// A bad value is the caller's fault; a write failure is ours.
+					const message = describe(error);
+					fail(exchange, /unknown search provider|no stored key|must not contain|nothing to update|enter a/.test(message) ? 400 : 500, message);
+					return;
+				}
+				// No restart: the plugin resolves its provider when a session starts, so the next
+				// conversation picks the new key up while this one keeps the old one.
+				exchange.json(200, { ok: true, restartRequired: false });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/search/test`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const search = requireSearch(exchange, deps.search);
+				if (!search) return;
+				try {
+					exchange.json(
+						200,
+						await search.probe(asString(body.provider), {
+							...(body.query !== undefined ? { query: asString(body.query) } : {}),
+							...(body.key !== undefined ? { key: asString(body.key) } : {}),
+						}),
+					);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+				}
 			},
 		},
 		{
@@ -562,7 +775,8 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 							...(live.lastError !== undefined ? { lastError: live.lastError } : {}),
 						},
 					},
-					available: ["feishu"],
+					wechat: deps.wechatStatus?.() ?? defaultWechatStatus(),
+					available: ["feishu", "wechat"],
 					planned: ["wecom", "qq"],
 				});
 			},
@@ -627,21 +841,158 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				try {
-					await updateEnvFile(cwd, updates);
+					await updateEnvFile(updates);
 				} catch (error) {
-					fail(exchange, 500, `could not write ${envFilePath(cwd)}: ${describe(error)}`);
+					fail(exchange, 500, `could not write ${envFilePath()}: ${describe(error)}`);
 					return;
 				}
 				applyEnvUpdates(updates);
-				logger.info(`[admin] updated Feishu gateway settings in .steve/.env`);
+				logger.info(`[admin] updated Feishu gateway settings in ~/.steve/.env`);
 				exchange.json(200, { ok: true, restartRequired: true });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/login`,
+			handle: async (exchange) => {
+				// Step one: hand the page a QR code and return at once. The scan is
+				// picked up by GET .../wechat/login/status below, so the modal can show
+				// the code instead of spinning on a request that only ends once the user
+				// has already scanned it.
+				//
+				// The login is one-shot — two tabs scanning at once would each overwrite
+				// the other's token — so a second start is refused rather than queued.
+				if (wechatLogin !== undefined) {
+					fail(exchange, 409, "已经有一次扫码登录在进行，等它结束再试");
+					return;
+				}
+				let qr: WechatQrCode;
+				try {
+					qr = await requestWechatQrCode(baseUrlOption());
+				} catch (error) {
+					fail(exchange, 502, `获取二维码失败：${describe(error)}`);
+					return;
+				}
+				wechatLogin = { qr, deadline: Date.now() + WECHAT_LOGIN_TIMEOUT_MS };
+				logger.info("[admin] WeChat login started; waiting for a scan");
+				exchange.json(200, { ok: true, qr: qrView(qr), expiresInMs: WECHAT_LOGIN_TIMEOUT_MS });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/gateways/wechat/login/status`,
+			handle: async (exchange) => {
+				// Step two: one long poll. The browser repeats it until the login ends.
+				// Every outcome that ends the login also drops the lock, or a closed tab
+				// would leave the console refusing to try again forever.
+				const current = wechatLogin;
+				if (current === undefined) {
+					fail(exchange, 409, "没有正在进行的扫码登录");
+					return;
+				}
+				const remaining = current.deadline - Date.now();
+				if (remaining <= 0) {
+					finishWechatLogin();
+					fail(exchange, 410, "扫码登录超时，已停止等待；需要的话重新点一次扫码登录");
+					return;
+				}
+				let read: Awaited<ReturnType<typeof readWechatQrCodeStatus>>;
+				try {
+					read = await readWechatQrCodeStatus(current.qr.key, {
+						timeoutMs: Math.min(QR_STATUS_TIMEOUT_MS, remaining),
+						...baseUrlOption(),
+					});
+				} catch (error) {
+					// A poll that died with the clock is the timeout above, not a fault.
+					if (Date.now() >= current.deadline - 1_000) {
+						finishWechatLogin();
+						fail(exchange, 410, "扫码登录超时，已停止等待；需要的话重新点一次扫码登录");
+						return;
+					}
+					fail(exchange, 502, `查询扫码状态失败：${describe(error)}`);
+					return;
+				}
+				if (read.session !== undefined) {
+					finishWechatLogin();
+					const saved: WechatSession = read.session;
+					try {
+						writeWechatSession(saved);
+					} catch (error) {
+						fail(exchange, 500, `保存登录失败：${describe(error)}`);
+						return;
+					}
+					const allowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
+					logger.info(`[admin] WeChat login saved to ${wechatSessionPath()} (owner ${saved.ownerId ?? "unknown"})`);
+					exchange.json(200, {
+						ok: true,
+						state: "confirmed",
+						login: {
+							ownerId: saved.ownerId ?? "",
+							loginTime: saved.loginTime,
+							// A saved login only takes effect on the next start: the poll loop
+							// was built from the session read at boot, and swapping it live
+							// would leave two loops competing for the same cursor.
+							restartRequired: true,
+							willAnswer: saved.ownerId !== undefined || allowList.length > 0,
+						},
+						status: deps.wechatStatus?.() ?? defaultWechatStatus(),
+					});
+					return;
+				}
+				if (read.status === "expired") {
+					// A code nobody scanned in time: show a fresh one, same login session.
+					// Slow phone-users get a working code instead of a dead dialog.
+					try {
+						const qr = await requestWechatQrCode(baseUrlOption());
+						wechatLogin = { qr, deadline: current.deadline };
+						exchange.json(200, { ok: true, state: "expired", qr: qrView(qr) });
+					} catch (error) {
+						finishWechatLogin();
+						fail(exchange, 502, `二维码过期后重新获取失败：${describe(error)}`);
+					}
+					return;
+				}
+				exchange.json(200, { ok: true, state: "waiting", qr: qrView(current.qr) });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/login/cancel`,
+			handle: (exchange) => {
+				// Closing the dialog must free the lock; otherwise the next click gets 409
+				// for a login nobody is looking at any more.
+				const wasRunning = wechatLogin !== undefined;
+				finishWechatLogin();
+				if (wasRunning) logger.info("[admin] WeChat login cancelled from the console");
+				exchange.json(200, { ok: true, cancelled: wasRunning });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/logout`,
+			handle: (exchange) => {
+				try {
+					clearWechatSession();
+				} catch (error) {
+					fail(exchange, 500, `删除登录文件失败：${describe(error)}`);
+					return;
+				}
+				logger.info(`[admin] WeChat login cleared (${wechatSessionPath()})`);
+				exchange.json(200, { ok: true, restartRequired: true, status: deps.wechatStatus?.() ?? defaultWechatStatus() });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/gateways/wechat`,
+			handle: (exchange) => {
+				exchange.json(200, { ok: true, status: deps.wechatStatus?.() ?? defaultWechatStatus() });
 			},
 		},
 		{
 			method: "GET",
 			path: `${ADMIN_API}/schedules`,
 			handle: async (exchange) => {
-				const watch = await readWatchFile(cwd, logger);
+				const watch = await readWatchFile(logger);
 				exchange.json(200, { schedules: schedulesFromWatch(watch), watchFile: WATCH_FILE });
 			},
 		},
@@ -688,7 +1039,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				const mode = body.mode === "foreground" ? "foreground" : "background";
-				const watch = await readWatchFile(cwd, logger);
+				const watch = await readWatchFile(logger);
 				const triggers = asObject(watch.triggers) ?? {};
 				triggers[name] = {
 					kind: "cron",
@@ -700,7 +1051,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				};
 				watch.triggers = triggers;
 				try {
-					await writeWatchFile(cwd, watch);
+					await writeWatchFile(watch);
 				} catch (error) {
 					fail(exchange, 500, `could not write ${WATCH_FILE}: ${describe(error)}`);
 					return;
@@ -721,7 +1072,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				const name = asString(body.name);
-				const watch = await readWatchFile(cwd, logger);
+				const watch = await readWatchFile(logger);
 				const triggers = asObject(watch.triggers);
 				if (triggers === undefined || triggers[name] === undefined) {
 					fail(exchange, 404, `unknown schedule "${name}"`);
@@ -730,7 +1081,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				delete triggers[name];
 				watch.triggers = triggers;
 				try {
-					await writeWatchFile(cwd, watch);
+					await writeWatchFile(watch);
 				} catch (error) {
 					fail(exchange, 500, `could not write ${WATCH_FILE}: ${describe(error)}`);
 					return;
@@ -751,7 +1102,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				const name = asString(body.name);
-				const watch = await readWatchFile(cwd, logger);
+				const watch = await readWatchFile(logger);
 				const schedule = schedulesFromWatch(watch).find((entry) => entry.name === name);
 				if (schedule === undefined) {
 					fail(exchange, 404, `unknown schedule "${name}"`);
@@ -772,9 +1123,10 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 			handle: async (exchange) => {
 				const config = await readConfig();
 				const files: { path: string; exists: boolean; size?: number; mtime?: string }[] = [];
-				for (const path of RAW_FILES) {
+				for (const name of RAW_FILE_NAMES) {
+					const path = rawFilePath(name);
 					try {
-						const info = await stat(join(cwd, path));
+						const info = await stat(path);
 						files.push({ path, exists: true, size: info.size, mtime: info.mtime.toISOString() });
 					} catch {
 						files.push({ path, exists: false });
@@ -790,9 +1142,9 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					logDir: config.logDir ?? deps.logger.dir ?? "",
 					persona: config.persona ?? "",
 					watchEnabled: deps.watchEnabled,
-					adminFile: adminConfigPath(cwd),
-					envFile: envFilePath(cwd),
-					watchFile: WATCH_FILE,
+					adminFile: adminConfigPath(),
+					envFile: envFilePath(),
+					watchFile: rawFilePath(WATCH_FILE),
 					files,
 				});
 			},
@@ -822,6 +1174,27 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					}
 					logDir = asString(body.logDir) === "" ? undefined : asString(body.logDir);
 				}
+				// The window and the reply cap are read once, when the agent is assembled,
+				// so accepting them here only schedules the change. Refusing an
+				// out-of-range value now beats silently using the default after a restart.
+				let contextWindow: number | undefined = config.contextWindow;
+				if (body.contextWindow !== undefined) {
+					const coerced = coerceContextWindow(body.contextWindow);
+					if (coerced === undefined) {
+						fail(exchange, 400, `contextWindow must be a number of tokens between ${MIN_CONTEXT_WINDOW} and ${MAX_CONTEXT_WINDOW}`);
+						return;
+					}
+					contextWindow = coerced;
+				}
+				let maxTokens: number | undefined = config.maxTokens;
+				if (body.maxTokens !== undefined) {
+					const coerced = coerceContextWindow(body.maxTokens, undefined, "maxTokens");
+					if (coerced === undefined) {
+						fail(exchange, 400, `maxTokens must be a number of tokens between ${MIN_CONTEXT_WINDOW} and ${MAX_CONTEXT_WINDOW}`);
+						return;
+					}
+					maxTokens = coerced;
+				}
 				let persona: string | undefined = config.persona;
 				if (body.persona !== undefined) {
 					if (typeof body.persona !== "string") {
@@ -836,39 +1209,66 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					...(isLogLevel(rawLevel) ? { logLevel: rawLevel } : {}),
 					...(logDir !== undefined ? { logDir } : {}),
 					...(persona !== undefined ? { persona } : {}),
+					...(contextWindow !== undefined ? { contextWindow } : {}),
+					...(maxTokens !== undefined ? { maxTokens } : {}),
 				};
 				if (logDir === undefined) delete next.logDir;
 				if (persona === undefined) delete next.persona;
-				await writeAdminConfig(cwd, next);
+				await writeAdminConfig(next);
 				deps.logger.setLevel(next.logLevel);
 				deps.logger.setDir(next.logDir);
 				logger.info(`[admin] logging set to ${next.logLevel} -> ${next.logDir ?? "default"}`);
 				// The persona is read when a session starts, so a live session keeps the
 				// prompt it was created with; the next one picks this up.
 				if ((next.persona ?? "") !== (config.persona ?? "")) logger.info("[admin] persona updated; new sessions will use it");
-				exchange.json(200, { ok: true, logLevel: next.logLevel, logDir: next.logDir ?? "", persona: next.persona ?? "" });
+				const restartRequired =
+					configContextWindow(next) !== configContextWindow(config) || configMaxTokens(next) !== configMaxTokens(config);
+				if (restartRequired) {
+					logger.info(
+						`[admin] context window ${configContextWindow(config)} -> ${configContextWindow(next)}, max tokens ${configMaxTokens(config)} -> ${configMaxTokens(next)}; restart required to apply`,
+					);
+				}
+				exchange.json(200, {
+					ok: true,
+					logLevel: next.logLevel,
+					logDir: next.logDir ?? "",
+					persona: next.persona ?? "",
+					contextWindow: configContextWindow(next),
+					contextWindowSource: envContextWindow() !== undefined ? "env" : next.contextWindow !== undefined ? "admin" : "default",
+					contextWindowEnv: envContextWindow() ?? null,
+					maxTokens: configMaxTokens(next),
+					maxTokensSource: envMaxTokens() !== undefined ? "env" : next.maxTokens !== undefined ? "admin" : "default",
+					maxTokensEnv: envMaxTokens() ?? null,
+					restartRequired,
+				});
 			},
 		},
 		{
 			method: "GET",
 			path: `${ADMIN_API}/files`,
 			handle: async (exchange) => {
-				const rawPath = (exchange.request.query.get("path") ?? "").replace(/^\.?\//, "");
-				const matched = RAW_FILES.find((path) => path === rawPath);
+				// Accept the absolute path (what /system returns) and the bare name
+				// (`.env`, `admin.json`, …), so the console can use either.
+				const requested = (exchange.request.query.get("path") ?? "").trim();
+				const name = requested.startsWith("/")
+					? requested.slice(steveHomeDir().length + 1)
+					: requested.replace(/^\.?\//, "").replace(/^\.steve\//, "");
+				const matched = (RAW_FILE_NAMES as readonly string[]).find((candidate) => candidate === name);
 				if (matched === undefined) {
-					fail(exchange, 400, `path must be one of ${RAW_FILES.join(", ")}`);
+					fail(exchange, 400, `path must be one of ${RAW_FILE_NAMES.map((entry) => rawFilePath(entry)).join(", ")}`);
 					return;
-				}
+				};
+				const matchedPath = rawFilePath(matched);
 				const reveal = exchange.request.query.get("reveal") === "1" || exchange.request.query.get("reveal") === "true";
 				let content: string;
 				try {
-					content = await readFile(join(cwd, matched), "utf8");
+					content = await readFile(matchedPath, "utf8");
 				} catch (error) {
-					fail(exchange, 404, `could not read ${matched}: ${describe(error)}`);
+					fail(exchange, 404, `could not read ${matchedPath}: ${describe(error)}`);
 					return;
 				}
 				exchange.json(200, {
-					path: matched,
+					path: matchedPath,
 					content: reveal ? text(content, 512 * 1024) : maskFileContent(matched, text(content, 512 * 1024)),
 					masked: !reveal,
 				});

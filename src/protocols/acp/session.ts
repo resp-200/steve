@@ -11,16 +11,19 @@ import {
 import type { AppConfig } from "../../model/config.js";
 import type { PromptImage, StreamEvent, TurnStopReason, TurnUsage } from "../../features/events.js";
 import type { ExtensionHost } from "../../extensions/host.js";
-import type { AgentTool } from "../../features/contract.js";
+import type { AgentMessage, AgentTool } from "../../features/contract.js";
 import { readFile } from "node:fs/promises";
 import { encodeTranscript, sessionRecord, type SessionStore, type StoredSession } from "../../features/session-store.js";
 import { isAbsolute, join } from "node:path";
 import { editPreview, writePreview } from "../../features/change-preview.js";
 import type { PermissionDecision, PermissionRequest, ToolChangePreview } from "../../features/permissions.js";
+import { readAdminConfig } from "../../features/admin-config.js";
 import { createAgentRuntime, type AgentRuntime, type TurnResult } from "../../features/runtime.js";
 import { assembleAgent, type AgentAssembly } from "../../features/agent-assembly.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../../features/worker.js";
 import { foldTranscript } from "../../features/state-fold.js";
+import { compactionEventFor } from "../../features/compaction.js";
+import type { CompactionResult } from "../../features/compaction-hook.js";
 import type { StreamLog } from "../../features/stream-log.js";
 import type { Logger, McpServerStatus } from "../../types.js";
 import { blocksToImages, blocksToText, locationsFromArgs } from "./content.js";
@@ -155,6 +158,14 @@ export class AcpSession {
 				mode: options.permissionMode,
 				ask: (request) => this.askPermission(request),
 			},
+			// The log is the truth for this session: a compaction must be recorded
+			// the moment it happens, or `restore` would fold the uncompacted history
+			// back and the session would overflow again on the next open.
+			compaction: {
+				onCompact: (result) => {
+					void this.recordCompaction(result);
+				},
+			},
 		});
 		this.runtime = createAgentRuntime({
 			config: options.config,
@@ -165,6 +176,12 @@ export class AcpSession {
 			logger: options.logger,
 			extensions: options.extensions,
 			systemPrompt: this.systemPrompt(),
+			// Persona edits in the console apply to this session from the next turn
+			// on: sessions outlive a restart-free working day, so a snapshot is wrong.
+			refreshPrompt: async () => {
+				const admin = await readAdminConfig();
+				return admin.persona === undefined ? undefined : { persona: admin.persona };
+			},
 		});
 		this.toolNames = this.runtime.toolNames;
 		this.createdAt = options.restore?.createdAt ?? new Date().toISOString();
@@ -212,10 +229,11 @@ export class AcpSession {
 				config: options.config,
 				extensions: options.extensions,
 				log,
-				readState: async (streamId) => foldTranscript(await log.read(streamId)),
+				readState: async (streamId) => foldTranscript(await log.read(streamId), (reference) => log.readBlob(reference)),
 				resolveEnvironment: async () => this.environment,
 				tools: () => this.assembly.tools,
-				systemPrompt: this.systemPrompt(),
+				// No fixed string here: the worker composes from the live config each
+				// run, which is what makes persona edits visible without a restart.
 				hooks: this.assembly.hooks,
 				logger: options.logger,
 				// ACP clients send one prompt per session; a second one supersedes.
@@ -270,14 +288,31 @@ export class AcpSession {
 				if (projected.audience !== "user") this.publisher.publishEvent(projected.event);
 			}
 		});
-		this.runtime.restore(foldTranscript(events));
+		this.runtime.restore(foldTranscript(events, (reference) => log.readBlob(reference)));
+	}
+
+	/**
+	 * Appends a compaction to the stream. The runtime keeps the summary itself;
+	 * the log needs it too, because every restart rebuilds the transcript from
+	 * here. Written through the same queue as everything else so history keeps
+	 * the order the model saw.
+	 */
+	private async recordCompaction(result: CompactionResult): Promise<void> {
+		const log = this.log;
+		if (!log) return;
+		const event = compactionEventFor(this.runtime.transcript() as unknown as AgentMessage[], result);
+		try {
+			await log.append(this.streamId, [event]);
+		} catch (error) {
+			this.options.logger(`session ${this.id}: could not record the compaction: ${String(error)}`);
+		}
 	}
 
 	/** Keeps the runtime's transcript (persistence, replay, `/stats`) in sync with the log. */
 	private async syncRuntime(): Promise<void> {
 		const log = this.log;
 		if (!log) return;
-		this.runtime.restore(foldTranscript(await log.read(this.streamId)));
+		this.runtime.restore(foldTranscript(await log.read(this.streamId), (reference) => log.readBlob(reference)));
 	}
 
 	/* ------------------------------- prompting ------------------------------ */
@@ -286,8 +321,17 @@ export class AcpSession {
 		await this.ensureReady();
 
 		const text = blocksToText(request.prompt);
-		const images = this.supportsImages ? blocksToImages(request.prompt) : [];
+		const attached = blocksToImages(request.prompt);
+		// Dropping the pictures silently would make the model answer "I don't see an
+		// image" while the client is sure it sent one, so say it in the transcript.
+		if (attached.length > 0 && !this.supportsImages) {
+			const note = `⚠️ 当前模型被设置为不支持图片（供应商里关掉了「支持图片」），这 ${attached.length} 张图没有发给模型。确认该模型能看图的话，把这个开关打开再试一次。`;
+			this.options.logger(`session/prompt: ${this.id} dropping ${attached.length} image(s) (model has no vision)`);
+			await this.publisher.send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: note } });
+		}
+		const images = this.supportsImages ? attached : [];
 		if (!text.trim() && images.length === 0) {
+			if (attached.length > 0) throw RequestError.invalidParams(undefined, "Prompt contained no usable content (images dropped: the model has no vision)");
 			throw RequestError.invalidParams(undefined, "Prompt contained no usable content");
 		}
 

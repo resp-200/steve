@@ -8,11 +8,14 @@
  * same event vocabulary the CLI and ACP speak, so the views stay consistent.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { compactionEventFor } from "../features/compaction.js";
+import { spawn } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { createApprovalGate } from "../features/approval.js";
-import { activeProvider, applyProvider, configFromProvider, readAdminConfig, withPersona } from "../features/admin-config.js";
+import { readAdminConfig, resolveRuntimeConfig } from "../features/admin-config.js";
 import { assembleAgent } from "../features/agent-assembly.js";
 import type { AgentTool } from "../features/contract.js";
 import { createLogger, defaultLogDir, isLogLevel, type LogLevel } from "../features/logging.js";
@@ -20,11 +23,12 @@ import { DEFAULT_POLICIES, project, type Audience, type ProjectionHooks } from "
 import { snapshotEnvironment } from "../features/environment.js";
 import { createTriggerEngine, type TriggerEngine } from "../features/trigger.js";
 import type { StreamEvent } from "../features/events.js";
+import { createSendCardTool } from "../features/feishu-card-tool.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../features/worker.js";
 import { createStreamLog, isStreamId, type StreamLog } from "../features/stream-log.js";
 import { modelInfo, workspacePolicy } from "../features/session-policy.js";
 import { loadExtensions, type ExtensionHost } from "../extensions/host.js";
-import { loadConfig, type AppConfig } from "../model/config.js";
+import { loadConfig, steveHomeDir, type AppConfig } from "../model/config.js";
 import { VERSION } from "../model/version.js";
 import { ADMIN_PAGE } from "./admin-page.js";
 import { ADMIN_PAGE_PATHS, createAdminRoutes } from "./admin.js";
@@ -42,7 +46,19 @@ import {
 	type FeishuConfig,
 	type FeishuMessage,
 } from "../protocols/feishu/bot.js";
+import { checkImages, explainVisionFailure, modelSupportsImages, type ImageInput } from "../model/image.js";
 import { createFeishuLongConnection } from "../protocols/feishu/long-connection.js";
+import {
+	createWechatClient,
+	pollWechat,
+	readWechatSession,
+	WechatSessionExpired,
+	wechatSessionPath,
+	writeWechatSession,
+} from "../features/wechat.js";
+import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat.js";
+import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service-runtime.js";
+import { RESTART_EXIT_CODE, runSupervised } from "./supervisor.js";
 import type { WorkspaceAccess } from "../types.js";
 
 const HELP = `steve-serve ${VERSION} — 长驻进程：流 + 执行器 + Watch + HTTP/SSE
@@ -55,14 +71,19 @@ const HELP = `steve-serve ${VERSION} — 长驻进程：流 + 执行器 + Watch 
   --token <secret>     请求令牌（Authorization: Bearer <token>）
   --audience <user|full>  SSE 投影档位（默认 user）
   --access <none|read|write|exec>  工具可用的本地能力（默认 exec）
-  --streams-dir <path> 事件日志目录（默认 <cwd>/.steve/streams）
-  --no-watch           不启动 .steve/watch.json 触发器
+  --streams-dir <path> 事件日志目录（默认 ~/.steve/streams）
+  --no-watch           不启动 ~/.steve/watch.json 触发器
+  --no-wechat          不启用微信 ClawBot 渠道（默认在 ~/.steve/wechat.json 存在时启用；
+                       先在本机跑 steve-wechat 扫码登录）
   --no-feishu          不启用飞书机器人（等价 --feishu-mode off）
   --feishu-mode <ws|http|off>  飞书事件传输方式（默认 ws：长连接，无需公网回调；
                        http 兼容旧的回调地址，需要 FEISHU_VERIFICATION_TOKEN）
   --no-admin           不启用管理后台 /admin（默认启用）
-  --log-level <debug|info|warn|error>  日志级别（默认读 .steve/admin.json，兜底 info）
-  --log-dir <dir>      日志目录（默认 <cwd>/.steve/logs；按小时切分文件）
+  --log-level <debug|info|warn|error>  日志级别（默认读 ~/.steve/admin.json，兜底 info）
+  --log-dir <dir>      日志目录（默认 ~/.steve/logs；按小时切分文件）
+  --supervised         由父进程看管：退出码 75 时自动重新拉起（steve start 默认这样做，
+                       所以后台里的「重启」按钮在 macOS / Linux / Windows 上都生效）
+  --no-pidfile         不写 ~/.steve/run/steve-<port>.pid（默认写，供 steve stop 使用）
   --help               显示本帮助
   --version            显示版本
 
@@ -104,9 +125,14 @@ interface ServeOptions {
 	feishu: boolean;
 	feishuMode: "ws" | "http";
 	feishuModeExplicit: boolean;
+	wechat: boolean;
 	admin: boolean;
 	logLevel?: LogLevel;
 	logDir?: string;
+	/** `--supervised`: run under a parent that restarts us on exit code 75. */
+	supervised: boolean;
+	/** `--no-pidfile`: do not advertise this process to `steve stop`. */
+	writePidFile: boolean;
 }
 
 function valueFor(argv: readonly string[], index: number, flag: string): string {
@@ -116,7 +142,7 @@ function valueFor(argv: readonly string[], index: number, flag: string): string 
 }
 
 function parseArgv(argv: readonly string[]): ServeOptions | "help" | "version" {
-	const options: ServeOptions = { host: "127.0.0.1", port: 8892, audience: "user", access: "exec", watch: true, feishu: true, feishuMode: "ws", feishuModeExplicit: false, admin: true };
+	const options: ServeOptions = { host: "127.0.0.1", port: 8892, audience: "user", access: "exec", watch: true, feishu: true, feishuMode: "ws", feishuModeExplicit: false, wechat: true, admin: true, supervised: false, writePidFile: true };
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index] as string;
 		switch (arg) {
@@ -127,6 +153,9 @@ function parseArgv(argv: readonly string[]): ServeOptions | "help" | "version" {
 			case "--no-watch":
 				options.watch = false;
 				break;
+			case "--no-wechat":
+				options.wechat = false;
+				continue;
 			case "--no-feishu":
 				options.feishu = false;
 				break;
@@ -143,6 +172,13 @@ function parseArgv(argv: readonly string[]): ServeOptions | "help" | "version" {
 			}
 			case "--no-admin":
 				options.admin = false;
+				break;
+			case "--supervised":
+				options.supervised = true;
+				options.writePidFile = true;
+				break;
+			case "--no-pidfile":
+				options.writePidFile = false;
 				break;
 			case "--log-level": {
 				const value = valueFor(argv, index, arg);
@@ -240,6 +276,35 @@ function composeFeishuReply(events: readonly StreamEvent[], terminal: RunTermina
 	return text === "" ? "（没有文本输出）" : text;
 }
 
+/**
+ * Advertises the running service to `steve stop` / `steve-reload`.
+ *
+ * Only our own pidfile is removed on the way out — a newer instance on the same
+ * port owns it by then, and deleting its record would strand the next `stop`.
+ */
+function advertiseService(port: number, host: string, log: (message: string) => void): () => void {
+	const pidFile = servicePidFile(port);
+	const mode = process.env.STEVE_SERVICE_MODE === "supervisord" ? "supervisord" : process.env.STEVE_SUPERVISED === "1" ? "managed" : "manual";
+	try {
+		mkdirSync(dirname(pidFile), { recursive: true });
+		writeFileSync(pidFile, formatServiceRecord({ pid: process.pid, port, host, mode, cwd: process.cwd(), startedAt: Date.now() }));
+	} catch (error) {
+		// A read-only HOME must not stop the service from running; only `steve stop`
+		// loses track of it, which the message says.
+		log(`could not write ${pidFile}: ${error instanceof Error ? error.message : String(error)} (steve stop will not find this process)`);
+		return () => {};
+	}
+	return () => {
+		const current = readServiceRecord(pidFile);
+		if (current?.pid === process.pid) rmSync(pidFile, { force: true });
+	};
+}
+
+/** The `steve-reload` binary next to this one (`dist/entries/reload.js`). */
+function reloadCommand(): string {
+	return join(dirname(fileURLToPath(import.meta.url)), "reload.js");
+}
+
 async function main(): Promise<void> {
 	let parsed: ServeOptions | "help" | "version";
 	try {
@@ -256,24 +321,60 @@ async function main(): Promise<void> {
 		process.stdout.write(`${VERSION}\n`);
 		return;
 	}
+	if (parsed.supervised) {
+		// The parent re-launches us on exit 75; the switch tells the child not to
+		// supervise itself again (that would be a fork bomb, not a supervisor).
+		const mode = process.env.STEVE_SUPERVISED;
+		process.env.STEVE_SUPERVISED = "1";
+		process.exitCode = await runSupervised(process.argv.slice(2).filter((arg) => arg !== "--supervised"));
+		// Put the marker back: this call may be running inside a test or a wrapper
+		// that continues afterwards, and leaking our state into it would be rude.
+		if (mode === undefined) delete process.env.STEVE_SUPERVISED;
+		else process.env.STEVE_SUPERVISED = mode;
+		return;
+	}
 
 	const cwd = process.cwd();
 	const startedAt = Date.now();
 	// The admin file is read before anything else: it carries the logging
 	// preferences and the optional provider override.
-	const adminConfig = await readAdminConfig(cwd, (message) => process.stderr.write(`${message}\n`));
-	// Logs always land in a directory (`<cwd>/.steve/logs` by default); the
-	// logger creates one file per hour under it.
-	const logDir = resolve(parsed.logDir ?? adminConfig.logDir ?? defaultLogDir(cwd));
+	const adminConfig = await readAdminConfig((message: string) => process.stderr.write(`${message}\n`));
+	// Logs always land in a directory (`~/.steve/logs` by default); the logger
+	// creates one file per hour under it.
+	const logDir = resolve(parsed.logDir ?? adminConfig.logDir ?? defaultLogDir());
 	const logger = createLogger({
 		level: parsed.logLevel ?? adminConfig.logLevel,
 		dir: logDir,
 	});
 	const log = (message: string): void => logger.info(message);
+	// Restart, three ways, and the console button means the same thing in all of
+	// them: give the request its response, then exit 75 and come back.
+	//   supervised  the parent we are running under re-launches us (this process)
+	//   otherwise   a detached `steve-reload restart` takes over: read the pidfile
+	//               back, stop us, write the new one — it must outlive us
+	// `server` is created further down; the timer only fires after it exists.
+	let listenPort = parsed.port;
 	const restart = (): void => {
+		const viaSupervisor = parsed.supervised;
 		const timer = setTimeout(() => {
-			logger.warn("restart requested through the admin console; exiting 75 for the supervisor");
-			process.exit(75);
+			if (viaSupervisor) {
+				logger.warn(`restart requested through the admin console; exiting ${RESTART_EXIT_CODE} so the supervisor relaunches us`);
+			} else {
+				try {
+					const child = spawn(process.execPath, [reloadCommand(), "restart", "--port", String(listenPort)], {
+						detached: true,
+						stdio: "ignore",
+						windowsHide: true,
+						env: process.env,
+					});
+					child.unref();
+					logger.warn(`restart requested through the admin console; ${child.pid} will stop us and start a new instance`);
+				} catch (error) {
+					logger.warn(`restart requested but steve-reload could not start: ${error instanceof Error ? error.message : String(error)}`);
+					process.exit(0);
+				}
+			}
+			process.exit(RESTART_EXIT_CODE);
 		}, 300);
 		timer.unref?.();
 	};
@@ -285,26 +386,12 @@ async function main(): Promise<void> {
 		process.exit(2);
 	}
 
-	// A provider saved from the console wins over `.steve/.env`; without one the
+	// A provider saved from the console wins over `~/.steve/.env`; without one the
 	// environment keeps driving the model exactly as before (and a first run can
-	// start from the console alone, with no `.env` yet).
-	const provider = activeProvider(adminConfig);
-	let config: AppConfig;
-	if (provider === undefined) {
-		config = loadConfig();
-	} else {
-		let base: AppConfig | undefined;
-		try {
-			base = loadConfig();
-		} catch (error) {
-			logger.warn(`environment config unavailable (${error instanceof Error ? error.message : String(error)}); using provider "${provider.name}"`);
-		}
-		config = base === undefined ? configFromProvider(provider) : applyProvider(base, adminConfig);
-	}
-	// The console's persona rides with the config so every entry point (CLI, ACP,
-	// background runs) layers the same user instructions onto its own scene.
-	config = withPersona(config, adminConfig);
-	const streamsDir = parsed.streamsDir !== undefined ? resolve(parsed.streamsDir) : join(cwd, ".steve", "streams");
+	// start from the console alone, with no `.env` yet). The console's persona
+	// rides along, so every entry point layers the same user instructions.
+	const config = resolveRuntimeConfig(loadConfig, adminConfig, (message) => logger.warn(message));
+	const streamsDir = parsed.streamsDir !== undefined ? resolve(parsed.streamsDir) : join(steveHomeDir(), "streams");
 	mkdirSync(streamsDir, { recursive: true });
 
 	const workspace = workspacePolicy({ cwd, access: parsed.access });
@@ -349,9 +436,22 @@ async function main(): Promise<void> {
 		config,
 		extensions,
 		log: log2,
+		// Pictures live in blobs; folding a transcript has to put them back.
+		readBlob: (reference) => log2.readBlob(reference),
 		resolveEnvironment: async (_streamId, mode) => environmentFor(mode),
 		tools: () => assembly.tools,
+		// The console edits the persona while the service is running; every run
+		// must compose its prompt from the file as it is now, not as it was at boot.
+		refreshPrompt: async () => {
+			const admin = await readAdminConfig();
+			return admin.persona === undefined ? undefined : { persona: admin.persona };
+		},
 		hooks: assembly.hooks,
+		// A background run's compaction has to reach the same log as its turns, or
+		// the next run rebuilds the pre-compaction history and overflows again.
+		onCompaction: async (context, result) => {
+			await log2.append(context.streamId, [compactionEventFor(context.transcript ?? [], result)]);
+		},
 		logger: log,
 		concurrency: "serial",
 		approvals: async (context, request) => {
@@ -385,6 +485,36 @@ async function main(): Promise<void> {
 	const feishuClient: FeishuClient | undefined = feishuConfig !== undefined ? createFeishuClient(feishuConfig) : undefined;
 	const seenFeishuEvents = new Set<string>();
 
+	/**
+	 * Downloads the pictures a message carried and vets them before the run starts.
+	 *
+	 * Refusing here (and saying why) beats letting the provider reject one image
+	 * mid-turn: the user sees a clear answer instead of a run that dies after the
+	 * model already read half the conversation.
+	 */
+	const feishuImages = async (message: FeishuMessage): Promise<{ ok: true; images: ImageInput[] } | { ok: false; reason: string }> => {
+		const keys = message.imageKeys ?? [];
+		if (keys.length === 0) return { ok: true, images: [] };
+		if (feishuClient === undefined) return { ok: false, reason: "图片处理还没准备好，请稍后再发。" };
+		if (!modelSupportsImages(config.model.input)) {
+			return { ok: false, reason: "当前模型被设置为不支持图片（供应商里关掉了「支持图片」），这张图没有发给模型。确认该模型能看图的话，把这个开关打开再发一次。" };
+		}
+		const downloaded: { mimeType: string; data: string; label: string }[] = [];
+		for (const key of keys) {
+			try {
+				const fetched = await feishuClient.downloadImage(key, { messageId: message.messageId });
+				downloaded.push({ ...fetched, label: keys.length > 1 ? `第 ${downloaded.length + 1} 张图片` : "这张图片" });
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				// Log as well as reply: the reply tells the user it failed, the log is
+				// where the Feishu error code shows up when someone has to work out why.
+				log(`feishu: image download failed for ${message.messageId}: ${detail}`);
+				return { ok: false, reason: `图片下载失败：${detail}` };
+			}
+		}
+		return checkImages(downloaded);
+	};
+
 	const replyToFeishu = async (message: FeishuMessage): Promise<void> => {
 		if (feishuClient === undefined) return;
 		const streamId = streamIdForChat(message.chatId);
@@ -393,14 +523,45 @@ async function main(): Promise<void> {
 			await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: `Feishu ${message.chatType}` }]);
 		}
 		const from = (await log2.read(streamId)).at(-1)?.seq ?? 0;
-		const submitted = await worker.submit(streamId, { text: message.text, scene: "feishu" }, "foreground");
+		// A card is a reply too: once the model sent one, the run must not also post
+		// the same content as text. The flag lives per run, not per chat.
+		let cardSent = false;
+		const cardTool = createSendCardTool({
+			reply: async (card) => await feishuClient.replyCard(message.messageId, card),
+			onSent: () => {
+				cardSent = true;
+			},
+		});
+		const pictures = await feishuImages(message);
+		if (!pictures.ok) {
+			log(`feishu: refused message ${message.messageId}: ${pictures.reason}`);
+			await feishuClient.replyText(message.messageId, pictures.reason);
+			return;
+		}
+		// An image message has no text of its own; the pictures carry the question.
+		const text = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : "";
+		const submitted = await worker.submit(
+			streamId,
+			{ text, ...(pictures.images.length > 0 ? { images: pictures.images } : {}), scene: "feishu", extraTools: [cardTool] },
+			"foreground",
+		);
 		if (!submitted.accepted) {
 			await feishuClient.replyText(message.messageId, `现在不能开始执行：${submitted.reason ?? "busy"}`);
 			return;
 		}
 		const terminal = await worker.wait(submitted.runId);
+		// A run that died because the model cannot see is worth explaining: the raw
+		// gateway error names a field, not the checkbox that fixes it.
+		const visionNote = pictures.images.length > 0 && terminal.status === "failed" ? explainVisionFailure(terminal.error) : undefined;
+		if (cardSent) {
+			// The card answered the question; a failure after it still needs saying.
+			if (terminal.status === "failed") {
+				await feishuClient.replyText(message.messageId, `⚠️ ${visionNote ?? terminal.error}`);
+			}
+			return;
+		}
 		const events = await log2.read(streamId, from + 1);
-		await feishuClient.replyText(message.messageId, composeFeishuReply(events, terminal));
+		await feishuClient.replyText(message.messageId, visionNote === undefined ? composeFeishuReply(events, terminal) : `⚠️ ${visionNote}`);
 	};
 
 	// Both transports end here: dedupe by event id, then answer asynchronously.
@@ -450,6 +611,136 @@ async function main(): Promise<void> {
 		const transport = feishuMode === "ws" ? "long connection" : "http callback";
 		log(`feishu bot: on (${transport}, ${feishuConfig.apiBase ?? FEISHU_API_BASE})`);
 	}
+
+	// ---- WeChat ClawBot -------------------------------------------------------
+	// A separate channel with its own login: `steve-wechat` writes the token,
+	// and serve only picks it up. Login is not done here on purpose — a server that
+	// blocks on someone scanning a QR code is a server that hangs on restart.
+	const wechatSession = parsed.wechat ? readWechatSession() : undefined;
+	if (parsed.wechat && wechatSession === undefined) {
+		log("wechat: off (no ~/.steve/wechat.json; run \"steve-wechat\" to connect an account)");
+	}
+	const wechatClient = wechatSession !== undefined ? createWechatClient(wechatSession, log) : undefined;
+	// ClawBot is at-least-once, exactly like the Feishu callback: without this, a
+	// redelivered message would start a second run and answer the user twice.
+	const seenWechatMessages = new Set<string>();
+	const wechatAllowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
+	if (wechatSession !== undefined && wechatSession.ownerId === undefined && wechatAllowList.length === 0) {
+		// Refusing everything is deliberate: without an owner there is no way to tell
+		// the account holder from a stranger, and a silent empty bot looks broken.
+		log("wechat: on but refusing every message — the saved login has no owner; run \"steve-wechat\" again");
+	}
+	let wechatRunning = true;
+
+	const replyToWechat = async (event: WechatEvent): Promise<void> => {
+		if (wechatClient === undefined) return;
+		if (event.kind === "ignored") {
+			log(`wechat: ignored event (${event.reason})`);
+			return;
+		}
+		if (wechatClient !== undefined) void wechatClient.setTyping({ userId: event.userId, contextToken: event.contextToken, on: true });
+		if (event.kind === "unsupported") {
+			// The channel is text-only for now, and saying so beats silence: a user
+			// who sent a photo would otherwise conclude the bot is broken.
+			log(`wechat: unsupported ${event.label} from ${event.userId}`);
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `暂时只能处理文字消息，这条${event.label}没有处理。` });
+			return;
+		}
+		const streamId = wechatStreamId(event.userId);
+		const existing = await log2.read(streamId);
+		if (existing.length === 0) {
+			await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: "WeChat" }]);
+		}
+		const from = (await log2.read(streamId)).at(-1)?.seq ?? 0;
+		const submitted = await worker.submit(streamId, { text: event.text, scene: "wechat" }, "foreground");
+		if (!submitted.accepted) {
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `现在不能开始执行：${submitted.reason ?? "busy"}` });
+			return;
+		}
+		const terminal = await worker.wait(submitted.runId);
+		const events = await log2.read(streamId, from + 1);
+		await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: composeFeishuReply(events, terminal) });
+	};
+
+	const handleWechatEvent = (event: WechatEvent): void => {
+		if (event.kind === "message" || event.kind === "unsupported") {
+			// The bot's own id only appears on the wire, never in the login response
+			// (`bot_id` is usually missing), so the first message that names it is
+			// where the session file gets it. Written once, then never again.
+			const learned = wechatSession === undefined ? undefined : sessionWithBotId(wechatSession, event.botId);
+			if (learned !== undefined && wechatSession !== undefined) {
+				try {
+					writeWechatSession(learned);
+					wechatSession.botId = learned.botId;
+					log(`wechat: learned the bot id ${learned.botId} from the stream (saved to ${wechatSessionPath()})`);
+				} catch (error) {
+					log(`wechat: could not save the bot id: ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+		}
+		if (event.kind === "message") {
+			if (wechatSession !== undefined && wechatSession.ownerId === undefined && !wechatAllowed(event.userId, wechatSession, wechatAllowList)) {
+				// The login did not say who scanned it in, so there is no owner to compare
+				// against. The code was scanned by the account holder before this process
+				// started, so the first person to message the bot is taken as them — the
+				// alternative is a bot that answers nobody, which is what a failed login
+				// report was leaving behind. Written down, and logged, not held in memory.
+				const claimed = { ...wechatSession, ownerId: event.userId };
+				try {
+					writeWechatSession(claimed);
+					wechatSession.ownerId = event.userId;
+					log(`wechat: login carried no owner; treating ${event.userId} as the account owner (saved to ${wechatSessionPath()})`);
+				} catch (error) {
+					log(`wechat: could not record the owner: ${error instanceof Error ? error.message : String(error)}`);
+					void wechatClient?.sendText({ to: event.userId, contextToken: event.contextToken, text: "这台机器还没记下主人是谁，回复暂时不能开始。" });
+					return;
+				}
+			}
+			if (wechatSession !== undefined && !wechatAllowed(event.userId, wechatSession, wechatAllowList)) {
+				// The bot is reachable by anyone who can message the account; the account
+				// owner is the only one who scanned it in, so only they drive the agent.
+				log(`wechat: ignored message from ${event.userId} (not the account owner)`);
+				void wechatClient?.sendText({ to: event.userId, contextToken: event.contextToken, text: "这个机器人只服务它的主人。" });
+				return;
+			}
+			if (seenWechatMessages.has(event.messageId)) {
+				log(`wechat: duplicate message ${event.messageId} ignored`);
+				return;
+			}
+			seenWechatMessages.add(event.messageId);
+			if (seenWechatMessages.size > 1_000) {
+				const oldest = seenWechatMessages.values().next().value;
+				if (oldest !== undefined) seenWechatMessages.delete(oldest);
+			}
+		}
+		void replyToWechat(event)
+			.catch((error: unknown) => {
+				log(`wechat: could not answer ${event.kind === "ignored" ? "event" : event.messageId}: ${error instanceof Error ? error.message : String(error)}`);
+			})
+			.finally(() => {
+				if (event.kind !== "ignored" && wechatClient !== undefined) void wechatClient.setTyping({ userId: event.userId, contextToken: event.contextToken, on: false });
+			});
+	};
+
+	const wechatLoop =
+		wechatSession === undefined
+			? undefined
+			: pollWechat({
+					session: wechatSession,
+					logger: log,
+					shouldContinue: () => wechatRunning,
+					onEvent: handleWechatEvent,
+				}).catch((error: unknown) => {
+					if (error instanceof WechatSessionExpired) {
+						log(`wechat: ${error.message}`);
+						return;
+					}
+					log(`wechat: stopped polling: ${error instanceof Error ? error.message : String(error)}`);
+				});
+	if (wechatSession !== undefined) log(`wechat bot: on (${wechatSession.baseUrl ?? "default"})`);
+
+	// Holds the listener; without it a failed poll would be an unhandled rejection.
+	void wechatLoop;
 
 	// Watch triggers fire `user.message` events; the worker is pulled in by them.
 	const claims = new Set<number>();
@@ -678,6 +969,9 @@ async function main(): Promise<void> {
 				worker,
 				logger,
 				restart,
+				// Taken from the plugin that owns the capability, never imported from it:
+				// the console asks for the setting, the capability decides what it means.
+				search: extensions.adminSettings.get("search"),
 				feishuStatus: () => ({
 					mode: feishuMode,
 					configured: feishuConfig !== undefined,
@@ -690,6 +984,31 @@ async function main(): Promise<void> {
 							}
 						: {}),
 				}),
+				// Only set when a deployment talks to a non-standard ClawBot host.
+				...(process.env.STEVE_WECHAT_API_BASE?.trim() ? { wechatBaseUrl: process.env.STEVE_WECHAT_API_BASE.trim() } : {}),
+				wechatStatus: () => {
+					// Read the file, not the boot-time session: a login made from the
+					// console must show up as "logged in, restart pending" without a
+					// restart, and the boot session is exactly what is stale by then.
+					const current = readWechatSession();
+					const willAnswer = current !== undefined && (current.ownerId !== undefined || wechatAllowList.length > 0);
+					return {
+						enabled: current !== undefined,
+						loginConfigured: parsed.wechat && wechatSession !== undefined,
+						...(current?.ownerId !== undefined ? { ownerId: current.ownerId } : {}),
+						...(current?.botId !== undefined ? { botId: current.botId } : {}),
+						...(current?.baseUrl !== undefined ? { baseUrl: current.baseUrl } : {}),
+						...(current?.loginTime !== undefined ? { loginTime: current.loginTime } : {}),
+						willAnswer,
+						allowList: wechatAllowList,
+						sessionFile: wechatSessionPath(),
+						...(!parsed.wechat
+							? { note: "这一进程是用 --no-wechat 启动的，微信消息不会被处理。" }
+							: current !== undefined && !willAnswer
+								? { note: "登录记录里没有扫码人的身份，这台机器会拒绝所有微信消息；重新扫码登录一次即可。" }
+								: {}),
+					};
+				},
 			}),
 		);
 	}
@@ -708,16 +1027,22 @@ async function main(): Promise<void> {
 	});
 	log(`listening on http://${server.host}:${server.port} (streams: ${streamsDir}, watch: ${parsed.watch ? "on" : "off"}, admin: ${parsed.admin ? "on" : "off"})`);
 
+	listenPort = server.port;
+	const releaseService = parsed.writePidFile ? advertiseService(server.port, server.host, log) : () => {};
 	let closing = false;
 	const shutdown = async (reason: string): Promise<void> => {
 		if (closing) return;
 		closing = true;
 		log(`shutting down (${reason})`);
 		longConnection?.stop();
+		// The poll only checks this between requests, so it can lag by one long poll
+		// (up to 40s). It is not awaited: a shutdown must not wait on ClawBot.
+		wechatRunning = false;
 		await engine?.stop();
 		for (const unsubscribe of triggerUnsubscribes.splice(0)) unsubscribe();
 		await worker.drain();
 		await server.close();
+		releaseService();
 		log2.close();
 		process.exit(0);
 	};

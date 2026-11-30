@@ -7,6 +7,7 @@
  */
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -169,6 +170,9 @@ const streamsDir = join(workspace, "streams");
 const env = {
 	...process.env,
 	HOME: workspace,
+	// Isolate the global state dir too, so the hot-reload check can write a
+	// persona into it without touching the developer's ~/.steve.
+	STEVE_HOME: join(workspace, ".steve"),
 	STEVE_DISCOVERY: "off",
 	LLM_API_KEY: "mock",
 	LLM_MODEL_ID: "mock-model",
@@ -248,6 +252,36 @@ try {
 	const listAfter = await request("GET", "/streams");
 	const summary = listAfter.body.streams.find((item) => item.streamId === streamId);
 	check("the stream summary advances", summary !== undefined && summary.lastSeq >= 3, JSON.stringify(summary));
+
+	// ── prompt hot reload ─────────────────────────────────────────────────
+	// The console's persona lives in a file the running service re-reads each run.
+	// Ask the mock to quote the prompt back, edit the file between two runs, and
+	// check the same running process switched prompts.
+	const hotStream = await request("POST", "/streams", { body: { title: "prompt hot" } });
+	const hotId = hotStream.body.streamId;
+	// Each run appends to the same event log, so read only what this turn added:
+	// replaying from seq 1 would match the previous turn's `run.settled` at once
+	// and report that turn's text again.
+	let hotSeq = 1;
+	const asked = async () => {
+		await request("POST", `/streams/${hotId}/messages`, { body: { text: "回显系统提示词" } });
+		const frames = await readSse(`/streams/${hotId}/events?from=${hotSeq}`, { until: (frame) => frame.event?.type === "run.settled" });
+		for (const frame of frames.events) {
+			if (typeof frame.seq === "number") hotSeq = Math.max(hotSeq, frame.seq + 1);
+		}
+		return frames.events
+			.filter((frame) => frame.event?.type === "text_delta")
+			.map((frame) => frame.event.text)
+			.join("");
+	};
+	const beforePersona = await asked();
+	check("without a persona the prompt has no role layer", beforePersona.includes("系统提示词包含角色设定：否"), beforePersona);
+	writeFileSync(join(workspace, ".steve", "admin.json"), JSON.stringify({ persona: "回答先给结论。" }));
+	const afterPersona = await asked();
+	check("a persona saved while running applies to the next run", afterPersona.includes("系统提示词包含角色设定：是"), afterPersona);
+	writeFileSync(join(workspace, ".steve", "admin.json"), JSON.stringify({}));
+	const clearedPersona = await asked();
+	check("clearing the persona applies to the next run", clearedPersona.includes("系统提示词包含角色设定：否"), clearedPersona);
 
 	// ── cancel ────────────────────────────────────────────────────────────
 	const running = await request("POST", `/streams/${streamId}/messages`, { body: { text: "flaky request" } });
@@ -332,6 +366,73 @@ try {
 	const disabledBody = await disabled.text();
 	check("--no-watch disables hooks", disabled.status === 404 && disabledBody.includes("watch disabled"), `${disabled.status} ${disabledBody}`);
 	check("--no-watch reports watch: off", noWatch.stderr.includes("watch: off"));
+
+	// ── WeChat: an owner-less login claims its first sender ───────────────
+	// A real scan can confirm without ever naming the scanning account, and that
+	// session used to answer nobody. The code was scanned by the account holder,
+	// so the first person through the door is taken as them — written down, not
+	// held in memory, and with the bot id the stream reveals.
+	{
+		const ilinkPort = 8914;
+		const wxHome = join(workspace, "wx-home");
+		mkdirSync(join(wxHome, ".steve"), { recursive: true });
+		const wxFile = join(wxHome, ".steve", "wechat.json");
+		const wxStreamsDir = join(workspace, "wx-streams");
+		writeFileSync(wxFile, JSON.stringify({ bot_token: "bot-token-1", baseurl: `http://127.0.0.1:${ilinkPort}`, login_time: "2026-01-01T00:00:00.000Z" }));
+
+		const answered = [];
+		const ilink = createServer((request, response) => {
+			const chunks = [];
+			request.on("data", (chunk) => chunks.push(chunk));
+			request.on("end", () => {
+				const url = new URL(request.url, "http://127.0.0.1");
+				const body = chunks.length === 0 ? undefined : JSON.parse(Buffer.concat(chunks).toString("utf8"));
+				const json = (payload) => {
+					response.writeHead(200, { "content-type": "application/json" });
+					response.end(JSON.stringify({ ret: 0, ...payload }));
+				};
+				if (url.pathname === "/ilink/bot/getupdates") {
+					// One batch per sender, then nothing new: the same cursor keeps coming back.
+					const cursor = body?.get_updates_buf ?? "";
+					const msgs = [];
+					if (cursor === "") {
+						msgs.push({ message_id: "w1", from_user_id: "wxid_owner", to_user_id: "bot-1@im.bot", context_token: "wctx-1", message_type: 1, item_list: [{ type: 1, text_item: { text: "谁在" } }] });
+					}
+					json({ get_updates_buf: "wb-1", msgs });
+					return;
+				}
+				if (url.pathname === "/ilink/bot/sendmessage") {
+					answered.push(body?.msg ?? {});
+					json({});
+					return;
+				}
+				json({});
+			});
+		});
+		await new Promise((resolve) => ilink.listen(ilinkPort, "127.0.0.1", resolve));
+		const wxServe = start(
+			"serve-wechat",
+			process.execPath,
+			[join(ROOT, "dist", "entries", "serve.js"), "--port", "8915", "--token", TOKEN, "--streams-dir", wxStreamsDir, "--no-feishu", "--no-watch"],
+			{ cwd: wxHome, env: { ...env, HOME: wxHome, STEVE_HOME: join(wxHome, ".steve") }, stdio: ["ignore", "pipe", "pipe"] },
+		);
+		try {
+			await waitFor(() => wxServe.stderr.includes("listening on"), { timeout: 20_000, label: "wechat serve boot" });
+			check("an owner-less login logs that it will claim the first sender", wxServe.stderr.includes("refusing every message"), wxServe.stderr.slice(-400));
+			await waitFor(() => answered.length > 0, { timeout: 20_000, label: "wechat reply" });
+			const reply = answered[0]?.item_list?.[0]?.text_item?.text ?? "";
+			check("the owner-less login answers its first sender instead of refusing", reply !== "" && !reply.includes("只服务它的主人"), reply);
+			check("the reply goes to the sender, not to the bot", answered[0]?.to_user_id === "wxid_owner", JSON.stringify(answered[0]?.to_user_id));
+			const saved = JSON.parse(readFileSync(wxFile, "utf8"));
+			check("the first sender is written down as the owner", saved.owner_id === "wxid_owner", JSON.stringify(saved));
+			check("the bot id is learned from the stream and saved", saved.bot_id === "bot-1@im.bot", JSON.stringify(saved));
+			check("the session file keeps the token it was logged in with", saved.bot_token === "bot-token-1", JSON.stringify(saved.bot_token));
+		} finally {
+			await stop(wxServe.child);
+			ilink.closeAllConnections?.();
+			await new Promise((resolve) => ilink.close(resolve));
+		}
+	}
 
 	// ── non-loopback without a token refuses to start ─────────────────────
 	const open = start(
