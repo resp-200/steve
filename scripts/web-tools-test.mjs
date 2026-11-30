@@ -283,6 +283,43 @@ async function fetchChecks(origin) {
 
 	// SSRF end to end: the same URL that works with the switch on must fail with it off.
 	check("默认拒绝内网地址（即使服务真的在跑）", (await failure(() => web.fetchUrl(`${origin}/page`, { timeoutMs: 3_000 }))).includes("Private-network"));
+
+	// The tool contract is "throw to fail": a returned result always reads as success
+	// to the model, so a failure must reach it as a thrown error, never as content.
+	const tool = web.createWebTools({ ...opts, allowPrivateHosts: true }).find((entry) => entry.name === "web_fetch");
+	const strict = web.createWebTools({ timeoutMs: 3_000 }).find((entry) => entry.name === "web_fetch");
+	const thrown = async (params) => {
+		try {
+			await tool.execute("call", params, new AbortController().signal);
+			return "（没有抛错，工具被当成功了）";
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	};
+	check("工具失败时抛错，而不是把错误包成结果", (await thrown({ url: `${origin}/missing` })).includes("HTTP 404"));
+	const strictThrown = async (params) => {
+		try {
+			await strict.execute("call", params, new AbortController().signal);
+			return "（没有抛错，工具被当成功了）";
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	};
+	check("工具拒绝内网地址时抛错", (await strictThrown({ url: `${origin}/page` })).includes("Private-network"));
+	check("空参数抛错", (await thrown({ url: "   " })).includes("non-empty string"));
+	const primary = web.createWebTools({ ...opts, provider: web.wikipediaProvider }).find((entry) => entry.name === "web_search");
+	try {
+		await primary.execute("call", { query: "" }, new AbortController().signal);
+		check("web_search 空 query 抛错", false, "（没有抛错）");
+	} catch (error) {
+		check("web_search 空 query 抛错", String(error).includes("non-empty string"));
+	}
+	// The signal handed to the tool cancels the request: a stop must not leave it running.
+	const controller = new AbortController();
+	const slow = web.createWebTools({ ...opts, timeoutMs: 10_000 }).find((entry) => entry.name === "web_fetch");
+	const pending = slow.execute("call", { url: `${origin}/slow` }, controller.signal);
+	controller.abort();
+	check("调用方中止时工具抛错并说明是取消", (await pending.then(() => "（没有抛错）", (error) => String(error))).includes("cancel"));
 }
 
 /* --------------------------- C. the plugin ------------------------------ */
@@ -297,7 +334,9 @@ async function pluginChecks() {
 		}
 		Object.assign(process.env, env);
 		const tools = [];
-		webTools({ ctx: { log: () => {} }, registerTool: (tool) => tools.push(tool) });
+		const surfaces = new Map();
+		const admin = { provide: (id, surface) => surfaces.set(id, surface), get: (id) => surfaces.get(id) };
+		webTools({ ctx: { log: () => {}, admin }, registerTool: (tool) => tools.push(tool) });
 		for (const [key, value] of Object.entries(saved)) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
@@ -307,6 +346,15 @@ async function pluginChecks() {
 	check("无 key：插件也注册两个工具（无 key 档）", (await load({})) === "web_fetch,web_search");
 	check("有 key：插件注册两个工具", (await load({ TAVILY_API_KEY: "k" })) === "web_fetch,web_search");
 	check("显式关闭时只注册 web_fetch", (await load({ WEB_SEARCH_PROVIDER: "none" })) === "web_fetch");
+
+	// The console's view of the config comes from the plugin, never from the entry
+	// importing the capability — the same boundary arch:test enforces.
+	const surfaces = new Map();
+	const admin = { provide: (id, surface) => surfaces.set(id, surface), get: (id) => surfaces.get(id) };
+	webTools({ ctx: { log: () => {}, admin }, registerTool: () => {} });
+	const surface = surfaces.get("search");
+	check("插件把搜索设置交给控制台（ctx.admin.provide）", surface !== undefined);
+	check("交出去的就是控制台要的形状", typeof surface?.view === "function" && typeof surface?.probe === "function");
 }
 
 /* -------------------------------- run ---------------------------------- */

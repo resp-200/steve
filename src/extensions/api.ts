@@ -20,6 +20,9 @@ import type { AgentStats, McpServerStatus, ModelInfo, WorkspacePolicy } from "..
 // Plugin-facing re-exports: authors import everything from this module.
 export type { AgentStats, ModelInfo, WorkspaceAccess, WorkspacePolicy } from "../types.js";
 import type { ToolAnnotations } from "../features/tool-annotations.js";
+import type { AdminSettingId, AdminSurfaceRegistry, SearchSettingsApi } from "./settings.js";
+
+export type { AdminSettingId, AdminSurfaceRegistry, SearchConfigView, SearchProbe, SearchProviderState, SearchSettingsApi } from "./settings.js";
 
 const run = promisify(execFile);
 
@@ -35,6 +38,14 @@ export interface ExtensionContext {
 	/** No front end hands interactive UI to plugins yet (pi's `hasUI: false` in print mode). */
 	readonly hasUI: false;
 	log(message: string): void;
+	/**
+	 * Settings surfaces a plugin contributes for the admin console
+	 * (`/admin` → 系统). A capability whose knobs live in `~/.steve/.env` exposes
+	 * them this way, so the entry renders and saves them without importing the
+	 * capability — the same rule that keeps it out of the front ends applies to
+	 * its config. Keyed by setting id; the entry picks the ids it knows how to draw.
+	 */
+	admin: AdminSurfaceRegistry;
 	/** Runs a command locally (not in a client's terminal). */
 	exec(command: string, args?: string[], options?: { cwd?: string; timeoutMs?: number }): Promise<{ stdout: string; stderr: string; code: number }>;
 	/**
@@ -209,6 +220,20 @@ export function createExtensionAPI(ctx: ExtensionContext): { api: ExtensionAPI; 
 		}
 	};
 
+	const surfaces = new Map<AdminSettingId, SearchSettingsApi>();
+	const registry: AdminSurfaceRegistry = {
+		provide: (id, surface) => {
+			if (!surface || typeof surface.view !== "function") {
+				throw new Error(`provide("${id}") needs a settings surface (view at least)`);
+			}
+			surfaces.set(id, surface);
+		},
+		get: (id: string) => surfaces.get(id as AdminSettingId),
+	} as AdminSurfaceRegistry;
+	// One registry per context: a plugin writes through `ctx.admin`, and the host
+	// reads the same object back to build the console.
+	ctx.admin = registry;
+
 	const api: ExtensionAPI = {
 		Type,
 		ctx,
@@ -269,6 +294,11 @@ export function createExtensionContext(options: {
 	return {
 		cwd: options.cwd,
 		mode: options.mode,
+		// Replaced by `createExtensionAPI`, which owns the per-plugin registry.
+		admin: {
+			provide: () => {},
+			get: () => undefined,
+		} as AdminSurfaceRegistry,
 		workspace: options.workspace,
 		...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
 		hasUI: false,

@@ -23,7 +23,7 @@
  * It is a Tier 1 plugin: shipped with the product, loaded by default, and its
  * failure is reported loudly rather than silently skipped.
  */
-import { createWebTools, resolveSearchProvider } from "../../features/web-tools.js";
+import { createWebTools, resolveSearchProvider, searchSettings } from "../../features/web-tools.js";
 import type { ExtensionAPI, PluginTool } from "../api.js";
 
 export function webTools(pi: ExtensionAPI): void {
@@ -34,6 +34,11 @@ export function webTools(pi: ExtensionAPI): void {
 				"or unset WEB_SEARCH_PROVIDER to use the keyless DuckDuckGo fallback. web_fetch stays available.",
 		);
 	}
+
+	// The console edits the same config the plugin reads (`~/.steve/.env`). Handing
+	// the surface out here — rather than letting the server entry import the
+	// capability — is what keeps "the front end never learns a capability".
+	pi.ctx.admin.provide("search", searchSettings);
 
 	for (const tool of createWebTools(provider ? { provider } : {})) {
 		// The tool already carries its annotations (permission / metadata / describe);

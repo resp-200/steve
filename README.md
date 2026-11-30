@@ -3,7 +3,7 @@
 一个最小但完整的流式对话 Agent：直接基于 **`@earendil-works/pi-agent-core`**（Agent 循环 / 状态 / 工具 / 事件）与 **`@earendil-works/pi-ai`**（各家模型 API 的统一流式适配层）编写，**不依赖 `pi-coding-agent`**。
 
 - 终端里流式输出文本与思考过程（thinking）
-- 自带 7 个工具：6 个本地工具（读/写/改/搜/跑命令，写与执行要批准）+ 1 个演示工具（当前时间），支持并行工具调用
+- 自带 9 个工具：6 个本地工具（读/写/改/搜/跑命令，写与执行要批准）+ 2 个联网工具（见下）+ 1 个演示工具（当前时间），支持并行工具调用
 - 开箱即用的联网能力：`web_search`（无 key 走 DuckDuckGo，配 key 换成 Tavily / Exa / Brave）与 `web_fetch`；内网地址一律拒绝
 - 支持三种线上协议，切换只改 `.env`：
   `anthropic-messages`、`openai-completions`、`openai-responses`
@@ -64,8 +64,13 @@ src/features/session-policy.ts L3 会话策略装配：modelInfo() + workspacePo
 src/features/tool-annotations.ts L3 工具声明（permission / metadata / describe）的注册表
 src/features/local-tools.ts L3 本地工具的实现（read_file / glob / grep / write_file / edit_file / run_command）
                           —— 由内置插件 local-tools 按会话策略注册，入口不再直接使用
-src/features/web-tools.ts L3 联网能力的实现（web_search 的 provider 表 + web_fetch 的 URL 策略/SSRF/HTML→MD）
-                          —— 由内置插件 web-tools 注册，入口不再直接使用
+src/features/web-tools.ts L3 联网能力的实现：web_fetch 的 URL 策略/SSRF/超时、两个工具的装配
+src/features/search-providers.ts L3 搜索厂商适配（tavily / exa / brave / DuckDuckGo / Wikipedia）与 provider 解析
+src/features/search-config.ts L3 联网配置的读写（控制台「系统 → 联网搜索」用的那一份）
+src/features/html-to-markdown.ts L3 手写 HTML→markdown 转换（零依赖，认不出的页面降级为纯文本）
+src/features/compaction.ts L3 上下文压缩：估算占用、按阈值裁剪、生成摘要并落盘 context.compacted
+src/extensions/settings.ts L3′ 设置面契约：插件把「控制台要渲染的设置」交出来（如搜索配置），入口不 import 能力
+                          —— 联网能力的这几个模块由内置插件 web-tools 注册，入口不再直接使用
 src/extensions/api.ts     L3′ 插件契约：on / registerTool / registerCommand / registerMcpServer / registerTrigger / ctx
 src/extensions/discovery.ts L3′ 插件发现与 STEVE_EXTENSIONS / STEVE_DISCOVERY 的解析（两个前端共用）
 src/extensions/host.ts    L3′ 插件宿主：发现、加载、钩子链、错误隔离
@@ -175,6 +180,8 @@ LLM_API=openai-responses LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://
 | `LLM_CONTEXT_WINDOW` | | 上下文窗口。不设时用 `~/.steve/admin.json` 的 `contextWindow`（默认 **350000**，后台可改）；设了就优先于它，适合单机临时覆盖 |
 | `LLM_MAX_TOKENS` | | 单次回复上限。不设时用 `~/.steve/admin.json` 的 `maxTokens`（默认 8192，后台可改）；设了就优先于它。Anthropic 协议必须带 `max_tokens`，它和窗口一起决定压缩触发点 |
 | `LLM_SYSTEM_PROMPT` | | 替换提示词的身份正文（身份+工作方式）；场景层与环境信息仍会附加，见下文「系统提示词」 |
+| `WEB_SEARCH_PROVIDER` | | `tavily` / `exa` / `brave` / `duckduckgo` / `wikipedia` / `none`；不设时有 key 用那家、没 key 用 DuckDuckGo。详见[联网](#联网web_search-与-web_fetch) |
+| `TAVILY_API_KEY` / `EXA_API_KEY` / `BRAVE_API_KEY` | | 搜索厂商的 key；在 `/admin` →「系统 → 联网搜索」里也能填（写回 `~/.steve/.env`） |
 
 ## 上下文窗口
 
@@ -373,7 +380,14 @@ runtime.subscribe((event) => {
 
 ## 联网：web_search 与 web_fetch
 
-实现同样在功能层（`src/features/web-tools.ts`），由内置插件 `builtin:web-tools` 注册。两个工具都**不需要审批**：查询不改动本机任何东西，而每次都弹窗只会让模型放弃查证——真正要守的边界在工具内部。
+实现同样在功能层，由内置插件 `builtin:web-tools` 注册——入口层不知道 provider、也不知道工具名。一个能力拆成四个文件（同一能力内部互引，`arch:test` 放行）：
+
+| 文件 | 管什么 |
+| --- | --- |
+| `src/features/web-tools.ts` | 对本地机器必须正确的部分：URL 卫生、SSRF、超时与取消、大小上限、两个工具的装配 |
+| `src/features/search-providers.ts` | 厂商适配：tavily / exa / brave / DuckDuckGo / Wikipedia 与 `WEB_SEARCH_PROVIDER` 的解析 |
+| `src/features/search-config.ts` | 控制台「系统 → 联网搜索」用的配置读写（写 `~/.steve/.env`） |
+| `src/features/html-to-markdown.ts` | 手写的 HTML→markdown 转换器 |两个工具都**不需要审批**：查询不改动本机任何东西，而每次都弹窗只会让模型放弃查证——真正要守的边界在工具内部。
 
 | 工具 | 说明 | 需要 key |
 | --- | --- | --- |
@@ -403,6 +417,8 @@ provider 是表驱动：`SEARCH_PROVIDERS` 里加一个 `search()` 就是接入�
 - **重定向只跟同源**，且每一跳重新校验，最多 3 跳。公网页面 302 到 `169.254.169.254` 是读元数据最经典的一招。
 - **只读 HTML / 文本**，二进制类型直接拒绝；正文最多读 5 MB，交给模型的最多 200 000 字符（截断会明说）。
 - HTML→markdown 是手写的小转换器（标题 / 段落 / 列表 / 代码块 / 表格 / 链接 / 加粗），不引第三方库以保住零依赖；畸形页面降级成纯文本而不是报错，超深嵌套（>512 层）直接放弃结构，避免未闭合标签把事件循环卡死。
+
+**失败一律抛错**：工具契约是「返回即成功、抛错即失败」——运行时把抛出的错误变成 `isError` 的工具结果回灌给模型。所以这两把工具的取消、超时、HTTP 状态码、内网地址、空参数全部 `throw`，返回的 `content` 里只有真正的结果；把错误写进 `content` 会被当成成功，模型就会以为「查到了」。
 
 系统提示词里另有一段「什么时候该上网查」：会过时的东西先查再答、手边能查到的不搜、一次查一层（先 search 再 fetch 最相关的一两个页面）、用了就给 markdown 链接、搜不到就说搜不到。
 
@@ -797,8 +813,10 @@ open test-acp-jsonrpc.html                       # 端点默认 http://127.0.0.1
 | `npm run workers:test` | 运行执行器 53 项断言：submit 立即返回但输入与 `run.started` 已落盘、事件顺序与 seq 连续、一次性 Agent 从日志重建上下文、`wait(runId)` 等终态、重试失败不进 transcript、取消（`run.cancel_requested` -> `run.cancelled`，不重试）、serial 顶掉 / queue 排队、后台 run 的审批闸门（未配 approvals 拒绝执行、allow 放行、deny 拒绝、timeout 取消）、工具目录可随 MCP 后接动态增长、非法 stream id 被拒 |
 | `npm run prompt:test` | 系统提示词 27 项断言：四层顺序（身份→角色设定→场景→环境）、空串等同缺省且不改变提示词、`LLM_SYSTEM_PROMPT` 只换身份正文而场景层仍在、四个场景各不相同、`worker` 场景明说无人值守/审批会被拒/不做不可逆操作/用最终回复说明卡点，并断言提示词里不出现任何渲染相关的说法 |
 | `npm run prompt:test`（热更新） | `scripts/prompt-hot-test.mjs` 10 项断言：运行中的 runtime 改了 `admin.json` 的 `persona` 后，下一 turn 的提示词带上新角色、再改会替换而不是叠加、身份与场景层仍在、清空后该层消失、显式 `systemPrompt` 不被覆盖 |
+| `npm run web:test` | 联网工具 85 项断言：SSRF（回环/内网/元数据地址拒绝、DNS 重绑定、重定向到内网、curl 风格简写被拒）、抓取（HTML→markdown、纯文本、charset、二进制拒绝、404、字符截断、同源重定向、跨域重定向拒绝、重定向环、超时、`allowPrivateHosts` 开关前后对照）、搜索（四家 provider 的请求与解析、DuckDuckGo 重定向解包、`maxResults` 上限、无 key 时只剩 `web_fetch`）、**工具失败一律抛错**（HTTP 错误、内网地址、空参数、调用方中止）与控制台设置面（`ctx.admin.provide("search")`） |
 | `npm run headers:test` | 服务商请求头 34 项断言：模板展开与 `${sessionId}` 别名、未知占位符/非法头名/换行被拒、按 host 匹配（`hosts` 与 Base URL 自身）、会话头「自动优先手填兜底」、已有头不被覆盖、控制台往返（`admin.json` 落盘、坏条目只丢请求头不丢供应商）、`.env` 供应商与"没配会话头的 OpenCode 供应商"都不多发一个头，以及真实 stream 打到本地 mock 网关时头的落点 |
 | `npm run config:test` | 凭据来源 10 项：`.steve/.env` 查找链（安装目录 / `~/.steve` / `$PWD`）、真实环境变量优先、**裸 `.env` 被忽略**、引号与注释处理 |
+| `npm run compaction:test` | 上下文压缩 58 项断言：估算（中英文按不同字节率、图片按固定开销、工具结果计入）、阈值（`compact` 剩余预算低于 20% 才触发、`trim` 更早触发）、切点（保留最近 N 个 user turn、不切开工具调用对、超长单条降级为截断）、摘要（走同一个 streamFn、结构化提示、失败时退回截断而不是丢上下文）、落盘（`context.compacted` 事件、续跑时用摘要替代原历史）、与 worker 后台 run 的配合 |
 | `npm run arch:test` | 架构契约与发布卫生 25 项：依赖方向、pi 只在 model/kernel/contract、协议层不认识工具名、能力只能被它的插件引用、入口不实现插件命令、唯一装配点、依赖白名单、`bin` 与 `files` 完整、版本号只有 `package.json` 一处且 `steve --version` 打印它、`.env` 与 `.steve/` 不入库、内网信息不泄露 |
 | `npm run verify` | 一键回归：上面全部 + 类型检查 + 构建 + UI 同步 + 浏览器端到端（`-- --fast` 跳过浏览器） |
 | `npm run mcp:test` | MCP 与会话管理 42 项断言：stdio 连接与工具映射（文本/schema/错误/图片）、坏 server 隔离、非 stdio 传输的明确拒绝、ACP 端到端（工具进表、模型调用、权限确认）、`session/list` 过滤与 `session/delete` 幂等 |
@@ -872,7 +890,7 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | 规则 | 为什么 | 检查 |
 | --- | --- | --- |
 | 只允许上层 import 下层，禁止反向 | 反向依赖意味着内核/功能层知道协议，换个协议就得改内核 | `arch:test` |
-| 横向边只有两条：`features/{runtime,worker,agent-assembly}.ts → extensions/*`（必须 `import type`）、`extensions/* → features/{contract,events,tool-annotations,trigger,environment}.ts`（或它自己的能力实现，如 `local-tools.ts`） | 插件宿主必须能被功能层调用；插件只能用「契约文件」里的词汇，不能碰运行时实现 | `arch:test` |
+| 横向边只有两条：`features/{runtime,worker,agent-assembly}.ts → extensions/*`（必须 `import type`）、`extensions/* → features/{contract,events,tool-annotations,settings,trigger,environment}.ts`（或它自己的能力实现，如 `local-tools.ts`；反过来 `features/* → extensions/settings.ts` 只允许 `import type`） | 插件宿主必须能被功能层调用；插件只能用「契约文件」里的词汇，不能碰运行时实现 | `arch:test` |
 | `protocols/` 与 `entries/` 零 `@earendil-works/*` | 协议层与入口层不认识 pi；换掉 pi 时这两层不用动 | `arch:test` |
 | `@agentclientprotocol/sdk` 只出现在 `protocols/` | ACP 只是「一种」协议实现，不能渗进功能层 | `arch:test` |
 | `new Agent({ ... })` 只允许出现在 `kernel/agent.ts` | 「接 pi 的位置」只有一处，CLI 与 ACP 客户端行为天然一致 | `arch:test` |
@@ -880,12 +898,12 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | 协议层拿工具/类型只走 `features/contract.ts` | 类型也走契约，别各自 `import` pi | 约定 |
 | **pi 只出现在 `model/`、`kernel/`、`features/contract.ts`** | 换掉 pi 时改动面就这三处 | `arch:test` |
 | **协议层不认识具体工具名**（只有 `protocols/acp/tools.ts` 定义客户端工具） | 工具名与参数形状属于工具自己的声明，协议层不该有分支 | `arch:test` |
-| **能力实现只能被它的插件引用**（如 `features/local-tools.ts` 只被 `extensions/builtin/local-tools.ts` 用） | 否则"能力都走插件"就是假的：入口又会知道它的参数 | `arch:test` |
+| **能力实现只能被它的插件引用**（如 `features/local-tools.ts` 只被 `extensions/builtin/local-tools.ts` 用；一个能力拆成多个模块时，模块之间可以互引，如 `web-tools.ts` / `search-providers.ts` / `search-config.ts` / `html-to-markdown.ts`） | 否则"能力都走插件"就是假的：入口又会知道它的参数 | `arch:test` |
 | **入口不实现插件命令**（`entries/` 里不得出现 `case "/new"` 之类） | 两份实现必然漂移（CLI 的 `/help` 文本就曾漏掉 `/mcp`） | `arch:test` |
 
 四条对应的「实现约定」：
 
-- **契约文件**：`features/contract.ts`（TypeBox / `AgentTool`）、`features/events.ts`（事件词表）、`features/tool-annotations.ts`（工具声明）、`extensions/api.ts`（插件契约）——它们是层与层之间唯一的词汇表。personal agent 阶段新增 `features/trigger.ts`（触发器 spec）与 `features/environment.ts`（环境快照）两个纯类型 + 纯函数契约：插件要注册触发器、要读环境，但不能拿到功能层的运行时装配。
+- **契约文件**：`features/contract.ts`（TypeBox / `AgentTool`）、`features/events.ts`（事件词表）、`features/tool-annotations.ts`（工具声明）、`extensions/api.ts`（插件契约）、`extensions/settings.ts`（插件交给控制台的设置面）——它们是层与层之间唯一的词汇表。personal agent 阶段新增 `features/trigger.ts`（触发器 spec）与 `features/environment.ts`（环境快照）两个纯类型 + 纯函数契约：插件要注册触发器、要读环境，但不能拿到功能层的运行时装配。
 - **事件词表是唯一的对外语言**：协议层与入口层只说 `features/events.ts` 里那套事件，不吐 pi 的原始事件，也不吐 ACP 专属事件。
 - **内核是唯一的装配点**：`createKernelAgent()` 负责 systemPrompt、工具表、hooks 组合（含内置失败轮过滤 + 插件 `transformContext` 的顺序）。
 - **错误编码进流**：`StreamFn` 不 throw，见下文第 5 节。
@@ -938,7 +956,7 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 
 代码风格（仓库没有 lint/format 配置，全靠约定）：**tab 缩进、双引号、语句带分号、`import type` 优先**、ESM 相对导入带 `.js` 后缀（NodeNext）、注释与标识符**英文**、README 与提交信息**中文**。
 
-单文件超过约 300 行就考虑拆（`features/local-tools.ts` 568 行是当前上限；再往里加能力先拆文件）。
+单文件超过约 300 行就考虑拆（`features/local-tools.ts` 568 行、`features/entries` 里的页面装配是已知的上限；再往里加能力先拆文件）。拆分时**保持对外 API 不变**：`web-tools.ts` 拆出 `search-providers.ts`（厂商适配）、`search-config.ts`（控制台配置）、`html-to-markdown.ts`（页面转换）后，仍在顶部 re-export，插件与测试的 `import` 一行没改。
 
 ### 4. 依赖纪律
 
@@ -962,7 +980,8 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 ### 6. 工具与安全
 
 - 每个工具自己声明 `permission` / `metadata` / `describe`（`features/tool-annotations.ts`），**核心工具与插件工具共用同一套**；协议层与权限闸门「先问工具，再兜底」，不再维护工具名硬编码表。
-- 工具 `execute` 返回 `content`（回灌给模型）+ `details`（给 UI / 日志）。
+- 工具 `execute` 成功时返回 `content`（回灌给模型）+ `details`（给 UI / 日志）；**失败一律 `throw`**——运行时把抛出的错误变成 `isError` 的工具结果，而返回的结果永远读作成功，所以把错误编码进 `content` 会被当成成功（`web-tools` 的失败路径就是这么修过来的：取消、超时、HTTP 状态、内网地址都是抛出的）。
+- `permission: "auto"` 只给**只读且无副作用**的工具（如 `web_search` / `web_fetch`）：查资料不改本机任何东西，每次都弹窗只会让模型不敢查。反过来，只要工具有副作用，就必须声明 `permission: "ask"` 并实现 `describe`；`web_fetch` 仍然自己做 SSRF 与大小限制，`auto` 不等于无约束。
 - **安全边界在核心，插件只能加约束**：路径收敛（软链解析 + 大小写按平台）、隐藏项跳过、读文件与命令输出截断、命令超时——这些不可被插件放宽。
 - 审批要给出**将要发生什么**：`describe` 返回 diff 预览，CLI 打彩色 diff，ACP 塞进 `session/request_permission` 的 `toolCall.content`。
 - MCP 工具一律先问权限（它们能做的事和 server 一样多）。
@@ -993,6 +1012,8 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | `npm run projections:test` | — | — |
 | `npm run environments:test` | — | — |
 | `npm run workers:test` | — | — |
+| `npm run web:test` | — | — |
+| `npm run compaction:test` | — | — |
 
 ### 8. 提交与发布
 
@@ -1027,6 +1048,10 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | CLI **显式续期**（`--resume <id>`），不自动接上次上下文 | 自动续聊不可预期：想开一个干净会话还得先删文件，而且"为什么模型记得上次的事"很难解释。ACP 那边由客户端管理会话，终端这边把选择权交给用户 | 每次运行多一个 id 要记（退出时打印，可复制） |
 | 凭据与全部本地状态只认 `~/.steve/`（不再兼容裸 `.env`、也不再读 `<cwd>/.steve`） | 一份全局状态最容易解释：换目录启动看到的是同一份配置；旧写法留着只是被忽略，不会造成"为什么这个 key 不生效"的困惑 | 已有 `<cwd>/.steve/.env` 的人要搬一次到 `~/.steve/.env`（错误信息会指路）；想隔离用 `STEVE_HOME` |
 | 前端只**发布策略**，不装配能力 | 装配代码重复就是插件化的信号：`features/session-policy.ts`（策略形状 + 模型信息）与 `extensions/discovery.ts`（插件路径/发现开关）都是"一份实现、两个前端调用" | 前端多一层间接调用（换来单一真相） |
+| 工具失败只走 `throw`，不把错误编码进 `content` | pi 把抛出的错误变成 `isError` 结果，而返回的结果永远读作成功——两者混用会让"查失败了"看起来像"查到了" | 工具里每个失败分支都得显式抛；`web_search` / `web_fetch` 为此统一加了一层 `run()` |
+| 只读工具声明 `permission: "auto"` | 查资料不改本机任何东西；每次弹窗会训练模型不去查证。边界不因此放松：SSRF、大小、超时都在能力内部 | 需要判断"这个工具有没有副作用"，判错就得改声明 |
+| 插件把「控制台设置面」交出来，入口不 import 能力 | 入口要渲染搜索配置，但一旦 `import` 能力实现，"能力都走插件"就成了假的（`arch:test` 也查得出来） | 多一层 `ctx.admin.provide(id, surface)`；控制台按 id 取 |
+| 一个能力拆多个文件时，能力内部互引是被允许的 | 1365 行的 `web-tools.ts` 明显违反规模口径；拆开后单一职责，但仍只有它的插件能进来 | `arch:test` 的允许名单要随拆分维护（`CAPABILITY_IMPORTERS` 的 `internal`） |
 | 插件命令只有一个实现（在插件里） | CLI 曾同时实现 `/new`、`/help`，导致插件的同名命令在终端里永远不生效、`/help` 两端不一致且会过期 | CLI 的 `/help` 走插件；host 级只留 `/exit` `/quit` `/plugins` |
 
 ## 换个模型 / 加个工具
@@ -1045,7 +1070,7 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | 1 | 给插件 API 补会话策略（`workspace.{roots,access,shell}`、`session.model.supportsImages`） | 判据 ①②：本地工具变体真实存在、两个入口各装配一遍 | ✅ 已做 |
 | 2 | 本地工具变成 Tier 1 内置插件，入口只发布策略 | 同上；也是唯一的 dogfooding 检验 | ✅ 已做（它当场暴露了一个真 bug：插件工具的声明在进运行时被丢掉） |
 | 3 | `registerTool({ override: true })`：显式替换宿主工具 | 同名冲突已规则化（前端优先 + 记日志），但"故意替换"还没有出口 | 待做 |
-| 4 | 拆超长文件：`runtime.ts` / `acp/session.ts` 已在 S0 拆分；`features/local-tools.ts`（>500 行）仍该按 fs/search/exec 拆 | 命名与目录一节的规模口径 | 部分完成 |
+| 4 | 拆超长文件：`runtime.ts` / `acp/session.ts` 已在 S0 拆分；`web-tools.ts` 1365 行拆成 4 个文件（503 / 366 / 153 / 429）；`features/local-tools.ts`（>500 行）按 fs/search/exec 拆仍待做；`entries/admin-page.ts` 2787 行待拆 | 命名与目录一节的规模口径 | 部分完成 |
 | 4b | 客户端工具也做成插件（需要 `ctx.client.{fs,terminal}`） | 判据 ①②：它俩现在仍写在协议层；但协议层是宿主，暂可接受 | 待定 |
 | 5b | ~~消除前端重复配置~~ | 已完成：`modelInfo`/`workspacePolicy` 收进 `features/session-policy.ts`，env 解析收进 `extensions/discovery.ts`，CLI 不再重复实现插件命令 | ✅ 已做 |
 | 5c | ~~CLI 会话持久化 + 显式续期~~ | 已完成：每次运行新 id、退出打印 `steve --resume <id>`、`--resume` 恢复；与 ACP 共用 `sessionRecord()` 与同一份 store | ✅ 已做 |

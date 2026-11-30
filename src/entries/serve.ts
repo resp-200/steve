@@ -886,9 +886,9 @@ async function main(): Promise<void> {
 				worker,
 				logger,
 				restart,
-				// Injected here, where the capability is assembled, so the admin entry stays
-				// a pure renderer over the contract.
-				search: (await import("../features/web-tools.js")).searchSettings,
+				// Taken from the plugin that owns the capability, never imported from it:
+				// the console asks for the setting, the capability decides what it means.
+				search: extensions.adminSettings.get("search"),
 				feishuStatus: () => ({
 					mode: feishuMode,
 					configured: feishuConfig !== undefined,

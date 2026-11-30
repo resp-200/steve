@@ -52,7 +52,7 @@ import { renderQrPng } from "../features/qr.js";
 import type { StreamLog } from "../features/stream-log.js";
 import { isValidTimezone, parseCron } from "../features/trigger-schedule.js";
 import type { RunWorker } from "../features/worker.js";
-import type { SearchSettingsApi } from "../features/contract.js";
+import type { SearchSettingsApi } from "../extensions/settings.js";
 import { resolveApi, steveHomeDir } from "../model/config.js";
 import { applyHeaders, hostOf, providerHeaders } from "../model/request-headers.js";
 import { VERSION } from "../model/version.js";
@@ -70,10 +70,11 @@ export interface AdminDeps {
 	/** Called after the response for POST /admin/api/system/restart has flushed. */
 	restart: () => void;
 	/**
-	 * Web search settings, injected by the server entry — the capability owns the
-	 * values, so the console only renders and forwards them.
+	 * Web search settings, handed over by the plugin that owns the capability.
+	 * Absent when that plugin failed to load, in which case the console says so
+	 * instead of drawing a form that cannot save.
 	 */
-	search: SearchSettingsApi;
+	search?: SearchSettingsApi;
 	/** Live Feishu transport state supplied by the server entry. */
 	feishuStatus?: () => {
 		mode?: "ws" | "http" | "off";
@@ -144,6 +145,18 @@ export interface ScheduleEntry {
 
 function fail(exchange: HttpExchange, status: number, message: string): void {
 	exchange.json(status, { error: message });
+}
+
+/**
+ * The web-tools plugin owns the search config; when it is not loaded (disabled
+ * build, or it threw while loading) there is nothing to read or write. Answered
+ * as a plain 503 so the console can say "not available" instead of showing an
+ * empty form whose save would silently do nothing.
+ */
+function requireSearch(exchange: HttpExchange, search: SearchSettingsApi | undefined): SearchSettingsApi | undefined {
+	if (search) return search;
+	fail(exchange, 503, "web-tools plugin not loaded: web search settings are unavailable");
+	return undefined;
 }
 
 function parseBody(exchange: HttpExchange): Record<string, unknown> {
@@ -666,6 +679,10 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 			method: "GET",
 			path: `${ADMIN_API}/search`,
 			handle: (exchange) => {
+				if (!deps.search) {
+					exchange.json(200, { unavailable: "web-tools plugin not loaded" });
+					return;
+				}
 				exchange.json(200, deps.search.view());
 			},
 		},
@@ -680,16 +697,18 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					fail(exchange, 400, describe(error));
 					return;
 				}
+				const search = requireSearch(exchange, deps.search);
+				if (!search) return;
 				try {
 					if (typeof body.clear === "string") {
-						const envKey = await deps.search.clear(body.clear);
+						const envKey = await search.clear(body.clear);
 						logger.info(`[admin] cleared ${envKey} from ~/.steve/.env`);
 					} else {
 						const keys: Record<string, string> = {};
-						for (const id of Object.keys(deps.search.keyEnv)) {
+						for (const id of Object.keys(search.keyEnv)) {
 							if (body[id] !== undefined) keys[id] = asString(body[id]);
 						}
-						const changed = await deps.search.save({
+						const changed = await search.save({
 							keys,
 							...(body.provider !== undefined ? { provider: asString(body.provider) } : {}),
 						});
@@ -717,10 +736,12 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					fail(exchange, 400, describe(error));
 					return;
 				}
+				const search = requireSearch(exchange, deps.search);
+				if (!search) return;
 				try {
 					exchange.json(
 						200,
-						await deps.search.probe(asString(body.provider), {
+						await search.probe(asString(body.provider), {
 							...(body.query !== undefined ? { query: asString(body.query) } : {}),
 							...(body.key !== undefined ? { key: asString(body.key) } : {}),
 						}),
