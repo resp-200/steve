@@ -9,8 +9,10 @@
  */
 import { randomUUID } from "node:crypto";
 import { compactionEventFor } from "../features/compaction.js";
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { createApprovalGate } from "../features/approval.js";
 import { readAdminConfig, resolveRuntimeConfig } from "../features/admin-config.js";
@@ -55,6 +57,8 @@ import {
 	writeWechatSession,
 } from "../features/wechat.js";
 import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat.js";
+import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service-runtime.js";
+import { RESTART_EXIT_CODE, runSupervised } from "./supervisor.js";
 import type { WorkspaceAccess } from "../types.js";
 
 const HELP = `steve-serve ${VERSION} — 长驻进程：流 + 执行器 + Watch + HTTP/SSE
@@ -77,6 +81,9 @@ const HELP = `steve-serve ${VERSION} — 长驻进程：流 + 执行器 + Watch 
   --no-admin           不启用管理后台 /admin（默认启用）
   --log-level <debug|info|warn|error>  日志级别（默认读 ~/.steve/admin.json，兜底 info）
   --log-dir <dir>      日志目录（默认 ~/.steve/logs；按小时切分文件）
+  --supervised         由父进程看管：退出码 75 时自动重新拉起（steve start 默认这样做，
+                       所以后台里的「重启」按钮在 macOS / Linux / Windows 上都生效）
+  --no-pidfile         不写 ~/.steve/run/steve-<port>.pid（默认写，供 steve stop 使用）
   --help               显示本帮助
   --version            显示版本
 
@@ -122,6 +129,10 @@ interface ServeOptions {
 	admin: boolean;
 	logLevel?: LogLevel;
 	logDir?: string;
+	/** `--supervised`: run under a parent that restarts us on exit code 75. */
+	supervised: boolean;
+	/** `--no-pidfile`: do not advertise this process to `steve stop`. */
+	writePidFile: boolean;
 }
 
 function valueFor(argv: readonly string[], index: number, flag: string): string {
@@ -131,7 +142,7 @@ function valueFor(argv: readonly string[], index: number, flag: string): string 
 }
 
 function parseArgv(argv: readonly string[]): ServeOptions | "help" | "version" {
-	const options: ServeOptions = { host: "127.0.0.1", port: 8892, audience: "user", access: "exec", watch: true, feishu: true, feishuMode: "ws", feishuModeExplicit: false, wechat: true, admin: true };
+	const options: ServeOptions = { host: "127.0.0.1", port: 8892, audience: "user", access: "exec", watch: true, feishu: true, feishuMode: "ws", feishuModeExplicit: false, wechat: true, admin: true, supervised: false, writePidFile: true };
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index] as string;
 		switch (arg) {
@@ -161,6 +172,13 @@ function parseArgv(argv: readonly string[]): ServeOptions | "help" | "version" {
 			}
 			case "--no-admin":
 				options.admin = false;
+				break;
+			case "--supervised":
+				options.supervised = true;
+				options.writePidFile = true;
+				break;
+			case "--no-pidfile":
+				options.writePidFile = false;
 				break;
 			case "--log-level": {
 				const value = valueFor(argv, index, arg);
@@ -258,6 +276,35 @@ function composeFeishuReply(events: readonly StreamEvent[], terminal: RunTermina
 	return text === "" ? "（没有文本输出）" : text;
 }
 
+/**
+ * Advertises the running service to `steve stop` / `steve-reload`.
+ *
+ * Only our own pidfile is removed on the way out — a newer instance on the same
+ * port owns it by then, and deleting its record would strand the next `stop`.
+ */
+function advertiseService(port: number, host: string, log: (message: string) => void): () => void {
+	const pidFile = servicePidFile(port);
+	const mode = process.env.STEVE_SERVICE_MODE === "supervisord" ? "supervisord" : process.env.STEVE_SUPERVISED === "1" ? "managed" : "manual";
+	try {
+		mkdirSync(dirname(pidFile), { recursive: true });
+		writeFileSync(pidFile, formatServiceRecord({ pid: process.pid, port, host, mode, cwd: process.cwd(), startedAt: Date.now() }));
+	} catch (error) {
+		// A read-only HOME must not stop the service from running; only `steve stop`
+		// loses track of it, which the message says.
+		log(`could not write ${pidFile}: ${error instanceof Error ? error.message : String(error)} (steve stop will not find this process)`);
+		return () => {};
+	}
+	return () => {
+		const current = readServiceRecord(pidFile);
+		if (current?.pid === process.pid) rmSync(pidFile, { force: true });
+	};
+}
+
+/** The `steve-reload` binary next to this one (`dist/entries/reload.js`). */
+function reloadCommand(): string {
+	return join(dirname(fileURLToPath(import.meta.url)), "reload.js");
+}
+
 async function main(): Promise<void> {
 	let parsed: ServeOptions | "help" | "version";
 	try {
@@ -274,6 +321,18 @@ async function main(): Promise<void> {
 		process.stdout.write(`${VERSION}\n`);
 		return;
 	}
+	if (parsed.supervised) {
+		// The parent re-launches us on exit 75; the switch tells the child not to
+		// supervise itself again (that would be a fork bomb, not a supervisor).
+		const mode = process.env.STEVE_SUPERVISED;
+		process.env.STEVE_SUPERVISED = "1";
+		process.exitCode = await runSupervised(process.argv.slice(2).filter((arg) => arg !== "--supervised"));
+		// Put the marker back: this call may be running inside a test or a wrapper
+		// that continues afterwards, and leaking our state into it would be rude.
+		if (mode === undefined) delete process.env.STEVE_SUPERVISED;
+		else process.env.STEVE_SUPERVISED = mode;
+		return;
+	}
 
 	const cwd = process.cwd();
 	const startedAt = Date.now();
@@ -288,10 +347,34 @@ async function main(): Promise<void> {
 		dir: logDir,
 	});
 	const log = (message: string): void => logger.info(message);
+	// Restart, three ways, and the console button means the same thing in all of
+	// them: give the request its response, then exit 75 and come back.
+	//   supervised  the parent we are running under re-launches us (this process)
+	//   otherwise   a detached `steve-reload restart` takes over: read the pidfile
+	//               back, stop us, write the new one — it must outlive us
+	// `server` is created further down; the timer only fires after it exists.
+	let listenPort = parsed.port;
 	const restart = (): void => {
+		const viaSupervisor = parsed.supervised;
 		const timer = setTimeout(() => {
-			logger.warn("restart requested through the admin console; exiting 75 for the supervisor");
-			process.exit(75);
+			if (viaSupervisor) {
+				logger.warn(`restart requested through the admin console; exiting ${RESTART_EXIT_CODE} so the supervisor relaunches us`);
+			} else {
+				try {
+					const child = spawn(process.execPath, [reloadCommand(), "restart", "--port", String(listenPort)], {
+						detached: true,
+						stdio: "ignore",
+						windowsHide: true,
+						env: process.env,
+					});
+					child.unref();
+					logger.warn(`restart requested through the admin console; ${child.pid} will stop us and start a new instance`);
+				} catch (error) {
+					logger.warn(`restart requested but steve-reload could not start: ${error instanceof Error ? error.message : String(error)}`);
+					process.exit(0);
+				}
+			}
+			process.exit(RESTART_EXIT_CODE);
 		}, 300);
 		timer.unref?.();
 	};
@@ -944,6 +1027,8 @@ async function main(): Promise<void> {
 	});
 	log(`listening on http://${server.host}:${server.port} (streams: ${streamsDir}, watch: ${parsed.watch ? "on" : "off"}, admin: ${parsed.admin ? "on" : "off"})`);
 
+	listenPort = server.port;
+	const releaseService = parsed.writePidFile ? advertiseService(server.port, server.host, log) : () => {};
 	let closing = false;
 	const shutdown = async (reason: string): Promise<void> => {
 		if (closing) return;
@@ -957,6 +1042,7 @@ async function main(): Promise<void> {
 		for (const unsubscribe of triggerUnsubscribes.splice(0)) unsubscribe();
 		await worker.drain();
 		await server.close();
+		releaseService();
 		log2.close();
 		process.exit(0);
 	};

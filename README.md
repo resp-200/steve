@@ -30,6 +30,10 @@ src/types.ts             跨层共享类型（Logger 等，零依赖）
 src/entries/cli.ts       L1 CLI：REPL / 单次提问 / slash 命令 / Ctrl+C 中断
 src/entries/render.ts    L1 投影后事件 -> 终端渲染（按受众决定显示多少）
 src/entries/serve.ts     L1 常驻服务：事件日志 + 运行执行器 + watch 触发器 + HTTP/SSE（steve-serve）
+src/entries/service.ts        L1 steve start / stop / status：后台启动、pidfile、停进程（steve 的子命令）
+src/entries/supervisor.ts     L1 看管循环（退出码 75 重新拉起）与 steve-reload restart 的「先停后启」
+src/entries/reload.ts         L1 steve-reload 入口：后台重启按钮与 steve-reload 命令都走它
+src/features/service-runtime.ts  F pidfile 协议（按端口、首行记录 + 次行 pid）与跨平台停进程
 src/entries/admin.ts     L1 管理后台 API：概览/供应商/网关/定时任务/系统（只改配置文件，不绕功能层）
 src/entries/admin-page.ts L1 管理后台单文件页面：内嵌 HTML/CSS/JS，日/夜间主题，无构建
 src/entries/wechat-login.ts L1 微信扫码登录（steve-wechat）：二维码渲染、凭据落盘、--status / --logout
@@ -446,6 +450,7 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 | `read_file` / `glob` / `grep` / `write_file` / `edit_file` | ✅ | ✅ | ⚠️ 路径收敛按大小写不敏感比较 |
 | `run_command` | `$SHELL -lc` | `$SHELL -lc` | `%COMSPEC% /d /s /c`（默认 `cmd.exe`） |
 | MCP server 子进程 | 进程组 | 进程组 | `taskkill /T /F` 连孙进程一起收 |
+| 后台服务（`steve start` / `stop` / `steve-reload` / 后台重启按钮） | ✅ | ✅（已实测） | ⚠️ 按平台语义分支（`taskkill /T`），未在真机验证 |
 | `npm run acp:ui-test` | ✅（需 chrome/chromium） | ✅（Chrome / Chromium / Edge） | ⚠️ 已加 `Program Files` 候选，或设 `CHROME_PATH` |
 
 已知差异与应对：
@@ -455,8 +460,8 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 - **环境变量前缀写法**：文档里的 `LLM_API_KEY=mock npm run dev` 是 POSIX 语法；PowerShell 用 `$env:LLM_API_KEY="mock"; npm run dev`。
 - **隐藏项**：`glob`/`grep` 靠 `.` 前缀跳过隐藏文件，Windows 的"隐藏"属性不生效（安全边界仍由路径收敛保证）。
 - **测试脚本**：收尾在 Windows 上走 `taskkill /T`（`SIGTERM` 在 Windows 上没有可发送的对应物），`npm run verify` 里的 `npm` 会换成 `npm.cmd` 并套一层 shell，`HOME` 与 `STEVE_HOME` 都指向临时目录（Windows 上 `os.homedir()` 读 `USERPROFILE`）。
-- **重启**：管理后台的重启按钮靠「以退出码 75 退出、交给 supervisor 拉起」。Windows 没有 systemd，自己用一个循环包一层即可（`:loop` / 启动 / `if errorlevel 75 goto loop`），或直接手动重启。
-- **信号**：Windows 上 Ctrl+C 会映射成 `SIGINT`，`steve-serve` 的优雅退出正常；`SIGTERM` 在该平台上不存在，所以不要指望 `kill` 走优雅路径。
+- **重启**：不需要自己写 supervisor。`steve start` 起的服务自带一层看管（退出码 75 → 重新拉起），后台的重启按钮因此在三个平台都一样；没走 `steve start`（比如终端里直接 `steve-serve`）时，按钮会派生一个 `steve-reload restart` 先停后启。细节见 [后台服务](#后台服务steve-start--stop--steve-reload)。
+- **信号**：Windows 上 Ctrl+C 会映射成 `SIGINT`，`steve-serve` 的优雅退出正常；`SIGTERM` 在该平台上不存在，所以 `steve stop` 在 Windows 上走 `taskkill /PID <pid> /T /F`（`src/features/service-runtime.ts` 的 `stopProcess`），进程树一起收，不会留下 MCP server 之类的子进程。
 
 > 所有验证都在 macOS 上跑过（25 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**——首次在 Windows 上跑请先 `npm run verify -- --fast`。
 
@@ -666,7 +671,7 @@ npm i -g @zhyoung/steve       # 已发布的话，直接从 registry 装
 # 或者只在本机试用：npm link
 ```
 
-`bin` 五个入口：`steve`（终端对话）、`steve-acp`（ACP server）、`steve-acp-serve`（把 HTTP 服务那串参数固定下来的启动脚本，`--daemon` / `--stop` / 日志见 [acp-server.md](./doc/acp-server.md) §2.1）、`steve-serve`（常驻 Personal Agent 服务，见 [serve.md](./doc/serve.md)）、`steve-wechat`（扫码登录微信 ClawBot，`--status` / `--logout`，见 [serve.md](./doc/serve.md#微信clawbot)）。`steve --version`（`-v`）只打印版本号，便于脚本比对；`steve-acp --help` 的表头同样带版本。**版本号只有 `package.json` 一处**（`src/model/version.ts` 运行时读它），`--version`、ACP `initialize` 握手与 MCP `clientInfo` 都走这里，所以不会出现「包发了 0.1.2、握手还自报 0.1.0」这种走岔。于是客户端配置可以简单到：
+`bin` 六个入口：`steve`（终端对话，另有 `start` / `stop` / `status` 三个后台服务子命令）、`steve-acp`（ACP server）、`steve-acp-serve`（把 HTTP 服务那串参数固定下来的启动脚本，`--daemon` / `--stop` / 日志见 [acp-server.md](./doc/acp-server.md) §2.1）、`steve-serve`（常驻 Personal Agent 服务，见 [serve.md](./doc/serve.md)）、`steve-reload`（后台重启：先停后启，见 [后台服务](#后台服务steve-start--stop--steve-reload)）、`steve-wechat`（扫码登录微信 ClawBot，`--status` / `--logout`，见 [serve.md](./doc/serve.md#微信clawbot)）。`steve --version`（`-v`）只打印版本号，便于脚本比对；`steve-acp --help` 的表头同样带版本。**版本号只有 `package.json` 一处**（`src/model/version.ts` 运行时读它），`--version`、ACP `initialize` 握手与 MCP `clientInfo` 都走这里，所以不会出现「包发了 0.1.2、握手还自报 0.1.0」这种走岔。于是客户端配置可以简单到：
 
 ```jsonc
 // ~/.jetbrains/acp.json
@@ -808,6 +813,7 @@ open test-acp-jsonrpc.html                       # 端点默认 http://127.0.0.1
 | `npm run feishu-card:test` | 飞书卡片 41 项断言：构建器（无标题不产生 header、Markdown 原样透传、颜色白名单与回落、标题超长截断、空正文/超长正文拒绝、上限边界可用；含代码时升到卡片 JSON 2.0 且元素在 `body` 里、围栏拆成 `code_block` 元素、语言归一化与未知语言回落、多代码块各自成元素、未闭合围栏不吞正文、无代码时保持 1.0、`toCardV1` 降级后代码以围栏 markdown 保留且幂等）与工具（走注入的 reply、模型收到的是构建出的卡片而非原始 JSON、失败以工具结果返回而不抛出、失败不计入"已发送"、发卡成功后宿主不再补纯文本） |
 | `npm run image:test` | 图片规则 31 项断言：格式白名单（PNG/JPEG/GIF/WebP 通过，HEIC/SVG/空内容/无类型拒绝）、mime 大小写与参数归一、10 MB 上限边界（正好通过、超一字节拒绝、拒绝信息带具体大小）、批量里一张坏就整批拒收并指出第几张、能力声明识别、扩展名映射与 base64 字节计算 |
 | `npm run wechat:test` | 微信 ClawBot 93 项断言：发送体（`msg` 包裹、上下文令牌、消息类型、幂等键、空发送者）；解析（机器人自己的消息与 `@im.bot` 镜像被丢弃、多条 text 拼接、媒体归为不支持并报类型、没有 `context_token` 只忽略不回复、游标只在服务端给新 buf 时推进）；权限（扫码号放行、陌生人拒绝、白名单放行、无主人的旧会话一律拒绝、白名单解析）；机器人 id（消息的 `to_user_id` 从文本与媒体消息里都能取到、不是 `@im.bot` 的收件人不会被当成自己、缺字段时留空、只补空缺不覆盖已记录的值、学到后能落盘读回）；假 iLink 服务端（扫码登录、过期码自动换一张、`bot_type=3`、每次调用都带 `base_info` 与 `X-WECHAT-UIN`、状态轮询是长轮询所以按登录剩余预算等而不会被 15s 超时打断、预算短于轮询下限时立即结束且只取一次码、轮询带 Bearer 与新游标、`-14` 抛 `WechatSessionExpired` 且提示重新登录、网络失败重试而非退出、回复真的走到 `sendmessage` 且每条 `client_id` 不同、typing 票据只取一次）；终端二维码（登录 URL 用低版本符号、三个定位角、时序图案交替、同文本同矩阵、超长增长版本、放不下时拒绝而不是截断、半块渲染行数与字符；PNG data URL 可被 `<img>` 直画、PNG 签名与 1-bit 灰度头、尺寸够扫、四周 4 模块静区、矩阵与编码器逐格一致）；登录文件（缺文件/坏 JSON/无 token 都算未登录、权限 600、snake_case 落盘、登出删文件、序列化往返） |
+| `npm run service:test` | 后台服务 37 项断言：pidfile 路径按端口分开、记录格式往返、裸 pid 兼容、垃圾文件不当服务、`steve start` 退出码/后台确实在应答/重复 start 被拒且不动 pidfile、`status` 的三种结果、`steve-reload restart` 换了 pid 且旧进程消失、后台重启按钮（202 → 新 pid → 服务回来）、`stop` 清 pidfile 并真的停掉、重复 stop、过期 pidfile 被视为未运行并被清掉、`steve restart` 的提示、Windows 上 `stopProcess` 走 taskkill 能收掉进程树 |
 | `npm run feishu:test` | 飞书机器人 96 项断言：HTTP 模式下 URL 校验 challenge（正确/错误/缺失 token）、消息回调 3 秒内 ACK、chat 映射到确定性 stream、worker 执行后经 `messages/:id/reply` 回复（tenant token 缓存只换一次）、事件落盘、重复 `event_id` 去重、非文本与 app 消息忽略、回调免 Bearer token、加密回调（AES + `X-Lark-Signature`）；卡片回复（`msg_type: interactive`、标题栏颜色、Markdown 原样下发、发卡后不再补纯文本）；图片消息（关掉图片支持时回「这张图没有发给模型」、`LLM_IMAGES=1` 时图片真的进 provider payload 且 mime/字节数与原图一致、`user.message` 事件带 images、纯图片消息补提示文本、HEIC 回具体原因、下载失败有回复、富文本 post 的文字与图片分别抽出并一起送到 provider、取图走 `messages/{id}/resources/{key}` 且只带一个 `type=image`、超过 2 MiB 按 Range 分块取回、服务端忽略 Range 也能取到、key 不可用时只请求一次、大图的 `user.message` 不被截断且日志里存的是 `blob:<sha256>` 引用、后续消息仍能正常处理）；消息格式（结构化回答走 `msg_type: post` 且正文是 `zh_cn/content` 的 md 元素、标题表格粗体原样交给 Feishu、纯文本回答仍走 `text`、超长回答拆成多条且带 `(1/N)`、结尾不被截断、含代码的卡片按 2.0 结构发送且代码是 `code_block` 元素、老租户拒绝 2.0（200621）时自动降级 1.0 重试））；长连接模式下用本地 WebSocket 假服务验证发现端点凭据、ping/pong、service_id、分片事件重组、`{"code":200}` ack 与 `biz_rt`、消息落流与回复、长连接模式下 HTTP 回调 404、断线后重新发现并重连、重连后继续收事件、错误凭证只尝试一次即停止（fatal）且不影响 HTTP 服务、停止后连接关闭；`--no-feishu` 关闭 |
 | `npm run admin:test` | 管理后台 146 项断言：`/admin` 页面免 token 而 `/admin/api/*` 需 Bearer token、概览（版本/运行时长/激活供应商）、供应商增删改与一键激活（apiKey 掩码、编辑留空保留原值、`admin.json` 持久化、模型选择弹窗调用 `/v1/models`）、网关读取与写回 `~/.steve/.env`（保留未修改字段、保存后立即回显、清空后回显未配置）、模型选择弹窗与规格展示（`/v1/models` 的 `items` 规格解析、页面结构）、定时任务写 `~/.steve/watch.json` 的 cron 触发器与「立即运行」落到后台 run、日志级别热更新与持久化、配置文件的默认掩码/`reveal=1`/白名单外 400、重启接口返回 202 后以退出码 75 退出、系统信息报出实际读取的 `admin.json` 路径（配置搬家用）、没有 `.env` 时仅凭控制台里激活的供应商也能启动、微信 ClawBot（三种登录状态、从不回传 token、两步扫码：取码立即返回图片 + 轮询状态 + 取消释放锁、重复发起 409、二维码是服务端编码的 PNG data URL） |
 | `npm run triggers:test` | 触发器与后台审批 46 项断言：predicate 匹配与不匹配、`trigger.fired` + `[watch:name]` 前缀消息与 causeId、watch.armed、去重窗口/每分钟上限/因果深度三道防线（含 `watch.dedupe` 原因）、cron 假时钟到点触发与 stop() 清 timer、睡过槽位不补跑、`~/.steve/watch.json` 合法条目登记与坏条目跳过；fs 真实文件变化与 debounce 合并、stop() 关闭 watcher；webhook 签名校验/拒绝/开放路径/未注册路径；后台审批挂起、allow_once 放行、deny 拒绝、超时按拒绝 |
@@ -873,13 +879,39 @@ steve-serve --no-wechat                           # 不接微信（默认在 ~/.
 
 接口：`GET /health`、`GET/POST /streams`、`GET /streams/:id/events?from=N`（SSE，先回放历史再推增量）、`POST /streams/:id/messages`（立即返回 `runId`）、`POST /streams/:id/cancel`、`POST /streams/:id/approvals`、`POST /hooks/:name`（watch webhook），以及可选的 `POST /feishu/events`（飞书 HTTP 回调；长连接模式不注册）。SSE 默认按 **user 投影**，隐藏思考与原始工具参数/输出，并带 `X-Accel-Buffering: no` 以便反代；token 走 `Authorization: Bearer`。
 
-管理后台在 `GET /admin`：一个内嵌的单文件页面（无前端构建、无新依赖），覆盖**概览**（版本/运行时长/激活供应商/网关状态）、**模型供应商**（增删改 + 一键激活，切换后重启生效）、**网关**（飞书 `FEISHU_*`，其余留架子）、**定时任务**（写 `~/.steve/watch.json` 的 cron 触发器，可立即运行一次）、**系统**（日志级别热更新、日志文件、原始配置文件查看/掩码、重启服务）以及日/夜间主题。接口在 `/admin/api/*`，与其它接口共用 Bearer token（页面本身免 token）；重启返回 202 后进程以退出码 **75** 退出，交给 supervisor 拉起。详见 [`doc/admin.md`](doc/admin.md)。
+管理后台在 `GET /admin`：一个内嵌的单文件页面（无前端构建、无新依赖），覆盖**概览**（版本/运行时长/激活供应商/网关状态）、**模型供应商**（增删改 + 一键激活，切换后重启生效）、**网关**（飞书 `FEISHU_*`，其余留架子）、**定时任务**（写 `~/.steve/watch.json` 的 cron 触发器，可立即运行一次）、**系统**（日志级别热更新、日志文件、原始配置文件查看/掩码、重启服务）以及日/夜间主题。接口在 `/admin/api/*`，与其它接口共用 Bearer token（页面本身免 token）。**重启按钮**先回 202 再动手，具体谁去拉起新进程见下一节的「重启」；页面随后每秒轮询 `/admin/api/system`，服务回来了就提示「服务已重启」（60 秒没回来会提示用 `steve status` 去终端确认）。详见 [`doc/admin.md`](doc/admin.md)。
 
 watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` 开头的输入，常驻进程把它交给 worker 以 `background` 模式执行；后台 run 遇到需要审批的工具会挂起为 `approval.pending`，由 `POST /streams/:id/approvals` 放行，默认 10 分钟超时按拒绝处理。详见 [doc/serve.md](./doc/serve.md)。
 
 **飞书机器人**（可选）：配置 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 后，`steve-serve` 默认用**长连接**（WebSocket）主动连飞书接收事件——不需要公网地址、回调 URL 或 Verification Token；把飞书开放平台的事件订阅方式设为「长连接」即可。也可用 `--feishu-mode http`（或 `FEISHU_MODE=http`）切回旧的回调模式（此时需要 `FEISHU_VERIFICATION_TOKEN`，可选 `FEISHU_ENCRYPT_KEY`），进程会挂上 `POST /feishu/events`。两种方式都把飞书私聊/群聊消息映射到一条事件流并跑 worker，回答通过 Open API 回复到原消息线程（需要时 agent 可用 `send_feishu_card` 发结构化卡片）；一个 chat 固定一条流，按 `event_id` 去重，`--no-feishu` 可关闭。设置步骤见 [doc/serve.md](./doc/serve.md#飞书机器人)。
 
 **微信 ClawBot**（可选）：先扫码登录一次——终端里跑 `steve-wechat` 扫终端里的二维码，或者在管理后台「网关 → 微信 ClawBot → 扫码登录」扫网页里的弹窗二维码，两种方式写的是同一个 `~/.steve/wechat.json`（权限 600）；之后每次 `steve-serve` 启动都会自动接上，收微信私聊消息并回复纯文本回答，`--no-wechat` 可关闭。**agent 有 shell 权限，所以默认只回答扫码的那个号**——别人给这个机器人发消息只会收到一句「只服务主人」；真要放开就在 `STEVE_WECHAT_ALLOW` 里列白名单。第一版只处理文字：图片、语音、文件会回一句「暂时只能处理文字消息」，不会静默吞掉。详见 [doc/serve.md](./doc/serve.md#微信clawbot)。
+
+## 后台服务：`steve start` / `stop` / `steve-reload`
+
+`steve-serve` 跑在你当前那个终端里，关掉窗口服务就没了。想让它常驻，用 `steve start`——它把一个服务放进后台、写下 pidfile，之后 `stop` / 重启都认这一个名字：
+
+```bash
+steve start --port 8892                    # 后台启动；关掉终端也继续跑
+steve status                               # 还活着吗、pid 多少、控制台在哪
+steve stop                                 # 停掉（POSIX 发 SIGTERM 走优雅退出；Windows 用 taskkill /T）
+steve-reload restart                       # 重启：先停后启，命令本身马上返回
+steve start --cwd ~/work/steve --foreground   # 不脱离终端，等同直接跑 steve-serve
+```
+
+`--port` / `--host` / `--cwd` 之外的参数原样交给 `steve-serve`（`--no-feishu`、`--token`、`--access` 都能用）。三个命令的退出码：`0` 成功，`3` 状态不符（已经在跑 / 根本不在跑），`1` 出错。
+
+**文件**：`~/.steve/run/steve-<port>.pid`（pidfile，按端口分开，所以 8892 和 9000 互不干扰；首行是 `#steve-serve {json}` 记录，次行是裸 pid，`cat` 就能看），启动初期的输出在 `~/.steve/run/steve-<port>.startup.log`（服务起来失败时 `steve start` 会把它的尾巴打给你），日常日志照旧在 `~/.steve/logs/`。
+
+**重启**（三个平台同一套语义，不需要自己写 supervisor）：
+
+| 服务是多少起的 | 后台按钮做什么 |
+| --- | --- |
+| `steve start`（自带看管） | 服务以退出码 **75** 退出，父进程 300ms 后重新拉起它——同一个 supervisor 进程，新 pid |
+| `steve-serve --supervised` | 同上（自己套一层看管，方便在 systemd/launchd 里再包） |
+| 终端里直接 `steve-serve` | 派生一个脱离终端的 `steve-reload restart`：读 pidfile → 停旧进程 → 拉起新进程写新 pidfile。请求方本身就是被替换的进程，所以这件事必须由别人做 |
+
+Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平台语义分支的：停进程走 `taskkill /PID <pid> /T /F`（连 MCP server 这类子进程一起收），启动用 `detached: true` + `windowsHide: true` 得到"没有控制台、和 shell 不共命运"的后台进程。实现都在 `src/features/service-runtime.ts`（pidfile 协议与停进程）、`src/entries/service.ts`（start/stop/status）、`src/entries/supervisor.ts`（看管循环与 reload）、`src/entries/reload.ts`（`steve-reload` 入口）。
 
 ## 约定与规范
 
@@ -1010,6 +1042,7 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | `npm run folds:test` | 8898 | — |
 | `npm run triggers:test` | — | — |
 | `npm run serve:test` | 8903 | 8911 / 8912 |
+| `npm run service:test` | 8907 | 8917 |
 | `npm run feishu:test` | 8943 | 8941（伪飞书 API）/ 8942、8944、8945、8947、8949（serve）/ 8946（假 WebSocket） |
 | `npm run admin:test` | 8951 | 8952（serve）、8953（伪 models API） |
 | `npm run projections:test` | — | — |
@@ -1079,6 +1112,6 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 | 5c | ~~CLI 会话持久化 + 显式续期~~ | 已完成：每次运行新 id、退出打印 `steve --resume <id>`、`--resume` 恢复；与 ACP 共用 `sessionRecord()` 与同一份 store | ✅ 已做 |
 | 5 | 插件影响 system prompt 的契约（`contributePrompt`：限长、顺序、能否覆盖） | 先定契约再实现：这是提示词注入面 | 待定 |
 | 6 | 能力补齐：MCP `http` 传输、`session/fork`、`session/resume` | 功能缺口，不涉及分层 | 待定 |
-| 7 | 真机验证：Windows | 平台语义已补齐（glob 根目录换回原生分隔符、MCP `taskkill /T`、`verify` 的 `npm.cmd`/`STEVE_HOME`/`taskkill`），跨平台一节仍标注"未在真机验证" | 待真机 |
+| 7 | 真机验证：Windows | 平台语义已补齐（glob 根目录换回原生分隔符、MCP `taskkill /T`、`verify` 的 `npm.cmd`/`STEVE_HOME`/`taskkill`、`steve start/stop` 的 pidfile 与 `taskkill /T`），跨平台一节仍标注"未在真机验证" | 待真机 |
 
 不做清单（避免反复讨论）：权限闸门、路径收敛、截断、会话存储、MCP 客户端实现、ACP 客户端工具 —— 见「决策记录」的理由。

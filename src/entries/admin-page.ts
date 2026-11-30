@@ -2697,14 +2697,43 @@ pre.code {
     if (banner) banner.hidden = true;
   }
 
+  /* 重启：服务自己会退出并拉起新进程（steve start 的父进程看管，或者派生一个
+     steve-reload）。页面这边只需要等到它回来 —— 轮询 /admin/api/system 直到成功。 */
+  var RESTART_POLL_MS = 1000;
+  var RESTART_GIVE_UP_MS = 60000;
+
+  function waitForServiceBack() {
+    var started = Date.now();
+    function tick() {
+      if (Date.now() - started > RESTART_GIVE_UP_MS) {
+        setConn("bad", "没等到服务");
+        toast("重启后 60 秒仍未恢复连接，请用 steve status 在终端确认", "error");
+        return;
+      }
+      setTimeout(function () {
+        api("/admin/api/system").then(function () {
+          setConn("ok", "已连接");
+          hideRestartBanner();
+          toast("服务已重启", "success");
+          loadOverview();
+        }).catch(function () {
+          // 正常：旧进程正在退出或新进程还没监听，继续等。
+          tick();
+        });
+      }, RESTART_POLL_MS);
+    }
+    tick();
+  }
+
   function restartService(button) {
-    if (!window.confirm("确定要重启 Steve 服务吗？重启由 supervisor 接管，进行中的请求可能中断。")) return;
+    if (!window.confirm("确定要重启 Steve 服务吗？进行中的请求可能中断，重启后页面会自动重连。")) return;
     setBusy(button, true, "提交中…");
     api("/admin/api/system/restart", { method: "POST", body: {} }).then(function () {
       setBusy(button, false);
       hideRestartBanner();
       setConn("idle", "重启中…");
-      toast("重启指令已提交，服务将由 supervisor 接管", "success");
+      toast("重启指令已提交，正在等服务回来…", "success");
+      waitForServiceBack();
     }).catch(function (error) {
       setBusy(button, false);
       fail(error);

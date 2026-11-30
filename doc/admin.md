@@ -6,7 +6,7 @@
 
 > 设计原则：后台只改**配置文件**（`~/.steve/admin.json`、`~/.steve/.env`、
 > `~/.steve/watch.json`），不绕过任何功能层——供应商切换、网关、定时任务写完都提示
-> 「需要重启」，重启由 supervisor 完成；日志级别是唯一可热更新的设置。
+> 「需要重启」，重启由服务自己的看管进程（`steve start`）或 `steve-reload` 完成；日志级别是唯一可热更新的设置。
 
 ## 启动与访问
 
@@ -174,9 +174,13 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 - **原始配置文件**：查看 `~/.steve/.env`、`~/.steve/admin.json`、`~/.steve/watch.json`、
   `~/.steve/mcp.json`（接口返回绝对路径，`?path=` 也接受裸文件名）。默认掩码 `API_KEY` / `SECRET` / `TOKEN` / `ENCRYPT_KEY` 一类值，
   勾选「显示敏感值」才返回原文。
-- **重启服务**：`POST /admin/api/system/restart` 返回 `202` 后以退出码 **75** 退出，
-  由 systemd / pm2 / docker 等 supervisor 拉起。直接 `npm run serve:dev` 前台跑时，
-  进程会退出，需要自己重新启动。
+- **重启服务**：`POST /admin/api/system/restart` 先回 `202`（按钮要立刻有反馈），再按服务是怎么起的
+  分两种方式拉起新进程——`steve start` / `--supervised` 起的（有父进程看管）就以退出码 **75** 退出，
+  父进程 300ms 后重新拉起；终端里直接 `steve-serve` 起的，就派生一个脱离终端的
+  `steve-reload restart`（读 `~/.steve/run/steve-<port>.pid` → 停旧进程 → 起新进程）。两条路都不需要
+  systemd / pm2 / docker，macOS、Linux、Windows 一样。页面随后每秒轮询 `/admin/api/system`，
+  服务回来就提示「服务已重启」，60 秒没回来提示去终端跑 `steve status`。详见
+  [README 的后台服务一节](../README.md#后台服务steve-start--stop--steve-reload)。
 
 ## API
 
@@ -208,7 +212,7 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | GET | `/admin/api/system` | 系统信息与配置文件列表 |
 | POST | `/admin/api/system/save` | `{logLevel?,logDir?,persona?}`；`persona` 传空串即清除 |
 | GET | `/admin/api/files?path=...&reveal=0\|1` | 读取白名单配置文件 |
-| POST | `/admin/api/system/restart` | 重启（退出码 75） |
+| POST | `/admin/api/system/restart` | 重启：回 202 `{ok,restarting}`，随后由看管进程或 `steve-reload` 拉起新进程 |
 
 ```bash
 TOKEN=...

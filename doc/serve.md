@@ -21,6 +21,9 @@ steve-serve --no-watch          # 不加载 watch.json（只做流 + 执行器�
 
 开发时：`npm run serve:dev -- --port 8892`；构建后：`npm run serve`。
 
+想让它脱离终端常驻，用 `steve start` / `steve stop` / `steve status` / `steve-reload restart`，别自己写 supervisor
+（后台页面的重启按钮走的也是这一套）：见 [README 的后台服务一节](../README.md#后台服务steve-start--stop--steve-reload)。
+
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
 | `--port <n>` | `8892` | 监听端口 |
@@ -32,6 +35,8 @@ steve-serve --no-watch          # 不加载 watch.json（只做流 + 执行器�
 | `--no-watch` | 关 | 不启动触发器 |
 | `--no-feishu` | 关 | 不接飞书（默认在 `FEISHU_APP_ID`/`SECRET` 存在时启用） |
 | `--no-wechat` | 关 | 不接微信（默认在 `~/.steve/wechat.json` 存在时启用） |
+| `--supervised` | 关 | 自己套一层看管：子进程以退出码 75 退出时重新拉起（`steve start` 默认就是这样起的） |
+| `--no-pidfile` | 关 | 不写 `~/.steve/run/steve-<port>.pid`；默认会写，供 `steve stop` / `steve-reload` 找到这个进程 |
 
 ## HTTP API
 

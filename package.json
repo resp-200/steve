@@ -27,6 +27,7 @@
 		"steve-acp": "dist/protocols/acp/main.js",
 		"steve-acp-serve": "scripts/steve-acp-serve.mjs",
 		"steve-serve": "dist/entries/serve.js",
+		"steve-reload": "dist/entries/reload.js",
 		"steve-wechat": "dist/entries/wechat-login.js"
 	},
 	"files": [
@@ -64,6 +65,7 @@
 		"compaction:test": "node scripts/compaction-test.mjs",
 		"triggers:test": "node scripts/trigger-test.mjs",
 		"serve:test": "node scripts/serve-test.mjs",
+		"service:test": "node scripts/service-test.mjs",
 		"feishu:test": "node scripts/feishu-test.mjs",
 		"admin:test": "node scripts/admin-test.mjs",
 		"projections:test": "node scripts/projection-test.mjs",
@@ -78,7 +80,6 @@
 		"wechat:test": "node scripts/wechat-test.mjs",
 		"mcp:test": "node scripts/mcp-test.mjs",
 		"arch:test": "node scripts/arch-test.mjs",
-		"wechat:test": "node scripts/wechat-test.mjs",
 		"verify": "node scripts/verify.mjs",
 		"start": "node dist/entries/cli.js",
 		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",

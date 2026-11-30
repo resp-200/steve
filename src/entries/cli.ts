@@ -20,6 +20,7 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { color, Renderer } from "./render.js";
+import { isServiceCommand, startCommand, statusCommand, stopCommand } from "./service.js";
 
 const HELP = `
 Commands
@@ -27,6 +28,12 @@ Commands
   /plugins       list loaded plugins (hooks, tools, commands)
   /help          the full command list — provided by the session-commands plugin,
                  so it also works in ACP clients and cannot go stale here
+
+Service (background) — full help with \`steve start --help\`
+  start [--port n] [--cwd dir]   在后台启动，写 pidfile，关掉终端也继续跑
+  stop  [--port n]               停掉（POSIX 发 SIGTERM，Windows 用 taskkill /T）
+  status [--port n]              看它是不是还活着
+  restart                        重启；本命令会提示改用 steve-reload restart
 
 Flags
   --read-only    no write_file / edit_file / run_command (so no approval prompts)
@@ -411,7 +418,33 @@ async function runRepl(context: ReplContext): Promise<void> {
 	}
 }
 
+/** Runs `steve start|stop|status`; returns the exit code. */
+async function runServiceCommand(name: string, rest: string[]): Promise<number> {
+	try {
+		if (name === "start") return await startCommand(rest);
+		if (name === "stop") return await stopCommand(rest);
+		return statusCommand(rest);
+	} catch (error) {
+		process.stderr.write(`steve: ${error instanceof Error ? error.message : String(error)}\n`);
+		return 1;
+	}
+}
+
 async function main(): Promise<void> {
+	// `steve start|stop|status` are service commands, not chat sessions: they must
+	// not load config, plugins or a model just to park a process in the background.
+	const [subcommand, ...rest] = process.argv.slice(2);
+	if (subcommand !== undefined && isServiceCommand(subcommand)) {
+		process.exitCode = await runServiceCommand(subcommand, rest);
+		return;
+	}
+	if (subcommand === "restart") {
+		// Restart is start-after-stop, and stopping must not outlive the caller's
+		// process — it lives in steve-reload, which the console calls too.
+		process.stderr.write("steve: 重启由 `steve-reload restart` 执行（先停后启，命令本身先返回、旧进程由新进程接管）\n");
+		process.exitCode = 3;
+		return;
+	}
 	const argv = parseArgv(process.argv.slice(2));
 	if (argv === "help") {
 		process.stdout.write(`${HELP}\n`);
