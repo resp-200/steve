@@ -1,0 +1,66 @@
+name: release
+
+# 发版入口：合入 main 就检查一次。版本号是新的 → 跑回归并发布；还是旧版本 → 只跑回归，不发。
+# 这样日常合并不会因为「版本号已存在」把 CI 变红，而发版只需要改 package.json 的 version 并合入 main。
+# 发布走 npm trusted publishing：OIDC 换一次性凭据，仓库里没有任何长期 token。
+# npm 侧需要一次性配置（包名 / 仓库 / 本文件名 release.yml 必须完全一致），见 README「发布到 npm」。
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write # 少了这行就没有 OIDC token，npm publish 直接 401
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false # 发布被打断会留下「码已发、包没发」的中间态，宁肯排队
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # trusted publishing 要求 npm ≥ 11.5.1；Node 24 自带的版本不确定，所以不猜，直接升到 latest。
+      - run: npm install -g npm@latest
+      - run: npm --version
+
+      # 没有准备脚本、也没有需要编译的原生模块，装依赖时不必跑生命周期脚本。
+      - run: npm ci --ignore-scripts
+
+      # 发布前跑一遍和本地一样的回归（浏览器测试要 Chrome，用 --fast 跳过）。
+      - run: npm run verify -- --fast
+
+      # 决定这次要不要发：版本号在 npm 上不存在才发。
+      - name: 判断版本号是否已发布
+        id: check
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if npm view "@zhyoung/steve@$VERSION" version >/dev/null 2>&1; then
+            echo "::notice::$VERSION 已存在于 npm，本次只验证不发布"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$VERSION 尚未发布，准备发布"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # prepublishOnly 会再 build 一次，确保发出去的是这份源码的产物。
+      - name: 发布到 npm
+        if: steps.check.outputs.publish == 'true'
+        run: npm publish
+
+      - name: 发布结果
+        run: |
+          if [ "${{ steps.check.outputs.publish }}" = "true" ]; then
+            echo "已发布 @zhyoung/steve@${{ steps.check.outputs.version }}"
+          else
+            echo "已跳过发布：${{ steps.check.outputs.version }} 早就在 npm 上了"
+          fi
