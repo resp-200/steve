@@ -36,7 +36,9 @@ jobs:
       - run: npm ci --ignore-scripts
 
       # 发布前跑一遍和本地一样的回归（浏览器测试要 Chrome，用 --fast 跳过）。
-      - run: npm run verify -- --fast
+      # 走 verify:ci 而不是 `npm run verify -- --fast`：npm 会把 `--` 之后的参数
+      # 原样拼进脚本，命令行里的参数可以盖掉脚本自带的开关，独立 script 不会被改写。
+      - run: npm run verify:ci
 
       # 决定这次要不要发：版本号在 npm 上不存在才发。
       - name: 判断版本号是否已发布

@@ -85,7 +85,8 @@
 		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
 		"build": "npm run clean && tsc -p tsconfig.json",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
-		"acp:ui-sync": "node scripts/sync-ui-client.mjs"
+		"acp:ui-sync": "node scripts/sync-ui-client.mjs",
+		"verify:ci": "node scripts/verify.mjs --fast"
 	},
 	"dependencies": {
 		"@agentclientprotocol/sdk": "^1.4.0",
