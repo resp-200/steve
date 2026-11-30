@@ -17,7 +17,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat.js";
+import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, sessionWithBotId, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat.js";
 import { clearWechatSession, createWechatClient, loginWechat, pollWechat, readWechatSession, WechatSessionExpired, writeWechatSession } from "../dist/features/wechat.js";
 import { encodeQr, qrPainter, renderQr, renderQrPng } from "../dist/features/qr.js";
 
@@ -66,6 +66,31 @@ function wire() {
 
 	check("a stream id is derived per sender", wechatStreamId("wxid_a") === wechatStreamId("wxid_a") && wechatStreamId("wxid_a") !== wechatStreamId("wxid_b"));
 	check("a stream id is short and filesystem-safe", /^[0-9a-f]{12}$/.test(wechatStreamId("wxid_a")), wechatStreamId("wxid_a"));
+
+	/* The bot's own id: the login response usually omits it, so the stream is where
+	 * it can be had. Both kinds of event carry it — a photo message reveals it just
+	 * as well as a text one. */
+	const addressed = readUpdates({
+		msgs: [
+			{ message_id: "b1", from_user_id: "wxid_a", to_user_id: "bot-1@im.bot", context_token: "ctx", message_type: 1, item_list: [{ type: 1, text_item: { text: "在吗" } }] },
+			{ message_id: "b2", from_user_id: "wxid_a", to_user_id: "bot-1@im.bot", context_token: "ctx", message_type: 1, item_list: [{ type: 2, image_item: {} }] },
+			{ message_id: "b3", from_user_id: "wxid_a", to_user_id: "not-a-bot", context_token: "ctx", message_type: 1, item_list: [{ type: 1, text_item: { text: "?" } }] },
+			{ message_id: "b4", from_user_id: "wxid_a", context_token: "ctx", message_type: 1, item_list: [{ type: 1, text_item: { text: "?" } }] },
+		],
+	});
+	const byId = (id) => addressed.events.find((event) => "messageId" in event && event.messageId === id);
+	check("a text message reveals the bot id from to_user_id", byId("b1")?.botId === "bot-1@im.bot", JSON.stringify(byId("b1")));
+	check("a media message reveals the bot id too", byId("b2")?.botId === "bot-1@im.bot", JSON.stringify(byId("b2")));
+	check("a recipient that is not a bot id is not taken as ours", byId("b3")?.botId === "", JSON.stringify(byId("b3")));
+	check("a message without a recipient leaves the bot id blank", byId("b4")?.botId === "", JSON.stringify(byId("b4")));
+
+	const noBot = { botToken: "bot-token-1", loginTime: "2026-01-01T00:00:00.000Z" };
+	check("a learned bot id is added to a session that had none", sessionWithBotId(noBot, "bot-9@im.bot")?.botId === "bot-9@im.bot");
+	const withBot = sessionWithBotId(noBot, "bot-9@im.bot");
+	check("a session that knows its bot id is not rewritten", sessionWithBotId(withBot, "bot-9@im.bot") === undefined);
+	check("a different bot id never overwrites the recorded one", sessionWithBotId(withBot, "bot-other@im.bot") === undefined);
+	check("an empty bot id is not recorded", sessionWithBotId(noBot, "") === undefined);
+	check("the learned bot id survives being written and read back", parseWechatSession(serializeWechatSession(sessionWithBotId(noBot, "bot-9@im.bot")))?.botId === "bot-9@im.bot");
 }
 
 /* ---------- B. who may drive the bot ---------- */
@@ -86,7 +111,7 @@ function permissions() {
 
 /* ---------- C. a fake iLink server ---------- */
 
-async function withFakeIlink(run) {
+async function withFakeIlink(run, { confirmed = { bot_token: "bot-token-1", bot_id: "bot-1" } } = {}) {
 	const requests = [];
 	let codesIssued = 0;
 	const server = createServer((request, response) => {
@@ -112,7 +137,7 @@ async function withFakeIlink(run) {
 				case "/ilink/bot/get_qrcode_status": {
 					const key = url.searchParams.get("qrcode");
 					if (key === "qr-key-1") json({ status: "expired" });
-					else json({ status: "confirmed", bot_token: "bot-token-1", baseurl: baseUrl, bot_id: "bot-1" });
+					else json({ status: "confirmed", ...confirmed, baseurl: baseUrl });
 					return;
 				}
 				case "/ilink/bot/getconfig":
@@ -235,6 +260,17 @@ async function againstFakeServer() {
 		const confirmed = readQrStatus({ bot_token: "t", baseurl: "http://x", bot_id: "b" });
 		check("a confirmed status yields a session", confirmed.session?.botToken === "t" && confirmed.status === "confirmed");
 		check("a waiting status yields no session", readQrStatus({ status: "waiting" }).session === undefined);
+		// Who scanned the code is what makes the bot answer anyone at all; every name
+		// the confirmation might use for it has to land in ownerId.
+		for (const [key, expected] of [["ilink_user_id", "u-ilink"], ["user_id", "u-user"], ["openid", "u-open"], ["owner_id", "u-owner"]]) {
+			const payload = { bot_token: "t", [key]: expected };
+			check(`a confirmed status records the owner from ${key}`, readQrStatus(payload).session?.ownerId === expected, key);
+		}
+		check("a confirmed status without an owner field leaves ownerId unset", readQrStatus({ bot_token: "t" }).session?.ownerId === undefined);
+		check("a confirmed status survives a serialization round trip with its owner", (() => {
+			const saved = parseWechatSession(serializeWechatSession(readQrStatus({ bot_token: "t", ilink_user_id: "u1" }).session));
+			return saved?.ownerId === "u1";
+		})());
 
 		/* polling: one message, then stop */
 		const events = [];

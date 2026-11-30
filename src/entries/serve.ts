@@ -52,8 +52,9 @@ import {
 	readWechatSession,
 	WechatSessionExpired,
 	wechatSessionPath,
+	writeWechatSession,
 } from "../features/wechat.js";
-import { parseAllowList, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat.js";
+import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat.js";
 import type { WorkspaceAccess } from "../types.js";
 
 const HELP = `steve-serve ${VERSION} — 长驻进程：流 + 执行器 + Watch + HTTP/SSE
@@ -579,7 +580,39 @@ async function main(): Promise<void> {
 	};
 
 	const handleWechatEvent = (event: WechatEvent): void => {
+		if (event.kind === "message" || event.kind === "unsupported") {
+			// The bot's own id only appears on the wire, never in the login response
+			// (`bot_id` is usually missing), so the first message that names it is
+			// where the session file gets it. Written once, then never again.
+			const learned = wechatSession === undefined ? undefined : sessionWithBotId(wechatSession, event.botId);
+			if (learned !== undefined && wechatSession !== undefined) {
+				try {
+					writeWechatSession(learned);
+					wechatSession.botId = learned.botId;
+					log(`wechat: learned the bot id ${learned.botId} from the stream (saved to ${wechatSessionPath()})`);
+				} catch (error) {
+					log(`wechat: could not save the bot id: ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+		}
 		if (event.kind === "message") {
+			if (wechatSession !== undefined && wechatSession.ownerId === undefined && !wechatAllowed(event.userId, wechatSession, wechatAllowList)) {
+				// The login did not say who scanned it in, so there is no owner to compare
+				// against. The code was scanned by the account holder before this process
+				// started, so the first person to message the bot is taken as them — the
+				// alternative is a bot that answers nobody, which is what a failed login
+				// report was leaving behind. Written down, and logged, not held in memory.
+				const claimed = { ...wechatSession, ownerId: event.userId };
+				try {
+					writeWechatSession(claimed);
+					wechatSession.ownerId = event.userId;
+					log(`wechat: login carried no owner; treating ${event.userId} as the account owner (saved to ${wechatSessionPath()})`);
+				} catch (error) {
+					log(`wechat: could not record the owner: ${error instanceof Error ? error.message : String(error)}`);
+					void wechatClient?.sendText({ to: event.userId, contextToken: event.contextToken, text: "这台机器还没记下主人是谁，回复暂时不能开始。" });
+					return;
+				}
+			}
 			if (wechatSession !== undefined && !wechatAllowed(event.userId, wechatSession, wechatAllowList)) {
 				// The bot is reachable by anyone who can message the account; the account
 				// owner is the only one who scanned it in, so only they drive the agent.

@@ -52,8 +52,20 @@ export const POLL_TIMEOUT_MS = 40_000;
 export const QR_STATUS_TIMEOUT_MS = 40_000;
 export const API_TIMEOUT_MS = 15_000;
 
-/** Messages without a token cannot be answered, so they are not reported at all. */
-export interface WechatIncoming {
+/**
+ * The recipient id as it looks inside an incoming message.
+ *
+ * `to_user_id` is our own id in the moment it addresses: it is the bot's
+ * qualified id (`...@im.bot`), which is the only place that id can be learned
+ * after the fact — the login response usually leaves `bot_id` out, so a session
+ * file written from it alone carries no bot id at all. It rides on the event for
+ * the caller to record; nobody answers to it — replies go to `userId`.
+ */
+interface WechatRecipient {
+	botId: string;
+}
+
+export interface WechatIncoming extends WechatRecipient {
 	kind: "message";
 	/** Dedupe key. ClawBot is at-least-once; the same id can arrive twice. */
 	messageId: string;
@@ -64,7 +76,7 @@ export interface WechatIncoming {
 	text: string;
 }
 
-export interface WechatUnsupported {
+export interface WechatUnsupported extends WechatRecipient {
 	kind: "unsupported";
 	messageId: string;
 	userId: string;
@@ -225,14 +237,40 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 			label ??= ITEM_LABELS[type] ?? `type ${type}`;
 		}
 		const text = texts.join("");
+		const botId = botIdFromRecipient(message.to_user_id);
 		if (text !== "") {
-			events.push({ kind: "message", messageId, userId, contextToken, text });
+			events.push({ kind: "message", messageId, userId, contextToken, text, botId });
 			continue;
 		}
-		if (label !== undefined) events.push({ kind: "unsupported", messageId, userId, contextToken, label });
+		if (label !== undefined) events.push({ kind: "unsupported", messageId, userId, contextToken, label, botId });
 	}
 	const cursor = typeof payload.get_updates_buf === "string" && payload.get_updates_buf !== "" ? payload.get_updates_buf : undefined;
 	return cursor === undefined ? { events } : { cursor, events };
+}
+
+/**
+ * Our own id, learned from the `to_user_id` on an incoming message.
+ *
+ * Empty when the field is not a string or does not look like a bot id: a
+ * stranger's id here would be written down as our own and read back as one.
+ */
+function botIdFromRecipient(recipient: unknown): string {
+	return typeof recipient === "string" && recipient.endsWith("@im.bot") ? recipient : "";
+}
+
+/**
+ * The session with the bot id the stream just revealed, or undefined when there
+ * is nothing new to write.
+ *
+ * Answering a message is the only place the bot's own id shows up, so it is
+ * remembered here: the login response routinely omits `bot_id`, and a session
+ * file without one is a session nobody can look up. Only fills a gap — a bot id
+ * already on record is never replaced by one read off the wire.
+ */
+export function sessionWithBotId(session: WechatSession, botId: string): WechatSession | undefined {
+	if (botId === "" || session.botId === botId) return undefined;
+	if (session.botId !== undefined) return undefined;
+	return { ...session, botId };
 }
 
 /**
@@ -248,8 +286,7 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
  */
 export function wechatAllowed(userId: string, session: WechatSession, allowList: readonly string[] = []): boolean {
 	if (allowList.includes(userId)) return true;
-	if (session.ownerId === undefined) return false;
-	return session.ownerId === userId;
+	return session.ownerId !== undefined && session.ownerId === userId;
 }
 
 /** Parses `STEVE_WECHAT_ALLOW` (comma-separated user ids) into a list. */
@@ -301,17 +338,35 @@ export function qrCodeFromLogin(payload: Record<string, unknown>): { image: stri
 	return { image, key };
 }
 
-/** The scan state; `-1`/`expired` means the code has to be fetched again. */
+/**
+ * The scan state; `-1`/`expired` means the code has to be fetched again.
+ *
+ * The confirmation carries who scanned the code; that id is the only thing that
+ * makes the bot answer at all. Reports disagree on its name (`ilink_user_id`,
+ * `user_id`, `openid`, `owner_id`), so all of them are accepted — a miss here
+ * does not fail loudly, it leaves a session nobody is allowed to talk to.
+ */
 export function readQrStatus(payload: Record<string, unknown>): { status: string; session?: WechatSession } {
 	const botToken = typeof payload.bot_token === "string" ? payload.bot_token : "";
 	if (botToken !== "") {
 		const session: WechatSession = { botToken, loginTime: new Date().toISOString() };
 		if (typeof payload.baseurl === "string" && payload.baseurl !== "") session.baseUrl = payload.baseurl;
 		if (typeof payload.bot_id === "string" && payload.bot_id !== "") session.botId = payload.bot_id;
+		const ownerId = firstString(payload, ["ilink_user_id", "user_id", "openid", "owner_id", "ownerId"]);
+		if (ownerId !== undefined) session.ownerId = ownerId;
 		return { status: "confirmed", session };
 	}
 	const status = typeof payload.status === "string" && payload.status !== "" ? payload.status : "waiting";
 	return { status };
+}
+
+/** The first of these keys that holds a non-empty string. */
+function firstString(payload: Record<string, unknown>, keys: readonly string[]): string | undefined {
+	for (const key of keys) {
+		const value = payload[key];
+		if (typeof value === "string" && value !== "") return value;
+	}
+	return undefined;
 }
 
 /** Parses a persisted session, rejecting anything that cannot actually be used. */
