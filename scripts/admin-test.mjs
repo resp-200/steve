@@ -385,6 +385,47 @@ try {
 	check("恢复网关配置成功", gatewayRestored.status === 200 && gatewayRestored.body.restartRequired === true);
 
 	/* ---------------------------------------------------------------- */
+	/* C1. 微信 ClawBot 网关                                             */
+	/* ---------------------------------------------------------------- */
+	// 没有登录文件时是「未登录」，并且不允许登录态冒充。
+	const wechatFile = join(steveHome, "wechat.json");
+	const wechatInitial = await request("GET", "/admin/api/gateways/wechat");
+	check("微信网关未登录时状态为未登录", wechatInitial.status === 200 && wechatInitial.body.status.enabled === false && wechatInitial.body.status.willAnswer === false);
+	check("微信网关在网关列表里可见", Array.isArray(gateways.body.available) && gateways.body.available.includes("wechat"));
+	check("微信网关不回传 token", !JSON.stringify(wechatInitial.body).includes("botToken"));
+
+	// 一个没有 owner 的登录：能连上，但谁都不答——这正是控制台要说明的那种状态。
+	writeFileSync(
+		wechatFile,
+		JSON.stringify({ botToken: "test-bot-token", loginTime: "2026-11-27T00:00:00.000Z" }),
+		{ mode: 0o600 },
+	);
+	const wechatOwnerless = await request("GET", "/admin/api/gateways");
+	check("有登录但没有 owner 时状态是「登录了但不答」", wechatOwnerless.body.wechat.enabled === true && wechatOwnerless.body.wechat.willAnswer === false);
+	check("没有 owner 时给出解释", typeof wechatOwnerless.body.wechat.note === "string" && wechatOwnerless.body.wechat.note.length > 0);
+
+	// 带上扫码人身份：这是真正的可用状态。
+	writeFileSync(
+		wechatFile,
+		JSON.stringify({ botToken: "test-bot-token", ownerId: "wxid_owner", botId: "bot-1", loginTime: "2026-11-27T00:00:00.000Z" }),
+		{ mode: 0o600 },
+	);
+	const wechatReady = await request("GET", "/admin/api/gateways/wechat");
+	check("有 owner 时微信网关回答该号", wechatReady.body.status.enabled === true && wechatReady.body.status.willAnswer === true);
+	check("微信网关显示扫码的号与机器人 ID", wechatReady.body.status.ownerId === "wxid_owner" && wechatReady.body.status.botId === "bot-1");
+	check("微信网关显示登录文件路径", String(wechatReady.body.status.sessionFile).endsWith("wechat.json"));
+	check("可用状态下不再提示拒绝", wechatReady.body.status.note === undefined);
+
+	// 退出登录：文件被删，状态回到未登录；再次执行也不报错（幂等）。
+	const wechatLogout = await request("POST", "/admin/api/gateways/wechat/logout", { body: {} });
+	check("微信退出登录成功并要求重启", wechatLogout.status === 200 && wechatLogout.body.restartRequired === true);
+	check("退出登录后文件消失", !existsSync(wechatFile));
+	const wechatAfterLogout = await request("GET", "/admin/api/gateways/wechat");
+	check("退出登录后状态回到未登录", wechatAfterLogout.body.status.enabled === false);
+	const wechatLogoutAgain = await request("POST", "/admin/api/gateways/wechat/logout", { body: {} });
+	check("重复退出登录不报错", wechatLogoutAgain.status === 200);
+
+	/* ---------------------------------------------------------------- */
 	/* C2. 联网搜索                                                      */
 	/* ---------------------------------------------------------------- */
 	const searchInitial = await request("GET", "/admin/api/search");

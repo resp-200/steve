@@ -396,6 +396,8 @@ textarea.mono, input.mono, select.mono { font-family: var(--mono); font-size: 12
 .modal-foot { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .modal-foot .muted { flex: 1; }
 .picker-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 140px; max-height: 46vh; }
+.wechat-qr { display: flex; align-items: center; justify-content: center; min-height: 232px; background: #ffffff; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.wechat-qr img { width: 220px; height: 220px; image-rendering: pixelated; }
 .picker-row { display: grid; grid-template-columns: auto minmax(0, 1.5fr) minmax(0, 1fr); align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; font-weight: 400; }
 .picker-row:hover { background: var(--bg-hover); }
 .picker-row.selected { border-color: var(--primary); background: var(--primary-soft); }
@@ -755,6 +757,22 @@ pre.code {
             </div>
           </form>
         </div>
+        <div class="card card-pad mt">
+          <div class="card-head">
+            <div>
+              <div class="card-title">微信 ClawBot <span id="wechatStatus"></span></div>
+              <div class="card-sub">用手机微信扫码登录，登录记录写在 <span class="mono" id="wechatFile">~/.steve/wechat.json</span>；保存后需重启服务生效。默认只有扫码的那个号能让它做事。</div>
+            </div>
+          </div>
+          <div class="kv-list" id="wechatDetails">
+            <div class="loading">加载中…</div>
+          </div>
+          <div class="form-actions">
+            <button type="button" class="btn primary" id="wechatLoginBtn">扫码登录</button>
+            <button type="button" class="btn secondary" id="wechatLogoutBtn">退出登录</button>
+            <span class="muted small" id="wechatHint">登录用的是 ClawBot 官方二维码；扫码后本机保存 token。</span>
+          </div>
+        </div>
         <div class="planned-grid">
           <div class="planned">
             <h3>💬 企业微信</h3>
@@ -1055,6 +1073,25 @@ pre.code {
         <span class="muted small" id="modelPickerCount">已选 0 个</span>
         <button type="button" class="btn ghost" id="modelPickerCancel">取消</button>
         <button type="button" class="btn primary" id="modelPickerConfirm">确认</button>
+      </div>
+    </div>
+  </div>
+  <div class="modal-backdrop" id="wechatLogin" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="wechatLoginTitle">
+      <div class="modal-head">
+        <div class="modal-title" id="wechatLoginTitle">微信扫码登录</div>
+        <button type="button" class="icon-btn" id="wechatLoginClose" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small" id="wechatLoginNote">用手机微信扫描下面的二维码，并在手机上确认登录。</p>
+        <div class="wechat-qr" id="wechatQr">
+          <div class="loading" id="wechatQrLoading">正在获取二维码…</div>
+          <img id="wechatQrImage" alt="微信登录二维码" hidden>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted small" id="wechatLoginStatus">等待扫码…</span>
+        <button type="button" class="btn ghost" id="wechatLoginCancel">取消</button>
       </div>
     </div>
   </div>
@@ -1981,6 +2018,97 @@ pre.code {
     }
     var apiBaseInput = byId("gw-apiBase");
     if (apiBaseInput) apiBaseInput.value = feishu.apiBase || "";
+    renderWechat(data.wechat || {});
+  }
+
+  function renderWechat(wechat) {
+    var statusElement = byId("wechatStatus");
+    if (statusElement) {
+      if (wechat.willAnswer === true) statusElement.innerHTML = badge("已登录", "ok");
+      else if (wechat.enabled === true) statusElement.innerHTML = badge("登录了但谁都不答", "warn");
+      else statusElement.innerHTML = badge("未登录", "muted");
+    }
+    var fileElement = byId("wechatFile");
+    if (fileElement && wechat.sessionFile) fileElement.textContent = wechat.sessionFile;
+    var details = byId("wechatDetails");
+    if (details) {
+      var rows = "";
+      rows += kvRow("登录状态", wechat.enabled === true ? badge("已登录", "ok") : badge("未登录", "muted"));
+      rows += kvRow("本进程是否启用", wechat.loginConfigured === true ? badge("启用", "ok") : badge("未启用", "warn"));
+      rows += kvRow("扫码的号", '<span class="mono">' + escapeHtml(display(wechat.ownerId)) + "</span>");
+      rows += kvRow("机器人 ID", '<span class="mono">' + escapeHtml(display(wechat.botId)) + "</span>");
+      rows += kvRow("服务地址", '<span class="mono">' + escapeHtml(display(wechat.baseUrl)) + "</span>");
+      rows += kvRow("登录时间", escapeHtml(display(wechat.loginTime)));
+      var allowed = Array.isArray(wechat.allowList) ? wechat.allowList : [];
+      rows += kvRow("额外的白名单", allowed.length > 0 ? '<span class="mono">' + escapeHtml(allowed.join(", ")) + "</span>" : badge("无", "muted"));
+      if (wechat.note) rows += kvRow("提示", '<span class="small">' + escapeHtml(String(wechat.note)) + "</span>");
+      details.innerHTML = rows;
+    }
+    var loginBtn = byId("wechatLoginBtn");
+    if (loginBtn) loginBtn.disabled = wechat.enabled === true;
+    var logoutBtn = byId("wechatLogoutBtn");
+    if (logoutBtn) logoutBtn.disabled = wechat.enabled !== true;
+  }
+
+  var wechatLoginAbort = null;
+
+  function openWechatLogin() {
+    var backdrop = byId("wechatLogin");
+    if (!backdrop) return;
+    backdrop.hidden = false;
+    var image = byId("wechatQrImage");
+    var loading = byId("wechatQrLoading");
+    var status = byId("wechatLoginStatus");
+    if (image) { image.hidden = true; image.removeAttribute("src"); }
+    if (loading) loading.hidden = false;
+    if (status) status.textContent = "正在向微信申请二维码…";
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    wechatLoginAbort = controller;
+    var headers = { "Content-Type": "application/json" };
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+    var init = { method: "POST", headers: headers };
+    if (controller) init.signal = controller.signal;
+    fetch("/admin/api/gateways/wechat/login", init).then(function (response) {
+      return response.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (error) { data = null; }
+        if (!response.ok) throw new Error((data && (data.error || data.message)) || ("HTTP " + response.status));
+        return data;
+      });
+    }).then(function () {
+      closeWechatLogin();
+      toast("微信登录成功，重启服务后生效", "success");
+      showRestartBanner();
+      return loadGateways();
+    }).catch(function (error) {
+      if (controller && controller.signal.aborted) return;
+      closeWechatLogin();
+      toast("微信登录失败：" + (error && error.message ? error.message : String(error)), "error");
+    });
+  }
+
+  function closeWechatLogin() {
+    if (wechatLoginAbort) {
+      try { wechatLoginAbort.abort(); } catch (error) { /* ignore */ }
+      wechatLoginAbort = null;
+    }
+    var backdrop = byId("wechatLogin");
+    if (backdrop) backdrop.hidden = true;
+  }
+
+  function logoutWechat() {
+    if (!window.confirm("确定退出微信登录吗？退出后微信消息将不再被处理，需要重新扫码。")) return;
+    var button = byId("wechatLogoutBtn");
+    setBusy(button, true, "退出中…");
+    api("/admin/api/gateways/wechat/logout", { method: "POST" }).then(function () {
+      setBusy(button, false);
+      toast("已退出微信登录，重启服务后生效", "success");
+      showRestartBanner();
+      return loadGateways();
+    }).catch(function (error) {
+      setBusy(button, false);
+      fail(error);
+    });
   }
 
   function saveGateway() {
@@ -2670,6 +2798,18 @@ pre.code {
     });
     var gatewayClearBtn = byId("gatewayClearBtn");
     if (gatewayClearBtn) gatewayClearBtn.addEventListener("click", clearGateway);
+    var wechatLoginBtn = byId("wechatLoginBtn");
+    if (wechatLoginBtn) wechatLoginBtn.addEventListener("click", openWechatLogin);
+    var wechatLogoutBtn = byId("wechatLogoutBtn");
+    if (wechatLogoutBtn) wechatLogoutBtn.addEventListener("click", logoutWechat);
+    var wechatLoginClose = byId("wechatLoginClose");
+    if (wechatLoginClose) wechatLoginClose.addEventListener("click", closeWechatLogin);
+    var wechatLoginCancel = byId("wechatLoginCancel");
+    if (wechatLoginCancel) wechatLoginCancel.addEventListener("click", closeWechatLogin);
+    var wechatLoginBackdrop = byId("wechatLogin");
+    if (wechatLoginBackdrop) wechatLoginBackdrop.addEventListener("click", function (event) {
+      if (event.target === wechatLoginBackdrop) closeWechatLogin();
+    });
 
     var searchForm = byId("searchForm");
     if (searchForm) searchForm.addEventListener("submit", function (event) {

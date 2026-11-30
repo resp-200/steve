@@ -95,8 +95,10 @@ steve-serve --port 8892 --token <你的-token>
 
 ### 3. 网关
 
-目前只有**飞书机器人**，其它（企业微信 / QQ）是灰掉的「规划中」占位，架子已经按
+目前有两个可用的网关：**飞书机器人**和**微信 ClawBot**；企业微信 / QQ 是灰掉的「规划中」占位，架子已经按
 `available / planned` 返回，后续新增网关不需要改页面结构。
+
+**飞书机器人**
 
 - 展示飞书是否已配置、App ID 掩码、secret / verification token / encrypt key 是否已
   设置、API Base，以及**事件接收方式**（长连接 / HTTP 回调）与长连接实时状态
@@ -106,6 +108,20 @@ steve-serve --port 8892 --token <你的-token>
 - 表单保存写入 `~/.steve/.env` 的 `FEISHU_*`，留空表示保持不变；「清空网关配置」会删掉
   全部 `FEISHU_*` 行（含 `FEISHU_MODE`）。
 - 建应用与事件订阅步骤见 [serve.md](./serve.md#飞书机器人)。保存后需重启。
+
+**微信 ClawBot**
+
+- 「扫码登录」按钮会在弹窗里显示 ClawBot 的二维码（微信官方接口返回的图片），手机扫完
+  确认后服务端把登录写进 `~/.steve/wechat.json`（权限 600），页面提示重启生效。和终端里
+  跑 `steve-wechat` 写的是同一个文件，两边可以任选。
+- 卡片展示：登录状态、「本进程是否启用」（`--no-wechat` 启动时这里是「未启用」）、扫码的
+  号、机器人 ID、服务地址、登录时间、`STEVE_WECHAT_ALLOW` 额外白名单，以及一句提示。
+- 三种状态一眼能分辨：**未登录** / **登录了但谁都不答**（登录文件里没有扫码人身份，
+  按 fail-closed 拒绝所有人，提示重新扫一次）/ **已登录**。
+- 「退出登录」删掉登录文件（幂等）。登录态**从不回传 token**，只回 `enabled`、
+  `ownerId`、`botId` 等展示字段。
+- 同一时刻只允许一次扫码登录：第二次请求返回 409，因为两次扫码会互相覆盖 token，而后台
+  的重启读的正好是这一个文件。详见 [serve.md](./serve.md#微信-clawbot)。
 
 ### 4. 联网搜索
 
@@ -173,8 +189,11 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | POST | `/admin/api/providers/save` | 新增 / 编辑 `{provider:{id?,name,baseUrl,apiKey?,defaultModel,models,reasoning,images?,headers?,hosts?,requestSessionHeader?}}`，响应带 `sentHeaders` 预览 |
 | POST | `/admin/api/providers/delete` | 删除 `{id}` |
 | POST | `/admin/api/providers/activate` | 激活 `{id}` |
-| GET | `/admin/api/gateways` | 网关状态 |
+| GET | `/admin/api/gateways` | 网关状态（`feishu` 与 `wechat`） |
 | POST | `/admin/api/gateways/save` | 保存 `{feishu:{appId?,appSecret?,verificationToken?,encryptKey?,apiBase?}}` 或 `{clear:true}` |
+| GET | `/admin/api/gateways/wechat` | 微信 ClawBot 登录状态 `{status:{enabled,loginConfigured,ownerId?,botId?,loginTime?,willAnswer,allowList,sessionFile,note?}}`（从不返回 token） |
+| POST | `/admin/api/gateways/wechat/login` | 发起扫码登录（阻塞到扫码完成或 120s 超时）→ `{ok,login:{ownerId,loginTime,restartRequired,willAnswer},status}`；已有一次登录在进行时返回 409 |
+| POST | `/admin/api/gateways/wechat/logout` | 删除 `~/.steve/wechat.json`（幂等）→ `{ok,restartRequired,status}` |
 | GET | `/admin/api/search` | 联网搜索：`{providers:[{id,label,keyless,envKey?,hasKey,signup?,blurb}],keyless,active,requested,pinned}` |
 | POST | `/admin/api/search/save` | 保存 `{tavily?,exa?,brave?,provider?}`（留空保持不变）或 `{clear:"<provider>"}` |
 | POST | `/admin/api/search/test` | 用某 provider 发一次真实查询 `{provider,query?,key?}` → `{ok,count,elapsedMs,sample}` |

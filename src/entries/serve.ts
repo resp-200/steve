@@ -51,6 +51,7 @@ import {
 	pollWechat,
 	readWechatSession,
 	WechatSessionExpired,
+	wechatSessionPath,
 } from "../features/wechat.js";
 import { parseAllowList, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat.js";
 import type { WorkspaceAccess } from "../types.js";
@@ -867,6 +868,29 @@ async function main(): Promise<void> {
 							}
 						: {}),
 				}),
+				wechatStatus: () => {
+					// Read the file, not the boot-time session: a login made from the
+					// console must show up as "logged in, restart pending" without a
+					// restart, and the boot session is exactly what is stale by then.
+					const current = readWechatSession();
+					const willAnswer = current !== undefined && (current.ownerId !== undefined || wechatAllowList.length > 0);
+					return {
+						enabled: current !== undefined,
+						loginConfigured: parsed.wechat && wechatSession !== undefined,
+						...(current?.ownerId !== undefined ? { ownerId: current.ownerId } : {}),
+						...(current?.botId !== undefined ? { botId: current.botId } : {}),
+						...(current?.baseUrl !== undefined ? { baseUrl: current.baseUrl } : {}),
+						...(current?.loginTime !== undefined ? { loginTime: current.loginTime } : {}),
+						willAnswer,
+						allowList: wechatAllowList,
+						sessionFile: wechatSessionPath(),
+						...(!parsed.wechat
+							? { note: "这一进程是用 --no-wechat 启动的，微信消息不会被处理。" }
+							: current !== undefined && !willAnswer
+								? { note: "登录记录里没有扫码人的身份，这台机器会拒绝所有微信消息；重新扫码登录一次即可。" }
+								: {}),
+					};
+				},
 			}),
 		);
 	}

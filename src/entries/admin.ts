@@ -37,6 +37,8 @@ import {
 } from "../features/admin-config.js";
 import { isLogLevel, type LeveledLogger } from "../features/logging.js";
 import { isSessionId } from "../features/session-store.js";
+import { clearWechatSession, createWechatClient, loginWechat, readWechatSession, wechatSessionPath } from "../features/wechat.js";
+import { parseAllowList } from "../model/wechat.js";
 import type { StreamLog } from "../features/stream-log.js";
 import { isValidTimezone, parseCron } from "../features/trigger-schedule.js";
 import type { RunWorker } from "../features/worker.js";
@@ -71,12 +73,34 @@ export interface AdminDeps {
 		fatal?: boolean;
 		lastError?: string;
 	};
+	/** Live WeChat ClawBot state: the saved login plus whether the poll is running. */
+	wechatStatus?: () => WechatStatus;
+}
+
+/** What the console shows for ClawBot. Secrets never leave the server. */
+export interface WechatStatus {
+	/** A login file exists and the channel is enabled. */
+	enabled: boolean;
+	/** The channel is turned on for this process (`--no-wechat` turns it off). */
+	loginConfigured: boolean;
+	ownerId?: string;
+	botId?: string;
+	baseUrl?: string;
+	loginTime?: string;
+	/** The owner may drive the agent. False when the file has no owner and no allow list. */
+	willAnswer: boolean;
+	allowList: readonly string[];
+	sessionFile: string;
+	/** Why the channel is refusing everyone, when it is. */
+	note?: string;
 }
 
 export const ADMIN_PAGE_PATHS = ["/admin", "/admin/"] as const;
 export const ADMIN_API = "/admin/api";
 export const WATCH_FILE = "watch.json";
 export const FEISHU_API_BASE_DEFAULT = "https://open.feishu.cn";
+/** How long a console-driven QR login waits for a scan before giving up. */
+export const WECHAT_LOGIN_TIMEOUT_MS = 120_000;
 
 /** Raw configuration files the console may display (all inside `~/.steve`). */
 const RAW_FILE_NAMES = [".env", "admin.json", "watch.json", "mcp.json"] as const;
@@ -245,6 +269,29 @@ function applyEnvUpdates(updates: Record<string, string | undefined>): void {
 	}
 }
 
+/** The ClawBot view when the server entry wired nothing (tests, standalone admin). */
+function defaultWechatStatus(): WechatStatus {
+	const session = readWechatSession();
+	const allowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
+	const willAnswer = session !== undefined && (session.ownerId !== undefined || allowList.length > 0);
+	return {
+		enabled: session !== undefined,
+		loginConfigured: session !== undefined,
+		...(session?.ownerId !== undefined ? { ownerId: session.ownerId } : {}),
+		...(session?.botId !== undefined ? { botId: session.botId } : {}),
+		...(session?.baseUrl !== undefined ? { baseUrl: session.baseUrl } : {}),
+		...(session?.loginTime !== undefined ? { loginTime: session.loginTime } : {}),
+		willAnswer,
+		allowList,
+		sessionFile: wechatSessionPath(),
+		...(session !== undefined && !willAnswer
+			? {
+					note: "登录记录里没有扫码人的身份，这台机器会拒绝所有微信消息；重新扫码登录一次即可。",
+				}
+			: {}),
+	};
+}
+
 function feishuState(): { mode: "ws" | "http"; configured: boolean; appId: string; appSecret: string; verificationToken: string; encryptKey: string; apiBase: string } {
 	const mode = feishuMode();
 	const appId = process.env.FEISHU_APP_ID?.trim() ?? "";
@@ -325,6 +372,9 @@ function extractModels(payload: unknown): ModelCandidate[] {
 
 export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 	const { cwd, logger } = deps;
+	// One QR login at a time: a second scan would overwrite the first token, and the
+	// poll loop that starts on the next boot reads exactly one file.
+	let wechatLoginBusy = false;
 
 	const readConfig = (): Promise<AdminConfig> => readAdminConfig((message) => logger.warn(message));
 
@@ -662,7 +712,8 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 							...(live.lastError !== undefined ? { lastError: live.lastError } : {}),
 						},
 					},
-					available: ["feishu"],
+					wechat: deps.wechatStatus?.() ?? defaultWechatStatus(),
+					available: ["feishu", "wechat"],
 					planned: ["wecom", "qq"],
 				});
 			},
@@ -735,6 +786,67 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				applyEnvUpdates(updates);
 				logger.info(`[admin] updated Feishu gateway settings in ~/.steve/.env`);
 				exchange.json(200, { ok: true, restartRequired: true });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/login`,
+			handle: async (exchange) => {
+				// The QR is handed to the page as a string, not rendered here: the console
+				// draws it in the browser, so the terminal encoder stays out of this path.
+				// The login is one-shot — two tabs scanning at once would each overwrite
+				// the other's token — so the second caller is refused rather than queued.
+				if (wechatLoginBusy) {
+					fail(exchange, 409, "已经有一次扫码登录在进行，等它结束再试");
+					return;
+				}
+				wechatLoginBusy = true;
+				try {
+					const session = await loginWechat({
+						onQrCode: () => undefined,
+						timeoutMs: WECHAT_LOGIN_TIMEOUT_MS,
+					});
+					const allowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
+					logger.info(`[admin] WeChat login saved to ${wechatSessionPath()} (owner ${session.ownerId ?? "unknown"})`);
+					exchange.json(200, {
+						ok: true,
+						login: {
+							ownerId: session.ownerId ?? "",
+							loginTime: session.loginTime,
+							// A saved login only takes effect on the next start: the poll loop
+							// was built from the session read at boot, and swapping it live
+							// would leave two loops competing for the same cursor.
+							restartRequired: true,
+							willAnswer: session.ownerId !== undefined || allowList.length > 0,
+						},
+						status: deps.wechatStatus?.() ?? defaultWechatStatus(),
+					});
+				} catch (error) {
+					fail(exchange, 502, `扫码登录失败：${describe(error)}`);
+				} finally {
+					wechatLoginBusy = false;
+				}
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/logout`,
+			handle: (exchange) => {
+				try {
+					clearWechatSession();
+				} catch (error) {
+					fail(exchange, 500, `删除登录文件失败：${describe(error)}`);
+					return;
+				}
+				logger.info(`[admin] WeChat login cleared (${wechatSessionPath()})`);
+				exchange.json(200, { ok: true, restartRequired: true, status: deps.wechatStatus?.() ?? defaultWechatStatus() });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/gateways/wechat`,
+			handle: (exchange) => {
+				exchange.json(200, { ok: true, status: deps.wechatStatus?.() ?? defaultWechatStatus() });
 			},
 		},
 		{
