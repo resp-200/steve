@@ -319,7 +319,9 @@ try {
 	});
 	const firstE = await workerE.submit(idE, { text: "first" });
 	await waitFor(async () => created === 1, 5_000, "first agent");
-	const secondE = await workerE.submit(idE, { text: "second" });
+	// E is about the concurrency modes themselves, so it opts out of steering
+	// explicitly: the default now folds a follow-up into the run in flight.
+	const secondE = await workerE.submit(idE, { text: "second", onBusy: "new" });
 	check("serial 下第二个 run 被标记 superseded", secondE.accepted === true && secondE.reason === "superseded", secondE.reason ?? "");
 	await workerE.drain();
 	const eventsE = await readEvents(idE);
@@ -358,7 +360,7 @@ try {
 	});
 	const firstF = await workerF.submit(idF, { text: "first" });
 	await waitFor(async () => created === 1, 5_000, "queued first agent");
-	const secondF = await workerF.submit(idF, { text: "second" });
+	const secondF = await workerF.submit(idF, { text: "second", onBusy: "new" });
 	check("queue 下第二个 run 被排队", secondF.accepted === true && secondF.reason === "queued", secondF.reason ?? "");
 	releaseFirst?.();
 	await workerF.drain();
@@ -475,6 +477,139 @@ try {
 
 	const invalid = await workerA.submit("../../etc/passwd", { text: "nope" });
 	check("非法 stream id 被拒绝", invalid.accepted === false && invalid.reason === "invalid stream id", invalid.reason ?? "");
+
+	/* ----------------------------- H. steering ------------------------------ */
+
+	// A person who adds a detail to the question they just asked is not asking a
+	// second question: the message joins the run in flight, the same agent sees it
+	// before its next model call, and no second run starts.
+	const idS = streamId("steer");
+	let steerAgent;
+	let steeredMessages = [];
+	const workerS = workerFor({
+		createAgent: () => {
+			const state = [];
+			steerAgent = {
+				hold: true,
+				messages: () => state,
+				setMessages: (next) => {
+					state.length = 0;
+					state.push(...next);
+				},
+				steeredMessages,
+				steer: (message) => steeredMessages.push(message),
+				// The first prompt parks so the test can steer into a live run; every
+				// prompt after it (the drain of the steered message) returns at once.
+				proceed: () =>
+					steerAgent.hold === true
+						? new Promise((resolve) => {
+								steerAgent.hold = false;
+								steerAgent.release = resolve;
+							})
+						: Promise.resolve(),
+				subscribe: () => () => {},
+				abort: () => {},
+			};
+			return steerAgent;
+		},
+	});
+	steerAgent = undefined;
+	const firstS = await workerS.submit(idS, { text: "帮我看下这个项目" });
+	await waitFor(() => steerAgent?.release !== undefined, 5_000, "first run to start");
+	const midS = await workerS.submit(idS, { text: "补充：只看测试脚本", onBusy: "steer" });
+	check("运行中再发一条消息：不新建 run，折进当前 run", midS.accepted === true && midS.steered === true && midS.runId === firstS.runId, `${midS.reason ?? ""}/${midS.runId === firstS.runId}`);
+	check("插话消息交给了正在跑的 agent（原生 steer 队列）", steeredMessages.length === 1 && steeredMessages[0]?.content?.[0]?.text === "补充：只看测试脚本", `${steeredMessages.length}`);
+	steerAgent.release();
+	await workerS.drain();
+	const eventsS = await readEvents(idS);
+	const startsS = eventsS.filter((event) => event.type === "run.started");
+	check("插话没有产生第二个 run.started", startsS.length === 1, `${startsS.length}`);
+	const usersS = eventsS.filter((event) => event.type === "user.message");
+	check("两条输入都留在流里（插话不丢）", usersS.length === 2, `${usersS.length}`);
+	check("插话消息记录了它折进哪个 run", usersS[1]?.steerOf === firstS.runId, `${usersS[1]?.steerOf}`);
+	check("插话没有取消原来的 run", !eventsS.some((event) => event.type === "run.cancel_requested"));
+	check("原来的 run 正常收尾", eventsS.some((event) => event.type === "run.settled" && event.runId === firstS.runId));
+
+	// `onBusy: "new"` is the escape hatch: an explicit new task still queues.
+	const idS2 = streamId("steer-new");
+	let holderAgent;
+	const workerS2 = workerFor({
+		createAgent: () => {
+			const state = [];
+			holderAgent = {
+				hold: true,
+				messages: () => state,
+				setMessages: (next) => {
+					state.length = 0;
+					state.push(...next);
+				},
+				steer: () => {},
+				proceed: () =>
+					holderAgent.hold === true
+						? new Promise((resolve) => {
+								holderAgent.hold = false;
+								holderAgent.release = resolve;
+							})
+						: Promise.resolve(),
+				subscribe: () => () => {},
+				abort: () => holderAgent.release?.(),
+			};
+			return holderAgent;
+		},
+	});
+	const firstS2 = await workerS2.submit(idS2, { text: "先干这个" });
+	await waitFor(() => holderAgent?.release !== undefined, 5_000, "holder run to start");
+	const heldAgent2 = holderAgent;
+	const secondS2 = await workerS2.submit(idS2, { text: "另外再干那个", onBusy: "new" });
+	check("onBusy=new 时插话变成独立 run", secondS2.steered !== true && secondS2.runId !== firstS2.runId, secondS2.reason ?? "");
+	check("onBusy=new 的 run 走原有排队语义", secondS2.reason === "superseded" || secondS2.reason === "queued", secondS2.reason ?? "");
+	heldAgent2.release?.();
+	// The superseded run frees the slot, so the second one builds its own agent.
+	await waitFor(() => holderAgent !== heldAgent2 && holderAgent.release !== undefined, 5_000, "second holder run to start");
+	holderAgent.release?.();
+	await workerS2.drain();
+
+	// The default is steering: a front end that says nothing about the busy case
+	// gets the answer it is waiting for, not a cancelled one and a second reply.
+	const idS3 = streamId("steer-default");
+	let defaultAgentRef;
+	const workerS3 = workerFor({
+		createAgent: () => {
+			const state = [];
+			defaultAgentRef = {
+				messages: () => state,
+				setMessages: (next) => {
+					state.length = 0;
+					state.push(...next);
+				},
+				steered: [],
+				steer(message) {
+					this.steered.push(message);
+				},
+				proceed: () =>
+					defaultAgentRef.released === true
+						? Promise.resolve()
+						: new Promise((resolve) => {
+								defaultAgentRef.release = () => {
+									defaultAgentRef.released = true;
+									resolve();
+								};
+							}),
+				subscribe: () => () => {},
+				abort: () => {},
+			};
+			return defaultAgentRef;
+		},
+	});
+	const firstS3 = await workerS3.submit(idS3, { text: "第一个问题" });
+	await waitFor(() => defaultAgentRef?.release !== undefined, 5_000, "default-steer run to start");
+	const midS3 = await workerS3.submit(idS3, { text: "补充一句" });
+	check("默认 onBusy 就是 steer（前端不声明也不会拆成两个 run）", midS3.steered === true && midS3.runId === firstS3.runId, midS3.reason ?? "");
+	defaultAgentRef.release();
+	await workerS3.drain();
+	const eventsS3 = await readEvents(idS3);
+	check("默认 steer 下同样只有一个 run.started", eventsS3.filter((event) => event.type === "run.started").length === 1);
+	check("默认 steer 下流里有两条 user.message", eventsS3.filter((event) => event.type === "user.message").length === 2);
 } catch (error) {
 	process.stderr.write(`  ✗ 测试崩溃：${error?.stack ?? error}\n`);
 	checks.push({ name: "测试崩溃", passed: false });

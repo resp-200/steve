@@ -219,7 +219,20 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 - **删除**：立即从可用列表里消失；正在跑的那一轮不受影响。
 - 细节（渐进式披露的三层、热部署怎么监听、`/skills` 指令）见 [docs/skills.md](../docs/skills.md)。
 
-### 9. 系统
+### 9. 执行轨迹
+
+> 这是**复盘**用的页面，不是监控大盘：读的是会话日志本身，不额外采集。
+
+- **怎么打开**：手输会话 id（`POST /streams` 返回的那个、日志里看到的那个），或者从下拉里挑一个
+  **当前绑定过的飞书对话 / 微信用户**——它替你算出对应的 streamId，不用人肉哈希。
+- **能看到什么**：一条请求一块，块里每次运行一块，运行里每一轮一段，轮里每次工具调用一个可展开的
+  条目，分「参数 / 结果 / 详情」三段。每层都带耗时，失败的调用标红并写明原因。
+- **补的话在哪**：干活时补的那句会并进它折进去的那次请求，正文里追加一行，不会显示成第二个任务。
+- **密钥**：参数默认是遮着的（`apiKey` / `token` / `secret` / `password` / `authorization` / `cookie`
+  这类键的值换成 `***`）。要读原文就勾「显示原文」，页面会带 `reveal=1` 重新请求一次。
+- 细节（四层形状、因果边约定、为什么耗时是算出来的）见 [docs/traces.md](../docs/traces.md)。
+
+### 10. 系统
 
 - 版本 / Node / PID / 工作目录 / streams 目录。
 - **日志**：级别 `debug|info|warn|error` 与**日志目录**（只接受文件夹路径，留空用默认的
@@ -280,6 +293,7 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | GET | `/admin/api/skills` | `{ok,dir,skills:[{name,description,dir,bodyBytes,files,problem?}],problems}` |
 | GET | `/admin/api/skills/body?name=<名字>` | `{ok,name,description,body,files}`：正文与附件清单；找不到返回 404 `{ok:false,error}` |
 | POST | `/admin/api/skills/save` | `{action:"save",name,description,body}` 或 `{action:"delete",name}` → `{ok,restartRequired:false,dir,skills,problems}`；**立即生效**，名字非法 / 缺描述 / 缺正文返回 400 |
+| GET | `/admin/api/traces?streamId=<id>&from=<seq>&reveal=0\|1` | 一条请求的完整链路 `{ok,streamId,requests,runs…,summary,summaryLine,masked,events}`；不带 `streamId` 时返回 `{ok,streams,channels}` 供页面挑会话；**默认脱敏**，`reveal=1` 才给参数原文；非法 id 400、会话不存在 404 |
 | POST | `/admin/api/system/save` | `{logLevel?,logDir?,persona?}`；`persona` 传空串即清除 |
 | GET | `/admin/api/files?path=...&reveal=0\|1` | 读取白名单配置文件 |
 | POST | `/admin/api/system/restart` | 重启：回 202 `{ok,restarting}`，随后由看管进程或 `steve-reload` 拉起新进程 |

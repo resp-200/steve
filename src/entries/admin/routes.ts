@@ -37,6 +37,7 @@ import {
 } from "../../features/config/load.js";
 import { isLogLevel, type LeveledLogger } from "../../features/logging.js";
 import { isSessionId } from "../../features/session/session-store.js";
+import { buildTrace, describeTrace, redactSecrets } from "../../features/session/trace.js";
 import {
 	clearWechatSession,
 	createWechatClient,
@@ -153,6 +154,19 @@ export interface AdminDeps {
 	wechatStatus?: () => WechatStatus;
 	/** Where the ClawBot login endpoints live; tests point this at a fake server. */
 	wechatBaseUrl?: string;
+	/**
+	 * Resolves the stream a chat is bound to, so the trace page can be opened
+	 * from "this Feishu conversation" without anyone knowing a hash.
+	 *
+	 * Absent on entry points that have no chats (the CLI), in which case the page
+	 * only offers the manual stream id.
+	 */
+	channels?: () => { channel: "feishu" | "wechat"; key: string; label: string; streamId: string; at: number }[];
+	/**
+	 * Turns a tool name into the presentation the console shows for it. The live
+	 * tool registry knows this; without it a trace shows names and arguments.
+	 */
+	toolDisplay?: { kindFor?(toolName: string): string | undefined; titleFor?(toolName: string, args: unknown): string | undefined };
 }
 
 /** What the console shows for ClawBot. Secrets never leave the server. */
@@ -1417,6 +1431,71 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					path: matchedPath,
 					content: reveal ? text(content, 512 * 1024) : maskFileContent(matched, text(content, 512 * 1024)),
 					masked: !reveal,
+				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/traces`,
+			handle: async (exchange) => {
+				// Who the frame belongs to is the only thing that varies, so the page
+				// asks for a stream id; the frames of every remaining stream are
+				// announced separately, which is what makes the picker work.
+				const requested = (exchange.request.query.get("streamId") ?? "").trim();
+				if (requested === "") {
+					exchange.json(200, {
+						ok: true,
+						streams: await deps.log.listStreams(),
+						channels: deps.channels?.() ?? [],
+					});
+					return;
+				}
+				if (!isSessionId(requested) && !/^[A-Za-z0-9_-]{1,128}$/.test(requested)) {
+					fail(exchange, 400, "streamId 只能由字母、数字、下划线和短横线组成");
+					return;
+				}
+				const raw = await deps.log.read(requested);
+				if (raw.length === 0) {
+					fail(exchange, 404, `没有叫 ${requested} 的会话`);
+					return;
+				}
+				const reveal = exchange.request.query.get("reveal") === "1" || exchange.request.query.get("reveal") === "true";
+				const fromSeq = Number(exchange.request.query.get("from") ?? "1");
+				const start = Number.isFinite(fromSeq) && fromSeq >= 1 ? Math.floor(fromSeq) : 1;
+				const slice = raw.filter((event) => event.seq >= start);
+				const trace = buildTrace(slice);
+				// Redaction happens here, not in the builder: the builder reports what
+				// happened, and who is allowed to read it is a decision the front end
+				// (this route) makes. `reveal=1` is the explicit opt-in.
+				if (!reveal) {
+					for (const run of [...trace.requests.flatMap((item) => item.runs), ...trace.background]) {
+						for (const turn of run.turns) {
+							for (const call of turn.tools) {
+								if (call.args !== undefined) call.args = redactSecrets(call.args);
+								if (call.details !== undefined) call.details = redactSecrets(call.details);
+							}
+						}
+					}
+				}
+				const hooks = deps.toolDisplay;
+				if (hooks !== undefined) {
+					for (const run of [...trace.requests.flatMap((item) => item.runs), ...trace.background]) {
+						for (const turn of run.turns) {
+							for (const call of turn.tools) {
+								const kind = hooks.kindFor?.(call.name);
+								const title = hooks.titleFor?.(call.name, call.args);
+								if (kind !== undefined) call.kind = kind;
+								if (title !== undefined) call.title = title;
+							}
+						}
+					}
+				}
+				exchange.json(200, {
+					ok: true,
+					...trace,
+					masked: !reveal,
+					events: raw.length,
+					summaryLine: describeTrace(trace),
 				});
 			},
 		},
