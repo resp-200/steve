@@ -70,6 +70,7 @@
 		"permission:test": "node scripts/permission-test.mjs",
 		"feishu:test": "node scripts/feishu-test.mjs",
 		"admin:test": "node scripts/admin-test.mjs",
+		"admin:ui-test": "node scripts/admin-ui-test.mjs",
 		"projections:test": "node scripts/projection-test.mjs",
 		"environments:test": "node scripts/environment-test.mjs",
 		"workers:test": "node scripts/worker-test.mjs",

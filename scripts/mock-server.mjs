@@ -148,6 +148,12 @@ const anthropicToolCall = (toolName, input) =>
  * can be exercised offline: "read <abs path>", "write <abs path>", "run ...".
  */
 function planToolCall(text) {
+	// Lets the web-search settings hot-reload be exercised end to end (see
+	// scripts/admin-ui-test.mjs): the prompt must reach `web_search`, whose
+	// provider is what the console just changed.
+	if (/\bweb-search\b|\u8054\u7f51\u641c\u7d22|\u641c\u4e00\u4e0b/i.test(text)) {
+		return { name: "web_search", input: { query: "steve web search", maxResults: 3 } };
+	}
 	// Skills are opened by name, not by path: "打开技能 <name>" makes the mock call
 	// the `skill` tool so the two-step disclosure can be exercised offline. Checked
 	// first because the name is also what the description matches on.

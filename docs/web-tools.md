@@ -32,6 +32,14 @@
 
 provider 是表驱动：`SEARCH_PROVIDERS` 里加一个 `search()` 就是接入一家，核心不认识任何厂商的字段。`web_search` 的工具描述会写明当前数据源（`via DuckDuckGo` 等），模型据此知道自己拿到的是什么来源。
 
+**改配置立刻生效，不用重启。** `~/.steve/.env` 是唯一事实来源：控制台「联网搜索」保存的就是它，手工改的也是它。插件不缓存启动时的 provider，而是每次调用重新解析（`freshEnv()`：真实环境变量优先、其次读文件），所以保存 key 后的下一条消息就会走新数据源。这一条曾经是 bug：后台常驻进程从不把 `~/.steve/.env` 读进自己的 `process.env`，于是「盘上有 key」被两边都读成「没配置」——控制台显示未配置、查询回落到 DuckDuckGo。现在 provider 解析时会把读它的那份环境一起带上（`provider.search(..., env)`），盘上的 key 不会再和进程环境各说各话。
+
+由此带来的三条行为：
+
+- **保存即生效**：控制台保存 key → 下一条消息的 `web_search` 换源，进程不重启（`npm run web:test` 与 `npm run admin:ui-test` 都断言了这一点，后者是在真浏览器里点表单）。
+- **点了名就是绑定**：`WEB_SEARCH_PROVIDER=none` 在启动时就不注册 `web_search`，之后也不会因为存了 key 自己冒出来；点名了某家却把 key 清掉，查询直接报错说明原因，不会静默退回无 key 源。
+- **控制台看到的就是能用的**：控制台视图同样基于 `freshEnv()`，不会再出现「显示未配置、其实盘上有 key」。
+
 **抓取的边界**（都有断言覆盖，见 `npm run web:test`）：
 
 - **只抓 http(s)**，URL 内嵌凭据直接拒绝。

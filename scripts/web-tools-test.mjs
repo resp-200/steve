@@ -357,6 +357,86 @@ async function pluginChecks() {
 	check("交出去的就是控制台要的形状", typeof surface?.view === "function" && typeof surface?.probe === "function");
 }
 
+
+/* ------------- D. settings apply without restarting the process --------- */
+
+/**
+ * The reported bug: a Tavily key sat in `~/.steve/.env`, and both the console and
+ * the tool answered "not configured" — because the serve process never loads that
+ * file into its own `process.env`. These checks pin the contract: the file is the
+ * source of truth, the tool re-resolves per call, and the key travels with the
+ * provider that found it.
+ */
+async function hotConfigChecks() {
+	const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { webTools } = await import("../dist/extensions/builtin/web-tools.js");
+
+	const home = await mkdtemp(join(tmpdir(), "steve-web-config-"));
+	const savedHome = process.env.STEVE_HOME;
+	const savedEnv = {};
+	for (const key of ["WEB_SEARCH_PROVIDER", "TAVILY_API_KEY", "EXA_API_KEY", "BRAVE_API_KEY"]) {
+		savedEnv[key] = process.env[key];
+		delete process.env[key];
+	}
+	process.env.STEVE_HOME = home;
+	const realFetch = globalThis.fetch;
+	const calls = [];
+	globalThis.fetch = async (url, init) => {
+		calls.push({ url: String(url), init });
+		return new Response(JSON.stringify({ results: [], answer: null }), { status: 200, headers: { "content-type": "application/json" } });
+	};
+	const boot = () => {
+		const tools = [];
+		const surfaces = new Map();
+		const admin = { provide: (id, surface) => surfaces.set(id, surface), get: (id) => surfaces.get(id) };
+		webTools({ ctx: { log: () => {}, admin }, registerTool: (tool) => tools.push(tool) });
+		return { tools, surface: surfaces.get("search") };
+	};
+	try {
+		const { tools, surface } = boot();
+		const search = tools.find((tool) => tool.name === "web_search");
+		const tavily = () => surface?.view().providers.find((provider) => provider.id === "tavily");
+		check("空 HOME：控制台看到的 Tavily 状态是未配置", tavily()?.hasKey === false);
+
+		// The console saves a key after the process booted. No restart.
+		await surface.save({ keys: { tavily: "tvly-from-console" }, provider: "tavily" });
+		check("控制台保存后立刻显示已配置", tavily()?.hasKey === true);
+		await search.execute("call", { query: "hot swap" });
+		const first = calls.at(-1);
+		check("不重启就把下一次查询发到 Tavily", String(first?.url).includes("api.tavily.com"), first?.url);
+		check("用的是刚写入文件的那把 key", String(first?.init?.headers?.authorization ?? "").includes("tvly-from-console"));
+
+		// Clearing the key must be visible too: a pinned provider with no key says so
+		// instead of silently falling back — that silent fallback is what made the
+		// setting look "lost".
+		await surface.clear("tavily");
+		check("清空 key 后控制台显示未配置", tavily()?.hasKey === false);
+		const cleared = await failure(() => search.execute("call", { query: "after clear" }));
+		check("清空 key 后查询说明没有 search provider", cleared.includes("no search provider is configured any more"), cleared);
+
+		// The user's exact case: the key is on disk and was there all along, but the
+		// process environment never received it.
+		await writeFile(join(home, ".env"), "TAVILY_API_KEY=tvly-already-on-disk\n", "utf8");
+		const again = boot();
+		check("盘上有 key、进程环境里没有：控制台也显示已配置", again.surface?.view().providers.find((provider) => provider.id === "tavily")?.hasKey === true);
+		await again.tools.find((tool) => tool.name === "web_search").execute("call", { query: "disk key" });
+		const second = calls.at(-1);
+		check("盘上的 key 直接可用（不用重启）", String(second?.url).includes("api.tavily.com"), second?.url);
+		check("盘上的 key 被带上", String(second?.init?.headers?.authorization ?? "").includes("tvly-already-on-disk"));
+	} finally {
+		globalThis.fetch = realFetch;
+		if (savedHome === undefined) delete process.env.STEVE_HOME;
+		else process.env.STEVE_HOME = savedHome;
+		for (const [key, value] of Object.entries(savedEnv)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		await rm(home, { recursive: true, force: true });
+	}
+}
+
 /* -------------------------------- run ---------------------------------- */
 
 const { server, origin } = await serve();
@@ -365,6 +445,7 @@ try {
 	await searchSourceChecks();
 	await fetchChecks(origin);
 	await pluginChecks();
+	await hotConfigChecks();
 } finally {
 	server.close();
 }

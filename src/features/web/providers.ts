@@ -45,7 +45,18 @@ export interface SearchProvider {
 	aliases?: string[];
 	/** One line for `web_search`'s description: what this source is good at. */
 	blurb: string;
-	search(query: string, maxResults: number, signal: AbortSignal): Promise<SearchOutcome>;
+	/**
+	 * Runs one query.
+	 *
+	 * `env` is the environment the provider was *resolved* from, and the key is
+	 * read from it rather than from `process.env`. A process can hold a
+	 * configuration its own `process.env` never received — `~/.steve/.env` is read
+	 * into a copy (`freshEnv()`), and the serve entry never loads it globally — so
+	 * re-reading `process.env` here would answer "no key" for a key the resolver
+	 * had just found. Defaults to `process.env` for callers (CLI, tests) that
+	 * always carry the real environment.
+	 */
+	search(query: string, maxResults: number, signal: AbortSignal, env?: NodeJS.ProcessEnv): Promise<SearchOutcome>;
 }
 
 /* ------------------------------------------------------------------ */
@@ -67,9 +78,12 @@ async function postJson(url: string, body: unknown, headers: Record<string, stri
 	return response.json();
 }
 
-/** Asks the endpoint's own key from `.env` (loaded by the CLI), never from a tool argument. */
-function apiKey(id: string, env: string): string {
-	const key = process.env[env]?.trim() ?? "";
+/**
+ * Asks the endpoint's own key from the environment the provider was resolved
+ * from, never from a tool argument.
+ */
+function apiKey(id: string, env: string, from: NodeJS.ProcessEnv = process.env): string {
+	const key = from[env]?.trim() ?? "";
 	if (!key) throw new WebError(`web_search provider "${id}" needs ${env} in ~/.steve/.env.`);
 	return key;
 }
@@ -79,11 +93,11 @@ export const tavilyProvider: SearchProvider = {
 	id: "tavily",
 	apiKeyEnv: "TAVILY_API_KEY",
 	blurb: "Tavily (web search API)",
-	async search(query, maxResults, signal) {
+	async search(query, maxResults, signal, env = process.env) {
 		const data = await postJson(
 			"https://api.tavily.com/search",
 			{ query, max_results: maxResults, include_answer: true, search_depth: "basic" },
-			{ authorization: `Bearer ${apiKey("tavily", "TAVILY_API_KEY")}` },
+			{ authorization: `Bearer ${apiKey("tavily", "TAVILY_API_KEY", env)}` },
 			signal,
 			"Tavily",
 		);
@@ -106,11 +120,11 @@ export const exaProvider: SearchProvider = {
 	id: "exa",
 	apiKeyEnv: "EXA_API_KEY",
 	blurb: "Exa (semantic web search, returns page text)",
-	async search(query, maxResults, signal) {
+	async search(query, maxResults, signal, env = process.env) {
 		const data = await postJson(
 			"https://api.exa.ai/search",
 			{ query, numResults: maxResults, contents: { text: { maxCharacters: 1_000 } } },
-			{ "x-api-key": apiKey("exa", "EXA_API_KEY") },
+			{ "x-api-key": apiKey("exa", "EXA_API_KEY", env) },
 			signal,
 			"Exa",
 		);
@@ -132,13 +146,13 @@ export const braveProvider: SearchProvider = {
 	id: "brave",
 	apiKeyEnv: "BRAVE_API_KEY",
 	blurb: "Brave (web search API)",
-	async search(query, maxResults, signal) {
+	async search(query, maxResults, signal, env = process.env) {
 		const url = new URL("https://api.search.brave.com/res/v1/web/search");
 		url.searchParams.set("q", query);
 		url.searchParams.set("count", String(Math.min(maxResults, 20)));
 		const response = await fetch(url, {
 			signal,
-			headers: { accept: "application/json", "x-subscription-token": apiKey("brave", "BRAVE_API_KEY") },
+			headers: { accept: "application/json", "x-subscription-token": apiKey("brave", "BRAVE_API_KEY", env) },
 		});
 		if (!response.ok) throw new WebError(`Brave returned HTTP ${response.status}.`);
 		const data = (await response.json()) as { web?: { results?: any[] } };
