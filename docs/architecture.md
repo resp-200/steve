@@ -24,85 +24,117 @@ steve 是一个最小但完整的流式对话 Agent，直接基于 `@earendil-wo
 
 | 层 | 目录 | 职责 |
 | --- | --- | --- |
-| L1 入口 | `src/entries/` | 进程入口：CLI（REPL / 单次提问 / slash 命令）、ACP 的启动参数，以及常驻服务 `serve.ts`（流 + worker + watch + HTTP/SSE）与管理后台（`admin.ts` + 内嵌单文件页面 `admin-page.ts`） |
+| L1 入口 | `src/entries/` | 进程入口：CLI（REPL / 单次提问 / slash 命令）、常驻服务 `serve.ts`、后台服务启停（`service.ts` / `supervisor.ts` / `reload.ts`）、微信登录，以及管理后台（`admin/routes.ts` + 内嵌单文件页面 `admin/page.ts`） |
 | L2 协议 | `src/protocols/` | ACP 服务端（`acp/`：传输、方法处理、`session/update` 映射、由客户端执行的工具）、HTTP/SSE 基础层（`http/`：路由、JSON、SSE 帧、token）与飞书机器人（`feishu/`：HTTP 回调解析/签名/加密、长连接 WebSocket + protobuf 帧、Open API 客户端） |
-| L3 功能 | `src/features/` | 会话运行时与策略：事件归一化、失败重试与回滚、权限判定、本地文件/命令工具、统计；会话状态 = 可追加事件日志（`stream-log.ts`）+ 折叠（`state-fold.ts`）；`projection.ts` 决定每类受众能看到什么；`environment.ts` 把一次运行的外部条件落成可序列化快照；`worker.ts` 把「一条流 + 一次输入」执行成 run 生命周期事件（一次性 Agent，可取消、可重放）；`trigger.ts` 把外部变化（事件谓词/文件/定时/webhook）变成投递到流上的输入 |
+| L3 功能 | `src/features/` | 按模块分子目录：`agent/`（运行时、装配、归一化、重试、运行执行器）、`session/`（事件日志、折叠、投影、存储、会话策略）、`config/`（配置读取与热更新）、`policy/`（权限）、`approval/`（人工审批）、`context/`（上下文压缩）、`mcp/`、`tools/`、`web/`（联网）、`trigger/`（主动触发）、`channel/`（微信与二维码）、`service/`（pidfile）；契约与公共设施（`contract.ts` / `events.ts` / `environment.ts` / `logging.ts`）留在根部 |
 | L3′ 拓展 | `src/extensions/` | 插件宿主 + **内置插件**（会话命令就住在这里）；一切能力都通过插件贡献 |
 | L4 内核 | `src/kernel/` | **唯一**装配 pi-agent-core `Agent` 的地方：streamFn、上下文净化、thinking 等级、hooks |
 | L5 模型 | `src/model/` | pi-ai 对接：`.env` / `AppConfig`、`Model` 构造、`StreamFn`（协议路由 + 鉴权 + 错误编码进流） |
 
+**层内按模块分组**：层解决的是「谁能 import 谁」，模块解决的是「一堆文件里的人从哪读起」。除了 `extensions/` 与 `kernel/`（本身就是一个概念），功能层与模型层下都按子目录分模块（见下面的代码地图）；`features/` 根部只留跨模块的契约与共享设施。新增文件先找模块，找不到就新建一个模块目录，而不是往根部再加一个文件——flat 目录涨到几十个文件时，没人找得到自己该改哪里。
+
 ```
-src/types.ts             跨层共享类型（Logger 等，零依赖）
-src/entries/cli.ts       L1 CLI：REPL / 单次提问 / slash 命令 / Ctrl+C 中断
-src/entries/render.ts    L1 投影后事件 -> 终端渲染（按受众决定显示多少）
-src/entries/serve.ts     L1 常驻服务：事件日志 + 运行执行器 + watch 触发器 + HTTP/SSE（steve-serve）
-src/entries/service.ts        L1 steve start / stop / status：后台启动、pidfile、停进程（steve 的子命令）
-src/entries/supervisor.ts     L1 看管循环（退出码 75 重新拉起）与 steve-reload restart 的「先停后启」
-src/entries/reload.ts         L1 steve-reload 入口：后台重启按钮与 steve-reload 命令都走它
-src/features/service-runtime.ts  F pidfile 协议（按端口、首行记录 + 次行 pid）与跨平台停进程
-src/entries/admin.ts     L1 管理后台 API：概览/供应商/网关/定时任务/系统（只改配置文件，不绕功能层）
-src/entries/admin-page.ts L1 管理后台单文件页面：内嵌 HTML/CSS/JS，日/夜间主题，无构建
-src/entries/wechat-login.ts L1 微信扫码登录（steve-wechat）：二维码渲染、凭据落盘、--status / --logout
-src/protocols/acp/*      L2 ACP 服务端（main / agent / session / transport / tools / content / tool-call）
-src/protocols/http/*     L2 HTTP/SSE 基础层：路由匹配、JSON 响应、SSE 帧、Bearer token
-src/protocols/feishu/*   L2 飞书机器人：回调解析（challenge/解密/签名/去重）、长连接 WebSocket（protobuf 帧/ping/分片/ack）、tenant token 与消息回复
-src/features/wechat.ts   L3 微信 ClawBot 客户端与轮询：登录扫码、context_token 回复、typing、-14 到期、游标不丢消息
-src/model/wechat.ts      L5 微信 iLink 协议：请求头/base_info、消息解析、发送体、会话读写、谁可以使用机器人
-src/features/qr.ts       L3 二维码编码器：byte 模式、纠错等级 L、版本 1–10、终端半块渲染（扫码登录用，无依赖）
-src/features/runtime.ts  L3 会话运行时：agent 装配、工具表、reset、统计
-src/features/retry.ts    L3 失败重试与回滚：一轮 prompt 的重试循环（退避、未跑工具才重试）
-src/features/normalize.ts L3 事件归一化：pi 事件 -> 功能层词表、transcript 摘要
-src/features/stream-log.ts L3 事件日志：append/read/subscribe/轮转/订阅（会话状态的唯一真相）
-src/features/blob-store.ts L3 图片字节存储：按 sha256 内容寻址落 `~/.steve/blobs/`，日志里只留引用
-src/features/state-fold.ts L3 状态折叠：事件 -> 消息 / 状态摘要（回放、分叉、续期都走它；turnCount/usage 与 /stats 同口径）
-src/features/projection.ts L3 事件投影：同一事件流按受众（user / full / audit / internal）收窄，隐藏思考与原始工具 I/O
-src/features/environment.ts L3 环境快照：一次运行的外部条件（cwd/roots/工具/权限/模型/投影）落成可序列化数据
-src/features/worker.ts  L3 运行执行器：submit -> 一次性 Agent -> run 生命周期事件（串行/排队/取消/重试）
-src/features/feishu-card-tool.ts L3 `send_feishu_card` 工具：按 run 构造，只能回给启动这次 run 的那条消息
-src/features/agent-assembly.ts L3 工具/权限/插件钩子装配：runtime 与 worker 共用同一套工具表与审批规则
-src/features/trigger.ts L3 触发器引擎：predicate / fs / cron / webhook -> trigger.fired + 带前缀的 user.message（去重/限速/因果深度三道防线）
-src/features/trigger-schedule.ts L3 触发器调度辅助：cron 5 段解析与下次时间、glob 匹配、路径收敛
-src/features/approval.ts L3 后台审批闸门：需要授权时追加 approval.pending 并挂起，等 approval.granted（默认 10 分钟超时）
-src/model/request-headers.ts L1 服务商请求头标准：模板展开、host 匹配、会话头 opt-in（被 model/stream 与 features/admin-config 共用）
-src/features/logging.ts  L3 分级日志：级别 + 按小时切分的目录 sink（默认 ~/.steve/logs），支持运行时调级/改目录（管理后台用）
-src/features/admin-config.ts L3 管理后台配置：`~/.steve/admin.json` 读写、供应商 -> AppConfig、`.env` 原子更新、密钥掩码
-src/features/live-config.ts L3 运行时模型配置：每次解析「现在该用哪个模型」，没有可用模型是一种状态而不是异常（热更新靠它）
-src/features/session-store.ts L3 会话存储：JSONL 为准 + 过渡期 `<id>.json` 兼容产物
-src/features/events.ts    L3 事件词表：这以上（协议/入口）只说这套事件
-src/features/permissions.ts L3 权限策略：哪些工具要问人、allow_always 记忆
-src/features/contract.ts  L3 工具契约：协议层定义工具的唯一入口（TypeBox/AgentTool）
-src/features/session-policy.ts L3 会话策略装配：modelInfo() + workspacePolicy()（两个前端共用）
-src/features/tool-annotations.ts L3 工具声明（permission / metadata / describe）的注册表
-src/features/local-tools.ts L3 本地工具的实现（read_file / glob / grep / write_file / edit_file / run_command）
-                          —— 由内置插件 local-tools 按会话策略注册，入口不再直接使用
-src/features/web-tools.ts L3 联网能力的实现：web_fetch 的 URL 策略/SSRF/超时、两个工具的装配
-src/features/search-providers.ts L3 搜索厂商适配（tavily / exa / brave / DuckDuckGo / Wikipedia）与 provider 解析
-src/features/search-config.ts L3 联网配置的读写（控制台「系统 → 联网搜索」用的那一份）
-src/features/html-to-markdown.ts L3 手写 HTML→markdown 转换（零依赖，认不出的页面降级为纯文本）
-src/features/compaction.ts L3 上下文压缩：估算占用、按阈值裁剪、生成摘要并落盘 context.compacted
-src/extensions/settings.ts L3′ 设置面契约：插件把「控制台要渲染的设置」交出来（如搜索配置），入口不 import 能力
-                          —— 联网能力的这几个模块由内置插件 web-tools 注册，入口不再直接使用
-src/extensions/api.ts     L3′ 插件契约：on / registerTool / registerCommand / registerMcpServer / registerTrigger / ctx
-src/extensions/discovery.ts L3′ 插件发现与 STEVE_EXTENSIONS / STEVE_DISCOVERY 的解析（两个前端共用）
-src/extensions/host.ts    L3′ 插件宿主：发现、加载、钩子链、错误隔离
-src/extensions/builtin/*  L3′ 内置插件（Tier 1）：会话命令（含 /mcp）、本地工具、演示工具、联网工具、~/.steve/mcp.json、~/.steve/watch.json 触发器
-examples/extensions/*     三个示例插件（guard / git-status / turn-logger）
-src/kernel/agent.ts      L4 createKernelAgent()：唯一组装 pi Agent 的位置
-src/model/config.ts      L5 .env 读取 + 构造 pi 的 Model（api / baseUrl / compat / 鉴权方式）
-src/model/prompt.ts      L5 系统提示词组装：身份 / 角色设定 / 场景 / 环境四层
-src/model/feishu-card.ts L5 飞书卡片构建：模型只传 title/body/theme，这里产出飞书能接受的卡片（围栏代码块拆成 code_block 元素）
-src/model/feishu-markdown.ts L5 飞书消息格式：markdown 检测、post 正文、纯文本降级、8000 字分块
-src/model/image.ts       L5 图片规则：格式白名单、10 MB 上限、能力声明（飞书/命令行/ACP 共用）
-src/model/stream.ts      L5 StreamFn：按 model.api 路由到 pi-ai 适配器，错误编码进流
-src/model/version.ts      L5 版本号：唯一从 package.json 读取的地方（--version / ACP 握手 / MCP clientInfo）
-doc/*                    专题文档：模型接入 / ACP server / 常驻服务 / MCP / 插件（见 doc/README.md）
-docs/personal-agent.md   技术方案：把 steve 改造成 Personal Agent（事件驱动 / 异步 ReAct / 状态分离 / 投影 / 主动 Watch）—— 设计稿；S0 拆文件 / S0′ 架构断言 / S1 事件日志 + 兼容层 / S2 事件投影 / S3 环境快照 / S4 运行执行器与 ACP 接线 / S5 状态折叠 / S6 触发器与 watch.json / S7 文件与 webhook 触发 + 后台审批 / S8 HTTP 服务（`steve-serve`）已落地
-mcp.example.json         MCP 配置模板（复制到 ~/.steve/mcp.json，见「MCP 接入」）
-web/*                    ACP over HTTP 浏览器/Node 通用 client（测试页与 probe 共用）
-test-acp-jsonrpc.html    浏览器 ACP 测试页（由 --ui 提供）
-scripts/*                离线 mock 网关 + ACP 测试客户端 / probe / headless 浏览器测试 + 一键启动 ACP 服务（steve-acp-serve.mjs，Node 实现，跨平台）
-scripts/arch-test.mjs    架构契约 + 发布卫生检查（约定与规范的可执行版本）
-scripts/verify.mjs       一键回归：类型 → 构建 → 架构 → 各能力测试 → 浏览器端到端
+src/types.ts                    跨层共享类型（Logger 等，零依赖）
+
+── L1 入口层（entries/）──────────────────────────────────────────────
+src/entries/cli.ts              CLI：REPL / 单次提问 / slash 命令 / Ctrl+C 中断
+src/entries/render.ts           投影后事件 -> 终端渲染（按受众决定显示多少）
+src/entries/serve.ts            常驻服务：事件日志 + 运行执行器 + watch 触发器 + HTTP/SSE（steve-serve）
+src/entries/service.ts          steve start / stop / status：后台启动、pidfile、停进程（steve 的子命令）
+src/entries/supervisor.ts       看管循环（退出码 75 重新拉起）与 steve-reload restart 的「先停后启」
+src/entries/reload.ts           steve-reload 入口：后台重启按钮与 steve-reload 命令都走它
+src/entries/wechat-login.ts     微信扫码登录（steve-wechat）：二维码渲染、凭据落盘、--status / --logout
+src/entries/admin/              管理后台
+  routes.ts                     API：概览/供应商/网关/搜索/权限/审批/MCP/定时任务/系统
+  page.ts                       单文件页面：内嵌 HTML/CSS/JS，日/夜间主题，无构建
+
+── L2 协议层（protocols/）────────────────────────────────────────────
+src/protocols/acp/              ACP 服务端（main / agent / session / transport / tools / content / tool-call / publish）
+src/protocols/http/             HTTP/SSE 基础层：路由匹配、JSON 响应、SSE 帧、Bearer token（events.ts）
+src/protocols/feishu/           飞书机器人：回调解析（challenge/解密/签名/去重）、长连接 WebSocket、tenant token 与消息回复
+
+── L3 功能层（features/）──────────────────────────────────────────────
+src/features/contract.ts        工具契约：协议层定义工具的唯一入口（TypeBox/AgentTool）
+src/features/events.ts          事件词表：这以上（协议/入口）只说这套事件
+src/features/environment.ts     环境快照：一次运行的外部条件（cwd/roots/工具/权限/模型/投影）落成可序列化数据
+src/features/logging.ts         分级日志：级别 + 按小时切分的目录 sink（默认 ~/.steve/logs），支持运行时调级/改目录
+
+features/agent/                 会话与运行的主体
+  runtime.ts                    会话运行时：agent 装配、工具表、reset、统计
+  assembly.ts                   工具/权限/插件钩子装配：runtime 与 worker 共用同一套工具表与审批规则
+  normalize.ts                  pi 事件 -> 功能层词表、transcript 摘要
+  retry.ts                      失败重试与回滚：一轮 prompt 的重试循环（退避、未跑工具才重试）
+  worker.ts                     运行执行器：submit -> 一次性 Agent -> run 生命周期事件（串行/排队/取消/重试）
+features/session/               会话状态的读写与回放
+  stream-log.ts                 事件日志：append/read/subscribe/轮转/订阅（会话状态的唯一真相）
+  blob-store.ts                 图片字节存储：按 sha256 内容寻址落 `~/.steve/blobs/`，日志里只留引用
+  state-fold.ts                 状态折叠：事件 -> 消息 / 状态摘要（回放、分叉、续期都走它）
+  projection.ts                 事件投影：同一事件流按受众（user / full / audit / internal）收窄
+  session-store.ts              会话存储：JSONL 为准 + 过渡期 `<id>.json` 兼容产物
+  policy.ts                     会话策略装配：modelInfo() + workspacePolicy()（两个前端共用）
+features/config/                配置的读取与热更新
+  load.ts                       `~/.steve/admin.json` / `.env` 读写、供应商 -> AppConfig、密钥掩码
+  live.ts                       运行时模型配置：每次解析「现在该用哪个模型」，没有可用模型是一种状态而不是异常
+  headers.ts                    服务商请求头标准：模板展开、host 匹配、会话头 opt-in
+features/policy/                权限
+  access.ts                     等级、目录、`classify`、`destructiveReason`（危险命令判据）
+  permissions.ts                权限闸门：危险命令 → 策略拒绝 → 等级 → 工具声明 → allow_always 缓存
+  approval.ts                   后台审批闸门：追加 approval.pending 并挂起，等 approval.granted
+features/approval/              人工审批（与 policy/approval 的区别：这个走人）
+  broker.ts                     待审批队列：挂起 promise、超时拒绝、幂等回答
+  channels.ts                   把申请推到飞书/微信，并把回复解析成选项
+features/context/               上下文预算
+  compaction.ts                 上下文压缩：估算占用、按阈值裁剪、生成摘要并落盘 context.compacted
+  hook.ts                       压缩钩子的安装点（内核与运行执行器共用）
+  summary.ts                    摘要生成：调模型把旧轮次压成一段话
+features/mcp/                   MCP
+  client.ts                     最小 MCP 客户端：stdio 分帧、initialize/tools/list/call、超时、按来源优先级去重
+  config.ts                     `~/.steve/mcp.json` 读写：原子替换、坏条目逐条报错
+  manager.ts                    可热替换的连接集合：指纹去重、串行 reload、状态重建
+features/tools/                 工具
+  local-tools.ts                本地工具（read_file / glob / grep / write_file / edit_file / run_command）
+  annotations.ts                工具声明（permission / metadata / describe）的注册表
+  feishu-card.ts                `send_feishu_card` 工具：按 run 构造，只能回给启动这次 run 的那条消息
+  preview.ts                    变更预览：写入/编辑前给人看的 diff 描述
+features/web/                   联网
+  web-tools.ts                  web_fetch 的 URL 策略/SSRF/超时、两个工具的装配
+  providers.ts                  搜索厂商适配（tavily / exa / brave / DuckDuckGo / Wikipedia）
+  config.ts                     联网配置的读写（控制台「联网搜索」用的那一份）
+  html-to-markdown.ts           手写 HTML→markdown 转换（零依赖，认不出的页面降级为纯文本）
+features/trigger/               主动触发
+  engine.ts                     predicate / fs / cron / webhook -> trigger.fired + 带前缀的 user.message
+  schedule.ts                   cron 5 段解析与下次时间、glob 匹配、路径收敛
+features/channel/               聊天渠道的作法（协议细节在 model/）
+  wechat.ts                     微信 ClawBot 客户端与轮询：登录扫码、context_token 回复、typing、-14 到期
+  qr.ts                         二维码编码器：byte 模式、纠错等级 L、版本 1–10、终端半块渲染（无依赖）
+features/service/runtime.ts     pidfile 协议（按端口、首行记录 + 次行 pid）与跨平台停进程
+
+── L3′ 拓展（extensions/）─────────────────────────────────────────────
+src/extensions/api.ts           插件契约：on / registerTool / registerCommand / registerMcpServer / registerTrigger / ctx
+src/extensions/host.ts          插件宿主：发现、加载、钩子链、错误隔离
+src/extensions/discovery.ts     插件发现与 STEVE_EXTENSIONS / STEVE_DISCOVERY 的解析
+src/extensions/settings.ts      设置面契约：插件把「控制台要渲染的设置」交出来，入口不 import 能力
+src/extensions/builtin/         内置插件：会话命令（含 /mcp）、本地工具、演示工具、联网工具、mcp.json、watch.json
+
+── L4 内核 / L5 模型 ─────────────────────────────────────────────────
+src/kernel/agent.ts             createKernelAgent()：唯一组装 pi Agent 的位置
+src/model/config.ts             `.env` 读取 + 构造 pi 的 Model
+src/model/prompt.ts             系统提示词组装：身份 / 角色设定 / 场景 / 环境四层
+src/model/feishu/               飞书协议：卡片构建（card.ts）、消息格式与分块（markdown.ts）
+src/model/wechat/client.ts      微信 iLink 协议：请求头/base_info、消息解析、发送体、会话读写
+src/model/request-headers.ts    请求头模板展开与 host 匹配（被 model/stream 与 features/config 共用）
+src/model/image.ts              图片规则：格式白名单、10 MB 上限、能力声明
+src/model/stream.ts             StreamFn：按 model.api 路由到 pi-ai 适配器，错误编码进流
+src/model/version.ts            版本号：唯一从 package.json 读取的地方
+
+examples/extensions/*           三个示例插件（guard / git-status / turn-logger）
+doc/*                           专题文档：模型接入 / ACP server / 常驻服务 / MCP / 插件（见 doc/README.md）
+docs/*                          各模块详解与设计稿（见 docs/README.md）
+web/*                           ACP over HTTP 浏览器/Node 通用 client（测试页与 probe 共用）
+test-acp-jsonrpc.html           浏览器 ACP 测试页（由 --ui 提供）
+scripts/*                       离线 mock 网关 + 测试客户端 / probe / headless 浏览器测试
+scripts/arch-test.mjs           架构契约 + 发布卫生检查（约定与规范的可执行版本）
+scripts/verify.mjs              一键回归：类型 -> 构建 -> 架构 -> 各能力测试 -> 浏览器端到端
 ```
 
 CLI 与 ACP 走的是同一个内核装配点，所以「接 pi 的位置」只有一处；协议层不碰 pi 的类型，只把功能层的事件翻译成 ACP 的 `session/update`。

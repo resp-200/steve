@@ -16,7 +16,7 @@ import {
 	type TriggerEventType,
 	type TriggerRegistration,
 	type TriggerSpec,
-} from "../../features/trigger.js";
+} from "../../features/trigger/engine.js";
 import type { ExtensionContext, PluginFactory } from "../api.js";
 
 /** Relative to the session cwd. */

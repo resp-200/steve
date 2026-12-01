@@ -33,15 +33,15 @@
 
 | 文件 | 行数 | 状态 |
 | --- | --- | --- |
-| `src/entries/admin-page.ts` | 3325 | 待拆（单文件页面装配） |
-| `src/entries/admin.ts` | 1425 | 待拆 |
+| `src/entries/admin/page.ts` | 3629 | 待拆（单文件页面装配） |
+| `src/entries/admin/routes.ts` | 1492 | 待拆 |
 | `src/entries/serve.ts` | 1296 | 待拆 |
-| `src/features/local-tools.ts` | 580 | 待按 fs / search / exec 拆 |
+| `src/features/tools/local-tools.ts` | 580 | 待按 fs / search / exec 拆 |
 | `src/protocols/feishu/bot.ts` | 655 | 观察中 |
-| `src/features/trigger.ts` | 686 | 观察中 |
-| `src/features/worker.ts` | 652 | 观察中 |
+| `src/features/trigger/engine.ts` | 686 | 观察中 |
+| `src/features/agent/worker.ts` | 652 | 观察中 |
 
-拆分时**保持对外 API 不变**：`web-tools.ts` 拆出 `search-providers.ts`（厂商适配）、`search-config.ts`（控制台配置）、`html-to-markdown.ts`（页面转换）后，仍在顶部 re-export，插件与测试的 `import` 一行没改。
+拆分时**保持对外 API 不变**：`web-tools.ts` 拆出 `web/providers.ts`（厂商适配）、`web/config.ts`（控制台配置）、`web/html-to-markdown.ts`（页面转换）后，仍在顶部 re-export，插件与测试的 `import` 一行没改。
 
 > 改规模口径后，同步更新本表与 `specs/02-plugins.md` 的引用。
 

@@ -30,7 +30,7 @@ import {
 	servicePidFile,
 	stopProcess,
 	type ServiceRecord,
-} from "../features/service-runtime.js";
+} from "../features/service/runtime.js";
 
 const USAGE = `steve ${VERSION} — 常驻服务（网页后台 / 飞书 / 微信 / HTTP API）
 

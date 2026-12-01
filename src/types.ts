@@ -11,7 +11,7 @@ export type Logger = (message: string) => void;
 /**
  * A configured MCP server, as reported to plugins and front ends (the `/mcp` command).
  *
- * Display-only: the live connection lives in `features/mcp.ts`. This shape lives
+ * Display-only: the live connection lives in `features/mcp/client.ts`. This shape lives
  * here because both the feature layer (which builds it) and the extension layer
  * (which shows it to plugins) need to name it without importing each other.
  */

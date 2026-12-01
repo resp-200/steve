@@ -88,7 +88,7 @@ pi.registerCommand({ name, description, run: (args, ctx) => string | undefined }
 pi.registerMcpServer({ name, command, args?, env?, timeoutMs?, type? });
 ```
 
-**工具的三个注解**（核心工具与插件工具共用同一套，见 `features/tool-annotations.ts`）：
+**工具的三个注解**（核心工具与插件工具共用同一套，见 `features/tools/annotations.ts`）：
 
 | 注解 | 作用 |
 | --- | --- |
@@ -163,7 +163,7 @@ tool "read_file" from a plugin ignored: already provided by the front end
 
 还有两条硬规则（`arch:test` 机检）：
 
-- **能力实现只能被它的插件引用**：`features/local-tools.ts` 只允许 `extensions/builtin/local-tools.ts` import。
+- **能力实现只能被它的插件引用**：`features/tools/local-tools.ts` 只允许 `extensions/builtin/local-tools.ts` import。
 - **入口不实现插件命令**：`entries/` 里不得出现 `case "/new"` 之类（两份实现必然漂移）。
 
 **API 增长红线**：如果为了搬一个能力要公开越来越多的核心配置字段，说明方向错了 —— 停下重新设计。
@@ -227,6 +227,6 @@ cp examples/extensions/git-status.mjs ~/.steve/extensions/
 | `src/extensions/host.ts` | 宿主：加载、隔离、钩子链、命令执行、工具/命令/MCP 收集、`attachSession` |
 | `src/extensions/discovery.ts` | 发现与 `STEVE_EXTENSIONS` / `STEVE_DISCOVERY` 解析 |
 | `src/extensions/builtin/*` | 四个内置插件（Tier 1） |
-| `src/features/runtime.ts` | 钩子接到 pi 的 `beforeToolCall` / `afterToolCall` / `transformContext`；合并前端与插件工具（同名去重） |
+| `src/features/agent/runtime.ts` | 钩子接到 pi 的 `beforeToolCall` / `afterToolCall` / `transformContext`；合并前端与插件工具（同名去重） |
 | `examples/extensions/*` | 四个示例插件 |
 | `scripts/plugin-test.mjs` | 26 项机检（`npm run plugins:test`） |

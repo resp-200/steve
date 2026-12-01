@@ -14,12 +14,12 @@ import { promisify } from "node:util";
 import { Type } from "../features/contract.js";
 import type { AgentMessage, AgentTool } from "../features/contract.js";
 import type { AgentRuntimeEvent } from "../features/events.js";
-import type { TriggerRegistration } from "../features/trigger.js";
+import type { TriggerRegistration } from "../features/trigger/engine.js";
 import type { AgentStats, McpServerStatus, ModelInfo, WorkspacePolicy } from "../types.js";
 
 // Plugin-facing re-exports: authors import everything from this module.
 export type { AgentStats, ModelInfo, WorkspaceAccess, WorkspacePolicy } from "../types.js";
-import type { ToolAnnotations } from "../features/tool-annotations.js";
+import type { ToolAnnotations } from "../features/tools/annotations.js";
 import type { AdminSettingId, AdminSurfaceRegistry, SearchSettingsApi } from "./settings.js";
 
 export type { AdminSettingId, AdminSurfaceRegistry, SearchConfigView, SearchProbe, SearchProviderState, SearchSettingsApi } from "./settings.js";
@@ -113,7 +113,7 @@ export type EventHandler = (event: AgentRuntimeEvent, ctx: ExtensionContext) => 
 /**
  * A tool a plugin contributes.
  *
- * Annotations are shared with the core tools (see `features/tool-annotations.ts`):
+ * Annotations are shared with the core tools (see `features/tools/annotations.ts`):
  * `permission: "ask"` makes the core gate ask the user, `metadata` tells clients
  * how to present the call, and `describe` explains what it will change. Plugins
  * can only *add* requirements — the gate itself stays in the core.

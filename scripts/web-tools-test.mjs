@@ -33,7 +33,7 @@ const failure = async (call) => {
 /* ----------------------- A. policy, in process -------------------------- */
 
 async function policyChecks() {
-	const web = await import("../dist/features/web-tools.js");
+	const web = await import("../dist/features/web/web-tools.js");
 
 	check("只有 http(s) 能抓", (await failure(() => web.validateFetchUrl("file:///etc/passwd"))).includes("Only http and https"));
 	check("file: 被拒绝", (await failure(() => web.validateFetchUrl("file:///etc/passwd"))).length > 0);
@@ -130,7 +130,7 @@ async function policyChecks() {
 // The shapes below are copied from what each endpoint actually returns, so a
 // silent change in their format shows up here rather than as empty results.
 async function searchSourceChecks() {
-	const web = await import("../dist/features/web-tools.js");
+	const web = await import("../dist/features/web/web-tools.js");
 
 	// Wikipedia: snippets arrive as highlighted HTML, titles URL-encoded.
 	const zh = {
@@ -254,7 +254,7 @@ async function serve() {
 }
 
 async function fetchChecks(origin) {
-	const web = await import("../dist/features/web-tools.js");
+	const web = await import("../dist/features/web/web-tools.js");
 	// The local server IS a private address, so these checks opt in explicitly —
 	// that is the same switch production never sets.
 	const opts = { allowPrivateHosts: true, timeoutMs: 3_000 };

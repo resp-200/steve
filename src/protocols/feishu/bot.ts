@@ -11,8 +11,8 @@
  * a local fake.
  */
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
-import { toCardV1, type FeishuCard } from "../../model/feishu-card.js";
-import { buildPostContent, looksLikeMarkdown, MAX_MESSAGE_CHARS, splitMessage, stripMarkdown } from "../../model/feishu-markdown.js";
+import { toCardV1, type FeishuCard } from "../../model/feishu/card.js";
+import { buildPostContent, looksLikeMarkdown, MAX_MESSAGE_CHARS, splitMessage, stripMarkdown } from "../../model/feishu/markdown.js";
 import type { Logger } from "../../types.js";
 
 /** Open API base; only overridden in tests. */

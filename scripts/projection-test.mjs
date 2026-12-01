@@ -18,7 +18,7 @@ const check = (name, passed, detail = "") => {
 	process.stderr.write(`  ${passed ? "✓" : "✗"} ${name}${passed || !detail ? "" : ` — ${detail}`}\n`);
 };
 
-const { DEFAULT_POLICIES, oneLine, project, truncateText } = await import("../dist/features/projection.js");
+const { DEFAULT_POLICIES, oneLine, project, truncateText } = await import("../dist/features/session/projection.js");
 
 const usage = { input: 10, output: 5, total: 15, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
 

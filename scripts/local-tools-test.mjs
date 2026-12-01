@@ -57,7 +57,7 @@ const failure = async (call) => {
 /* ------------------------ A. tools, in process --------------------------- */
 
 async function toolChecks() {
-	const { createLocalTools } = await import("../dist/features/local-tools.js");
+	const { createLocalTools } = await import("../dist/features/tools/local-tools.js");
 
 	const workspace = mkdtempSync(join(tmpdir(), "steve-workspace-"));
 	const outside = mkdtempSync(join(tmpdir(), "steve-outside-"));
@@ -77,7 +77,7 @@ async function toolChecks() {
 	check("只读模式只给读工具", createLocalTools({ roots: [workspace] }).map((tool) => tool.name).join(",") === "read_file,glob,grep");
 
 	// --- tool annotations (declared by the tools themselves) -------------------
-	const { createToolRegistry } = await import("../dist/features/tool-annotations.js");
+	const { createToolRegistry } = await import("../dist/features/tools/annotations.js");
 	const registry = createToolRegistry(tools);
 	check(
 		"工具自己声明权限要求",
@@ -98,7 +98,7 @@ async function toolChecks() {
 	check("未声明的工具没有元数据（协议层兜底）", registry.kindFor("mcp__nope__x") === undefined && registry.titleFor("mcp__nope__x", {}) === undefined);
 
 	// --- platform behaviour ---------------------------------------------------
-	const { isInside, resolveShell } = await import("../dist/features/local-tools.js");
+	const { isInside, resolveShell } = await import("../dist/features/tools/local-tools.js");
 	const posix = { caseInsensitive: false, separator: "/" };
 	check("isInside：根自身与子路径算在内", isInside("/a/b", "/a/b", posix) && isInside("/a/b", "/a/b/c.txt", posix));
 	check("isInside：前缀相同的兄弟目录不算", !isInside("/a/b", "/a/bc", posix) && !isInside("/a/b", "/a", posix));
@@ -190,7 +190,7 @@ async function toolChecks() {
 	check("超出图片上限时拒绝", tooBig.includes("images are limited to"), tooBig);
 
 	// --- change previews ------------------------------------------------------
-	const { createLocalToolDescriber } = await import("../dist/features/local-tools.js");
+	const { createLocalToolDescriber } = await import("../dist/features/tools/local-tools.js");
 	const describe = createLocalToolDescriber({ roots: [workspace], allowWrite: true, allowExec: true });
 
 	const createPreview = await describe("write_file", { path: "fresh.txt", content: "one\ntwo\n" });

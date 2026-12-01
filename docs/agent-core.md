@@ -154,7 +154,7 @@ export const myTool: AnnotatedTool<typeof MyParams> = {
 };
 ```
 
-真实例子见 `src/features/local-tools.ts`（写文件会给出 diff 预览）与 `src/extensions/builtin/demo-tools.ts`。`execute` 抛错会被 pi 转成 `isError` 的工具结果回灌给模型，模型可自行修正参数重试。
+真实例子见 `src/features/tools/local-tools.ts`（写文件会给出 diff 预览）与 `src/extensions/builtin/demo-tools.ts`。`execute` 抛错会被 pi 转成 `isError` 的工具结果回灌给模型，模型可自行修正参数重试。
 
 ### 5. 事件订阅做 UI
 
@@ -163,11 +163,11 @@ runtime.subscribe((event) => {
 });
 ```
 
-`src/entries/render.ts` 处理了 `text_delta` / `thinking_delta` / `tool_start` / `tool_end` / `turn_end` —— 这些是**功能层的归一化事件**（`src/features/events.ts`）。pi 的 `message_update` / `tool_execution_*` 由 `src/features/runtime.ts` 翻译成这套词表，所以协议层与入口层不需要认识 pi 的事件名；而不同线上协议之间的差异（Anthropic 的 `thinking`/`tool_use` 块、OpenAI 的 `reasoning_content`/`tool_calls`）早已被 pi-ai 归一化。
+`src/entries/render.ts` 处理了 `text_delta` / `thinking_delta` / `tool_start` / `tool_end` / `turn_end` —— 这些是**功能层的归一化事件**（`src/features/events.ts`）。pi 的 `message_update` / `tool_execution_*` 由 `src/features/agent/runtime.ts` 翻译成这套词表，所以协议层与入口层不需要认识 pi 的事件名；而不同线上协议之间的差异（Anthropic 的 `thinking`/`tool_use` 块、OpenAI 的 `reasoning_content`/`tool_calls`）早已被 pi-ai 归一化。
 
 ### 6. 失败重试与上下文卫生
 
-`src/features/runtime.ts` 在 `prompt()` 之后检查最后一条 assistant 消息：如果 `stopReason` 是 `error` 且这一轮没跑过工具，就把这轮消息整体回滚再重试（网关 429/502 很常见）；**取消（aborted）不重试**，那是用户的意图。「空内容且失败」的 `transformContext` 过滤放在 `src/kernel/agent.ts`。
+`src/features/agent/runtime.ts` 在 `prompt()` 之后检查最后一条 assistant 消息：如果 `stopReason` 是 `error` 且这一轮没跑过工具，就把这轮消息整体回滚再重试（网关 429/502 很常见）；**取消（aborted）不重试**，那是用户的意图。「空内容且失败」的 `transformContext` 过滤放在 `src/kernel/agent.ts`。
 
 这套重试是协议无关的，因此 CLI 与 ACP 客户端行为一致：`npm run acp:ui-test` 的第 17 项断言就是让 mock 先注入两次 429，再验证客户端只看到成功那一轮。
 
@@ -179,5 +179,5 @@ runtime.subscribe((event) => {
 | `.env` 解析与 `Model` 构造 | `src/model/config.ts` |
 | 协议路由 / 鉴权 / 错误编码进流 | `src/model/stream.ts` |
 | 系统提示词四层 | `src/model/prompt.ts` |
-| 失败重试与回滚 | `src/features/retry.ts` |
-| 上下文压缩 | `src/features/compaction.ts` |
+| 失败重试与回滚 | `src/features/agent/retry.ts` |
+| 上下文压缩 | `src/features/context/compaction.ts` |

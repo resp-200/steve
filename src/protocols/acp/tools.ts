@@ -1,6 +1,6 @@
 import { Type, type Static, type AgentTool } from "../../features/contract.js";
-import { writePreview } from "../../features/change-preview.js";
-import type { AnnotatedTool } from "../../features/tool-annotations.js";
+import { writePreview } from "../../features/tools/preview.js";
+import type { AnnotatedTool } from "../../features/tools/annotations.js";
 import type { AgentContext, ClientCapabilities } from "@agentclientprotocol/sdk";
 
 /**

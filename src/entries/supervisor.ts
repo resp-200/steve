@@ -24,7 +24,7 @@ import {
 	servicePidFile,
 	stopProcess,
 	type ServiceRecord,
-} from "../features/service-runtime.js";
+} from "../features/service/runtime.js";
 
 /** Exit code the service uses to say "start me again". */
 export const RESTART_EXIT_CODE = 75;

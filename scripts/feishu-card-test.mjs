@@ -12,7 +12,7 @@
 //
 //   npm run build && node scripts/feishu-card-test.mjs
 import process from "node:process";
-import { CARD_THEMES, MAX_CARD_BODY_CHARS, buildFeishuCard, toCardV1 } from "../dist/model/feishu-card.js";
+import { CARD_THEMES, MAX_CARD_BODY_CHARS, buildFeishuCard, toCardV1 } from "../dist/model/feishu/card.js";
 
 const checks = [];
 const check = (name, passed, detail = "") => {

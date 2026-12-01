@@ -50,7 +50,7 @@ steve start --cwd ~/work/steve --foreground   # 不脱离终端，等同直接�
 | `steve-serve --supervised` | 同上（自己套一层看管，方便在 systemd/launchd 里再包） |
 | 终端里直接 `steve-serve` | 派生一个脱离终端的 `steve-reload restart`：读 pidfile → 停旧进程 → 拉起新进程写新 pidfile。请求方本身就是被替换的进程，所以这件事必须由别人做 |
 
-Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平台语义分支的：停进程走 `taskkill /PID <pid> /T /F`（连 MCP server 这类子进程一起收），启动用 `detached: true` + `windowsHide: true` 得到"没有控制台、和 shell 不共命运"的后台进程。实现都在 `src/features/service-runtime.ts`（pidfile 协议与停进程）、`src/entries/service.ts`（start/stop/status）、`src/entries/supervisor.ts`（看管循环与 reload）、`src/entries/reload.ts`（`steve-reload` 入口）。
+Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平台语义分支的：停进程走 `taskkill /PID <pid> /T /F`（连 MCP server 这类子进程一起收），启动用 `detached: true` + `windowsHide: true` 得到"没有控制台、和 shell 不共命运"的后台进程。实现都在 `src/features/service/runtime.ts`（pidfile 协议与停进程）、`src/entries/service.ts`（start/stop/status）、`src/entries/supervisor.ts`（看管循环与 reload）、`src/entries/reload.ts`（`steve-reload` 入口）。
 
 ## 相关代码
 
@@ -59,6 +59,6 @@ Windows 没有 systemd，也**没有 `SIGTERM` 可发**，所以这块是按平�
 | 常驻服务主体 | `src/entries/serve.ts` |
 | `start` / `stop` / `status` | `src/entries/service.ts` |
 | 看管循环与 reload | `src/entries/supervisor.ts` |
-| pidfile 协议与跨平台停进程 | `src/features/service-runtime.ts` |
-| 触发器引擎 | `src/features/trigger.ts` |
-| 后台审批闸门 | `src/features/approval.ts` |
+| pidfile 协议与跨平台停进程 | `src/features/service/runtime.ts` |
+| 触发器引擎 | `src/features/trigger/engine.ts` |
+| 后台审批闸门 | `src/features/policy/approval.ts` |
