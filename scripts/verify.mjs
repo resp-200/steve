@@ -116,6 +116,7 @@ run("事件投影（projection）", "node", ["scripts/projection-test.mjs"]);
 run("环境快照（environment）", "node", ["scripts/environment-test.mjs"]);
 run("运行执行器（worker）", "node", ["scripts/worker-test.mjs"]);
 run("MCP", "node", ["scripts/mcp-test.mjs"]);
+run("MCP 热加载（mcp-hot）", "node", ["scripts/mcp-hot-test.mjs"]);
 
 if (!fast) {
 	console.log(`\n── 启动 mock(${MOCK_PORT}) + ACP(${ACP_PORT}) ${"─".repeat(12)}`);

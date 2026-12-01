@@ -248,6 +248,11 @@ button { cursor: pointer; }
 .small { font-size: 12px; }
 .mono { font-family: var(--mono); }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mcp-row { align-items: flex-start; justify-content: space-between; padding: 12px 0; border-top: 1px solid var(--border); gap: 14px; }
+.mcp-row:first-child { border-top: 0; padding-top: 0; }
+.mcp-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 260px; }
+.mcp-main .mono { word-break: break-all; }
+.mcp-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px; }
 .stat { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; min-width: 0; }
@@ -570,6 +575,7 @@ pre.code {
         <a class="nav-item" href="#gateways" data-view="gateways"><span class="nav-icon" aria-hidden="true">🌉</span><span>网关</span></a>
         <a class="nav-item" href="#search" data-view="search"><span class="nav-icon" aria-hidden="true">🔍</span><span>联网搜索</span></a>
         <a class="nav-item" href="#permissions" data-view="permissions"><span class="nav-icon" aria-hidden="true">🛡️</span><span>权限与审批</span></a>
+        <a class="nav-item" href="#mcp" data-view="mcp"><span class="nav-icon" aria-hidden="true">🔌</span><span>MCP 服务</span></a>
         <a class="nav-item" href="#schedules" data-view="schedules"><span class="nav-icon" aria-hidden="true">⏰</span><span>定时任务</span></a>
         <a class="nav-item" href="#system" data-view="system"><span class="nav-icon" aria-hidden="true">⚙️</span><span>系统</span></a>
       </nav>
@@ -673,6 +679,74 @@ pre.code {
               </div>
             </div>
             <ul class="plain-list" id="permBlocked"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- MCP 服务 -->
+      <section class="view" id="view-mcp" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">MCP 服务</h1>
+            <p class="page-desc">给史蒂夫接外部工具的地方。保存后立刻生效，不用重启——下一条消息就能用上新工具。</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn secondary small" id="mcpReloadBtn">刷新</button>
+          </div>
+        </div>
+
+        <div class="banner warn" id="mcpProblemBanner" hidden>
+          <span aria-hidden="true">⚠️</span>
+          <span>文件里有读不了的条目：<span id="mcpProblems" class="mono small"></span></span>
+        </div>
+
+        <div class="stack">
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">已配置的 MCP 服务</div>
+                <div class="card-sub">存在 <span class="mono" id="mcpFile">~/.steve/mcp.json</span>，改这个文件和控制台是同一件事。</div>
+              </div>
+              <span id="mcpBadge" class="badge muted">加载中</span>
+            </div>
+            <div id="mcpList"><div class="empty">还没有配置 MCP 服务。</div></div>
+          </div>
+
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">添加 / 修改</div>
+                <div class="card-sub">名字用来做工具前缀（<span class="mono">mcp__&lt;名字&gt;__&lt;工具&gt;</span>）；命令是要跑的可执行文件。</div>
+              </div>
+            </div>
+            <form id="mcpForm" novalidate>
+              <div class="field">
+                <label for="mcpName">名字</label>
+                <input id="mcpName" type="text" class="mono" placeholder="filesystem" autocomplete="off">
+                <span class="hint">同一名字会被覆盖。</span>
+              </div>
+              <div class="field">
+                <label for="mcpCommand">命令</label>
+                <input id="mcpCommand" type="text" class="mono" placeholder="npx" autocomplete="off">
+                <span class="hint">写 PATH 里能找到的程序；绝对路径也行。</span>
+              </div>
+              <div class="field">
+                <label for="mcpArgs">参数</label>
+                <input id="mcpArgs" type="text" class="mono" placeholder="-y @modelcontextprotocol/server-filesystem ~/notes" autocomplete="off">
+                <span class="hint">空格分隔，需要带空格的值用双引号包起来，例如 <span class="mono">"/path/with space"</span>。</span>
+              </div>
+              <div class="field">
+                <div class="label-row">
+                  <label for="mcpEnv">环境变量</label>
+                  <span class="hint">每行一个 <span class="mono">KEY=VALUE</span>，机会原样拿到。</span>
+                </div>
+                <textarea id="mcpEnv" class="mono" rows="3" placeholder="NOTES_DIR=/Users/you/notes"></textarea>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="mcpSaveBtn">保存并立即生效</button>
+                <button type="button" class="btn ghost" id="mcpResetBtn">清空表单</button>
+              </div>
+            </form>
           </div>
         </div>
       </section>
@@ -1178,7 +1252,7 @@ pre.code {
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -1201,6 +1275,8 @@ pre.code {
     permissions: null,
     permissionLevel: "workspace",
     permissionDirs: [],
+    mcp: null,
+    mcpServers: [],
     approvals: [],
     approvalsTimer: null,
     schedules: [],
@@ -1550,6 +1626,7 @@ pre.code {
     else if (state.current === "gateways") loadGateways();
     else if (state.current === "search") loadSearch();
     else if (state.current === "permissions") loadPermissions();
+    else if (state.current === "mcp") loadMcp();
     else if (state.current === "schedules") loadSchedules();
     else if (state.current === "system") loadSystem();
     else loadOverview();
@@ -2332,6 +2409,218 @@ pre.code {
       clearInterval(state.approvalsTimer);
       state.approvalsTimer = null;
     }
+  }
+
+  /* ---------- MCP 服务 ---------- */
+
+  function loadMcp() {
+    return api("/admin/api/mcp").then(function (data) {
+      state.mcp = data || {};
+      state.mcpServers = Array.isArray(data && data.servers) ? data.servers : [];
+      renderMcp();
+    }).catch(fail);
+  }
+
+  function renderMcp() {
+    var data = state.mcp || {};
+    var file = byId("mcpFile");
+    if (file && data.file) file.textContent = data.file;
+    var problems = Array.isArray(data.problems) ? data.problems : [];
+    var banner = byId("mcpProblemBanner");
+    var problemsNode = byId("mcpProblems");
+    if (banner) banner.hidden = problems.length === 0;
+    if (problemsNode) problemsNode.textContent = problems.join("　");
+
+    var connected = 0;
+    for (var i = 0; i < state.mcpServers.length; i++) {
+      if (state.mcpServers[i] && state.mcpServers[i].status && state.mcpServers[i].status.status === "connected") connected++;
+    }
+    var badge = byId("mcpBadge");
+    if (badge) {
+      badge.className = "badge " + (state.mcpServers.length === 0 ? "muted" : connected === state.mcpServers.length ? "ok" : "warn");
+      badge.textContent = state.mcpServers.length === 0 ? "未配置" : connected + "/" + state.mcpServers.length + " 已连接";
+    }
+
+    var list = byId("mcpList");
+    if (!list) return;
+    if (!state.mcpServers.length) {
+      list.innerHTML = '<div class="empty">还没有配置 MCP 服务。在下面加一个，保存后立即可用。</div>';
+      return;
+    }
+    list.innerHTML = state.mcpServers.map(function (server, index) {
+      var status = (server && server.status) || {};
+      var entry = (server && server.entry) || {};
+      var tone = status.status === "connected" ? "ok" : status.status === "failed" ? "danger" : "warn";
+      var stateText = status.status === "connected" ? "已连接" : status.status === "failed" ? "连接失败" : status.status === "unsupported" ? "不支持的传输方式" : "未连接";
+      var tools = Array.isArray(status.tools) ? status.tools : [];
+      var command = [entry.command].concat(Array.isArray(entry.args) ? entry.args : []).join(" ");
+      var envKeys = entry.env && typeof entry.env === "object" ? Object.keys(entry.env) : [];
+      return '<div class="row mcp-row"><div class="mcp-main">' +
+        '<div class="row"><b class="mono">' + escapeHtml(server.name) + '</b><span class="badge ' + tone + '">' + escapeHtml(stateText) + "</span></div>" +
+        '<div class="muted small mono">' + escapeHtml(command) + "</div>" +
+        (envKeys.length ? '<div class="muted small">环境变量：' + escapeHtml(envKeys.join(", ")) + "</div>" : "") +
+        (tools.length ? '<div class="muted small">' + tools.length + " 个工具：" + escapeHtml(tools.join(", ")) + "</div>" : "") +
+        (status.error ? '<div class="small danger">' + escapeHtml(status.error) + "</div>" : "") +
+        '</div><div class="mcp-actions">' +
+        '<button type="button" class="btn ghost small" data-mcp-edit="' + index + '">编辑</button>' +
+        '<button type="button" class="btn ghost small" data-mcp-remove="' + index + '">移除</button>' +
+        "</div></div>";
+    }).join("");
+  }
+
+  /** Splits an arguments line, honouring double quotes the way a shell would for simple values. */
+  function splitArgs(text) {
+    var out = [];
+    var current = "";
+    var quoted = false;
+    var value = String(text || "");
+    for (var i = 0; i < value.length; i++) {
+      var ch = value.charAt(i);
+      if (ch === '"') {
+        quoted = !quoted;
+        continue;
+      }
+      if (!quoted && (ch === " " || ch === TAB)) {
+        if (current !== "") {
+          out.push(current);
+          current = "";
+        }
+        continue;
+      }
+      current += ch;
+    }
+    if (current !== "") out.push(current);
+    return out;
+  }
+
+  function parseEnv(text) {
+    var env = {};
+    var lines = String(text || "").split(NEWLINE);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (line === "" || line.charAt(0) === "#") continue;
+      var at = line.indexOf("=");
+      if (at <= 0) continue;
+      env[line.slice(0, at).trim()] = line.slice(at + 1);
+    }
+    return env;
+  }
+
+  function mcpEntryFromForm() {
+    var args = splitArgs((byId("mcpArgs") || {}).value);
+    var env = parseEnv((byId("mcpEnv") || {}).value);
+    var entry = { command: String((byId("mcpCommand") || {}).value || "").trim() };
+    if (args.length) entry.args = args;
+    if (Object.keys(env).length) entry.env = env;
+    return entry;
+  }
+
+  function fillMcpForm(index) {
+    var server = state.mcpServers[index];
+    if (!server) return;
+    var entry = server.entry || {};
+    var nameNode = byId("mcpName");
+    if (nameNode) nameNode.value = server.name || "";
+    var commandNode = byId("mcpCommand");
+    if (commandNode) commandNode.value = entry.command || "";
+    var argsNode = byId("mcpArgs");
+    if (argsNode) {
+      argsNode.value = (Array.isArray(entry.args) ? entry.args : []).map(function (arg) {
+        return arg.indexOf(" ") >= 0 ? '"' + arg + '"' : arg;
+      }).join(" ");
+    }
+    var envNode = byId("mcpEnv");
+    if (envNode) {
+      var env = entry.env && typeof entry.env === "object" ? entry.env : {};
+      envNode.value = Object.keys(env).map(function (key) { return key + "=" + env[key]; }).join(NEWLINE);
+    }
+  }
+
+  function resetMcpForm() {
+    ["mcpName", "mcpCommand", "mcpArgs", "mcpEnv"].forEach(function (id) {
+      var node = byId(id);
+      if (node) node.value = "";
+    });
+  }
+
+  function saveMcpForm(event) {
+    if (event) event.preventDefault();
+    var name = String((byId("mcpName") || {}).value || "").trim();
+    if (name === "") {
+      toast("先给这个 MCP 服务起个名字", "warn");
+      return;
+    }
+    var entry = mcpEntryFromForm();
+    if (!entry.command) {
+      toast("还没有填命令", "warn");
+      return;
+    }
+    var next = state.mcpServers.map(function (server) {
+      return { name: server.name, entry: server.entry };
+    });
+    var replaced = false;
+    for (var i = 0; i < next.length; i++) {
+      if (next[i].name === name) {
+        next[i] = { name: name, entry: entry };
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) next.push({ name: name, entry: entry });
+    var button = byId("mcpSaveBtn");
+    if (button) button.disabled = true;
+    api("/admin/api/mcp/save", { method: "POST", body: { servers: next } }).then(function (data) {
+      if (data && data.ok === false) {
+        toast(data.error || "保存失败", "warn");
+        return;
+      }
+      toast("已生效：" + name + "，下一条消息就能用", "ok");
+      resetMcpForm();
+      if (data && Array.isArray(data.servers)) {
+        state.mcp = data;
+        state.mcpServers = data.servers;
+        renderMcp();
+      } else {
+        loadMcp();
+      }
+    }).catch(fail).then(function () {
+      if (button) button.disabled = false;
+    });
+  }
+
+  function removeMcp(index) {
+    var server = state.mcpServers[index];
+    if (!server) return;
+    if (typeof window !== "undefined" && window.confirm("移除 " + server.name + "？它的工具会立刻下架，正在跑的这一轮不受影响。") === false) return;
+    var next = state.mcpServers.filter(function (item, at) { return at !== index; }).map(function (item) {
+      return { name: item.name, entry: item.entry };
+    });
+    api("/admin/api/mcp/save", { method: "POST", body: { servers: next } }).then(function (data) {
+      if (data && data.ok === false) {
+        toast(data.error || "移除失败", "warn");
+        return;
+      }
+      toast("已移除 " + server.name, "ok");
+      if (data && Array.isArray(data.servers)) {
+        state.mcp = data;
+        state.mcpServers = data.servers;
+        renderMcp();
+      } else {
+        loadMcp();
+      }
+    }).catch(fail);
+  }
+
+  function onMcpListClick(event) {
+    var target = event.target;
+    if (!target || !target.getAttribute) return;
+    var edit = target.getAttribute("data-mcp-edit");
+    if (edit !== null) {
+      fillMcpForm(Number(edit));
+      return;
+    }
+    var remove = target.getAttribute("data-mcp-remove");
+    if (remove !== null) removeMcp(Number(remove));
   }
 
   function loadPermissions() {
@@ -3227,6 +3516,21 @@ pre.code {
     });
     var permDirs = byId("permDirs");
     if (permDirs) permDirs.addEventListener("click", onPermissionDirClick);
+    var mcpForm = byId("mcpForm");
+    if (mcpForm) mcpForm.addEventListener("submit", saveMcpForm);
+    var mcpList = byId("mcpList");
+    if (mcpList) mcpList.addEventListener("click", onMcpListClick);
+    var mcpResetBtn = byId("mcpResetBtn");
+    if (mcpResetBtn) mcpResetBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      resetMcpForm();
+    });
+    var mcpReloadBtn = byId("mcpReloadBtn");
+    if (mcpReloadBtn) mcpReloadBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      loadMcp();
+    });
+
     var permReloadBtn = byId("permReloadBtn");
     if (permReloadBtn) permReloadBtn.addEventListener("click", function () {
       loadPermissions();

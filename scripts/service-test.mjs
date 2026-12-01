@@ -188,6 +188,33 @@ try {
 	await waitFor(serviceAnswers, { timeout: 25_000, label: "the console-triggered service to answer" });
 	check("the service is back after the console restart", await serviceAnswers());
 
+	/* ---------- a restart while a run is in flight must not deadlock ---------- */
+
+	// The failure this guards: the old process waits for its worker to drain, the
+	// worker waits for the run that is asking for the restart, and `steve-reload`
+	// gives up after 15s — leaving no service at all. Asking for a restart while a
+	// message is still running is exactly what a person does when they say
+	// "restart yourself".
+	const stream = await fetch(`http://127.0.0.1:${PORT}/streams`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ cwd: workspace }),
+	}).then((response) => response.json());
+	const inFlightPid = recordedPid();
+	void fetch(`http://127.0.0.1:${PORT}/streams/${stream.streamId}/messages`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ text: "写一首很长的诗，越长越好" }),
+	}).catch(() => undefined);
+	await sleep(400);
+	const busyRestart = await fetch(`http://127.0.0.1:${PORT}/admin/api/system/restart`, { method: "POST" });
+	await busyRestart.text();
+	const replaced = await waitFor(() => recordedPid() !== inFlightPid, { timeout: 25_000, label: "a restart with a run in flight" }).catch(() => false);
+	check("重启时有运行中的消息也不卡住", replaced !== false, `pid ${inFlightPid} -> ${recordedPid()}`);
+	check("运行中的消息被放下的旧进程真的退出了", inFlightPid !== undefined && !isProcessAlive(inFlightPid), `pid ${inFlightPid}`);
+	await waitFor(serviceAnswers, { timeout: 25_000, label: "the service to come back" }).catch(() => false);
+	check("这种重启之后服务还能起来", await serviceAnswers());
+
 	/* ---------- stop ---------- */
 
 	const runningPid = recordedPid();

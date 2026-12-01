@@ -67,6 +67,14 @@ export interface SubmitResult {
 }
 
 /** A run currently executing (or waiting for its slot) inside the worker. */
+/** A run that was still busy when `drain` gave up, for the shutdown log. */
+export interface AbandonedRun {
+	streamId: string;
+	runId: string;
+	mode: "foreground" | "background";
+	startedAt: number;
+}
+
 export interface ActiveRun {
 	streamId: string;
 	runId: string;
@@ -190,8 +198,12 @@ export interface RunWorker {
 	 * of listening for their own events, so they cannot miss an early failure.
 	 */
 	wait(runId: string): Promise<RunTerminal>;
-	/** Waits until every running and queued run settled. */
-	drain(): Promise<void>;
+	/**
+	 * Waits until every running and queued run settled. With a `timeoutMs` it
+	 * gives up and resolves anyway, listing what was still busy — a shutdown must
+	 * not hang on a run that started the shutdown itself.
+	 */
+	drain(options?: { timeoutMs?: number }): Promise<AbandonedRun[]>;
 	active(): ActiveRun[];
 }
 
@@ -630,16 +642,40 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 		return waiter.promise;
 	};
 
-	const drain = async (): Promise<void> => {
-		while (running.size > 0 || queue.length > 0) {
+	const drain = async (options: { timeoutMs?: number } = {}): Promise<AbandonedRun[]> => {
+		const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+		const expired = (): boolean => deadline !== undefined && Date.now() >= deadline;
+		// Races one batch of runs against the remaining budget. A timer that loses
+		// the race is cleared so the process can still exit on its own.
+		const step = async (): Promise<void> => {
 			const settled = [...running.values()].map((run) => run.settled);
 			if (settled.length === 0) {
-				startNext();
+				// Nothing started yet: run whatever is queued, then look again.
+				if (queue.length > 0 && !expired()) startNext();
 				await Promise.resolve();
-				continue;
+				return;
 			}
-			await Promise.race(settled);
-		}
+			if (deadline === undefined) {
+				await Promise.race(settled);
+				return;
+			}
+			let timer: NodeJS.Timeout | undefined;
+			try {
+				await Promise.race([
+					Promise.race(settled),
+					new Promise<void>((resolve) => {
+						timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+						timer.unref?.();
+					}),
+				]);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
+		};
+		while ((running.size > 0 || queue.length > 0) && !expired()) await step();
+		// Queued runs that never started are not "abandoned in flight": report only
+		// what was actually executing, since that is what a log line can explain.
+		return [...running.values()].map(({ streamId, runId, mode, startedAt }) => ({ streamId, runId, mode, startedAt }));
 	};
 
 	return {

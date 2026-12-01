@@ -1,0 +1,28 @@
+# docs —— 模块详细文档
+
+本目录放**各模块的详细功能介绍**：它做什么、怎么用、有哪些配置、实现上容易踩的坑。
+项目整体介绍见 [README](../README.md)；编码规范见 [AGENTS.md](../AGENTS.md) 与 [specs/](../specs/)；
+面向使用者的专题操作手册见 [doc/](../doc/README.md)。
+
+## 索引
+
+| 文档 | 主题 | 主要内容 |
+| --- | --- | --- |
+| [architecture.md](./architecture.md) | 架构与数据流 | 五层分层、目录地图、一次对话的完整数据流 |
+| [agent-core.md](./agent-core.md) | 内核与模型接入 | `createKernelAgent`、`StreamFn`、系统提示词四层、失败重试、上下文窗口与压缩 |
+| [cli.md](./cli.md) | 终端 CLI | REPL、单次提问、slash 命令、续期 |
+| [tools.md](./tools.md) | 本地工具 | 读 / 写 / 改 / 搜 / 跑命令；路径收敛、截断、超时、diff 预览 |
+| [permissions.md](./permissions.md) | 权限与审批 | 三档等级、审批申请的形状、不弹窗的原因、实现位置 |
+| [web-tools.md](./web-tools.md) | 联网能力 | `web_search` / `web_fetch`、搜索厂商、SSRF 与限制 |
+| [plugins-and-mcp.md](./plugins-and-mcp.md) | 插件与 MCP | 插件发现、四类钩子、三类贡献；MCP server 接入与工具映射 |
+| [acp.md](./acp.md) | ACP 服务端 | 启动、传输、协议 ↔ pi 映射、会话持久化、打包分发、测试与抓包 |
+| [serve.md](./serve.md) | 常驻服务 | `steve-serve` HTTP/SSE、watch 触发器、后台审批；`steve start/stop`、退出码 75 |
+| [channels.md](./channels.md) | 消息渠道 | 飞书机器人（回调 / 长连接 / 卡片）与微信 ClawBot |
+| [personal-agent.md](./personal-agent.md) | Personal Agent | 事件总线、运行执行器、状态折叠、按受众投影、主动 Watch（技术方案与实施记录） |
+| [decisions.md](./decisions.md) | 决策记录 | 「看起来可以更简单但没这么做」的决定：决策 / 原因 / 代价 |
+| [roadmap.md](./roadmap.md) | 接下来 | 按插件化判据排出的待办与状态 |
+
+## 写文档的规矩
+
+- 一个模块一页；页内只写这个模块的事，跨模块的约定写进 [specs/](../specs/)。
+- 新能力 = 代码 + 本目录对应页 + 测试脚本，三件套缺一不算完成（[specs/09](../specs/09-docs-and-release.md)）。
