@@ -148,6 +148,16 @@ const anthropicToolCall = (toolName, input) =>
  * can be exercised offline: "read <abs path>", "write <abs path>", "run ...".
  */
 function planToolCall(text) {
+	// Skills are opened by name, not by path: "打开技能 <name>" makes the mock call
+	// the `skill` tool so the two-step disclosure can be exercised offline. Checked
+	// first because the name is also what the description matches on.
+	const skillName = (text.match(/(?:\u6253\u5f00\u6280\u80fd|open-skill)\s*[:\uff1a]?\s*\"?([a-z0-9][a-z0-9._-]*)/i) ?? [])[1];
+	if (skillName) {
+		// The colon is optional: people (and the test scripts) write both
+		// "附件文件：templates.md" and "附件文件 templates.md".
+		const file = (text.match(/(?:\u9644\u4ef6\u6587\u4ef6|file)\s*[:\uff1a]?\s*\"?([\w./-]+)/i) ?? [])[1];
+		return { name: "skill", input: file ? { name: skillName, file } : { name: skillName } };
+	}
 	const path = (text.match(/\/[^\s"'`,;)]+/) ?? [])[0];
 	if (/\b(read|cat|open)\b/i.test(text) && path) return { name: "read_file", input: { path, limit: 20 } };
 	if (/\b(write|save|create)\b/i.test(text) && path) return { name: "write_file", input: { path, content: "hello from the mock model\n" } };
@@ -313,7 +323,14 @@ createServer((req, res) => {
 					: Array.isArray(raw)
 						? raw.map((block) => (typeof block === "string" ? block : block?.text ?? "")).join("\n")
 						: "";
-			const quoted = system.includes("# 用户的额外要求") ? "系统提示词包含角色设定：是" : "系统提示词包含角色设定：否";
+			// Role, plus a marker for each optional layer, on one line so a test can
+			// assert "the catalog is in the prompt, the body is not" without guessing
+			// at formatting.
+			const layers = [
+				`角色设定：${system.includes("# 用户的额外要求") ? "是" : "否"}`,
+				`技能目录：${system.includes("# 可用技能") ? "有" : "无"}`,
+			];
+			const quoted = `系统提示词包含${layers.join(" · ")}`;
 			const events = pathname.endsWith("/messages")
 				? anthropicText(quoted)
 				: responsesApi

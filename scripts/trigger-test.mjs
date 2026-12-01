@@ -274,7 +274,7 @@ async function configChecks(log, scratchDir) {
 }
 
 async function fsChecks(log, scratchDir) {
-	const engine = createTriggerEngine({ log, cwd: scratchDir, roots: [scratchDir], logger: () => {} });
+	const engine = createTriggerEngine({ log, cwd: scratchDir, roots: [scratchDir], logger: (message) => console.log(`  · ${message}`) });
 	engine.register({
 		name: "fs-change",
 		spec: {
@@ -289,6 +289,14 @@ async function fsChecks(log, scratchDir) {
 	});
 	await engine.start();
 	const note = join(scratchDir, "note.txt");
+	// `fs.watch` on macOS reports changes made immediately after the watcher is
+	// created unreliably, and a *write that creates* the file is exactly that case.
+	// Creating it first makes this test about "a change fires the trigger", which is
+	// what it claims to check; creation itself is covered by the rename assertion
+	// below. Without this the check went red once under a full-suite run and passed
+	// on its own every time.
+	writeFileSync(note, "zero");
+	await sleep(300);
 	writeFileSync(note, "one");
 	await waitFor(async () => (await log.read("files", 1)).some((event) => event.type === "trigger.fired"), 5000);
 	let events = await log.read("files", 1);

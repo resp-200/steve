@@ -111,6 +111,11 @@ export interface ComposePromptOptions {
 	identity?: string;
 	/** Per-session facts. */
 	details?: PromptDetails;
+	/**
+	 * The skill catalog — names and one-line descriptions only. Bodies stay out
+	 * until the model asks for one, which is the entire point of a skill.
+	 */
+	skills?: string;
 }
 
 /**
@@ -127,6 +132,10 @@ export function composeSystemPrompt(options: ComposePromptOptions): string {
 	if (persona !== undefined && persona !== "") layers.push(`# 用户的额外要求\n${persona}`);
 
 	layers.push(SCENE_PROMPTS[options.scene]);
+
+	// Before the details: what the agent can do outranks where it is.
+	const skills = options.skills?.trim();
+	if (skills !== undefined && skills !== "") layers.push(skills);
 
 	const details: string[] = [];
 	const cwd = options.details?.cwd?.trim();

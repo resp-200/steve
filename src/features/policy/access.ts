@@ -22,7 +22,7 @@ export type PermissionLevel = "readonly" | "workspace" | "full";
 export const PERMISSION_LEVELS: readonly PermissionLevel[] = ["readonly", "workspace", "full"];
 
 /** Tools that only read. Everything else is a write as far as the policy cares. */
-export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read_file", "glob", "grep", "view_image", "list_dir"]);
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read_file", "glob", "grep", "view_image", "list_dir", "skill"]);
 
 /** Tools that run a command; the ones with a name that implies a shell. */
 const COMMAND_TOOLS: ReadonlySet<string> = new Set(["run_command", "bash", "shell", "exec"]);

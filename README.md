@@ -6,13 +6,14 @@
 ## 能做什么
 
 - **终端里流式输出**文本与思考过程（thinking），单次提问或 REPL。
-- **9 个内置工具**：6 个本地工具（读 / 写 / 改 / 搜 / 跑命令，写与执行要批准）+ 2 个联网工具 + 1 个演示工具，支持并行工具调用。
+- **10 个内置工具**：6 个本地工具（读 / 写 / 改 / 搜 / 跑命令，写与执行要批准）+ 2 个联网工具 + 技能工具 + 1 个演示工具，支持并行工具调用。
 - **开箱即用的联网**：`web_search`（无 key 走 DuckDuckGo，配 key 换成 Tavily / Exa / Brave）与 `web_fetch`；内网地址一律拒绝。
 - **三种线上协议，切换只改 `.env`**：`anthropic-messages`、`openai-completions`、`openai-responses`。
 - **失败自动重试**，并把失败轮次从上下文里剔除后再重试；上下文满了自动压缩。
 - **ACP（Agent Client Protocol）**：stdio + Streamable HTTP/WebSocket 两种传输。
 - **常驻服务 `steve-serve`**：事件日志、运行执行器、watch 触发器（事件 / 文件 / 定时 / webhook）、HTTP/SSE，自带管理后台 `/admin`。
 - **权限与审批**：三档等级，控制台 / 飞书 / 微信三处都能批准；毁灭性命令在任何等级下都被拒绝。
+- **技能（Skill）**：`~/.steve/skills/<name>/SKILL.md` 就是一份按需加载的操作手册 —— 系统提示里只有名字和一句话用途，模型需要时才用 `skill` 工具读正文、再读同目录附件；改动与新增即时生效，控制台「技能」页可查看、详情、新建。
 - **MCP 热加载**：`~/.steve/mcp.json` 里加/改/删 server 立即生效，控制台「MCP 服务」页也能直接配；不重启、不抖工具表，`/mcp` 在控制台、飞书、微信、HTTP 里都能问。
 - **插件化**：一切能力走插件（`registerTool` / `registerCommand` / `registerMcpServer` / `registerTrigger`），CLI 与 ACP 两端同时生效。
 - **零运行时依赖**（pi 两个包 + ACP SDK），另带离线 mock server 与 ACP 客户端脚本方便本地验证。
@@ -56,7 +57,7 @@ LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://127.0.0.1:8899/anthropic 
 | --- | --- | --- |
 | L1 入口 | `src/entries/` | CLI、ACP 启动参数、常驻服务 `serve.ts`、管理后台 |
 | L2 协议 | `src/protocols/` | ACP 服务端、HTTP/SSE 基础层、飞书机器人 |
-| L3 功能 | `src/features/` | 会话运行时、事件日志与折叠、投影、权限、本地 / 联网工具、worker、触发器 |
+| L3 功能 | `src/features/` | 会话运行时、事件日志与折叠、投影、权限、技能、本地 / 联网工具、worker、触发器 |
 | L3′ 拓展 | `src/extensions/` | 插件宿主 + 内置插件（一切能力都由插件贡献） |
 | L4 内核 | `src/kernel/` | **唯一**装配 pi `Agent` 的地方 |
 | L5 模型 | `src/model/` | pi-ai 对接：配置、`Model` 构造、`StreamFn` |
@@ -89,7 +90,7 @@ LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://127.0.0.1:8899/anthropic 
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/](docs/README.md) | **各模块的详细功能介绍**（架构、内核、CLI、工具、权限、联网、插件与 MCP、ACP、常驻服务、渠道、Personal Agent、决策记录、路线图） |
+| [docs/](docs/README.md) | **各模块的详细功能介绍**（架构、内核、CLI、工具、权限、技能、联网、插件与 MCP、ACP、常驻服务、渠道、Personal Agent、决策记录、路线图） |
 | [doc/](doc/README.md) | 面向使用者的专题手册：模型接入、ACP server、MCP、插件开发、常驻服务、管理后台、配置、跨平台、发布 |
 
 常用入口：
@@ -98,12 +99,13 @@ LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://127.0.0.1:8899/anthropic 
 - 让编辑器连上 → [doc/acp-server.md](doc/acp-server.md)
 - 用 HTTP/SSE 接自己的前端 → [doc/serve.md](doc/serve.md)
 - 接一个 MCP server → [doc/mcp.md](doc/mcp.md)
+- 教它一套流程（技能）→ [docs/skills.md](docs/skills.md)
 - 写插件 → [doc/plugins.md](doc/plugins.md)
 
 ## 状态与限制
 
-- macOS 上全量验证通过（30 个测试脚本 + headless Chrome 端到端）；**Windows 分支按平台语义编写，未在真机实测**，首次在 Windows 上跑请先 `npm run verify -- --fast`。
-- 当前版本 0.1.8。路线图：[docs/roadmap.md](docs/roadmap.md)。
+- macOS 上全量验证通过（31 个测试脚本 + headless Chrome 端到端）；**Windows 分支按平台语义编写，未在真机实测**，首次在 Windows 上跑请先 `npm run verify -- --fast`。
+- 当前版本 0.1.9。路线图：[docs/roadmap.md](docs/roadmap.md)。
 
 ## 许可证
 
