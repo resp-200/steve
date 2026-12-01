@@ -72,6 +72,7 @@ features/session/               会话状态的读写与回放
   projection.ts                 事件投影：同一事件流按受众（user / full / audit / internal）收窄
   session-store.ts              会话存储：JSONL 为准 + 过渡期 `<id>.json` 兼容产物
   policy.ts                     会话策略装配：modelInfo() + workspacePolicy()（两个前端共用）
+  trace.ts                      执行轨迹：事件 -> 请求/运行/轮/工具四层（因果边成树），耗时由 ts 相减；参数默认脱敏
 features/config/                配置的读取与热更新
   load.ts                       `~/.steve/admin.json` / `.env` 读写、供应商 -> AppConfig、密钥掩码
   live.ts                       运行时模型配置：每次解析「现在该用哪个模型」，没有可用模型是一种状态而不是异常

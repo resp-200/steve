@@ -218,9 +218,21 @@ function toolResultText(messages) {
 	return undefined;
 }
 
-function streamEvents(res, events, delayMs = 12) {
+/**
+ * Per-event delay. `MOCK_SLOW_MS` stretches every reply, which is how a test gets
+ * a turn that is still in flight when the next message arrives — the only way to
+ * exercise "fold this into the answer already coming" without racing a fast mock.
+ */
+const SLOW_MS = Number(process.env.MOCK_SLOW_MS ?? 12);
+// The first event of a reply can be held back on its own, so a caller that needs
+// the turn to stay open longer does not have to slow every chunk down to a crawl.
+const SLOW_FIRST_MS = Number(process.env.MOCK_SLOW_FIRST_MS ?? 0);
+
+function streamEvents(res, events, delayMs = SLOW_MS) {
 	res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
 	let index = 0;
+	// Only the opening event is held back; everything after runs at the normal
+	// pace, so a test can hold a turn open without making the reply crawl.
 	const timer = setInterval(() => {
 		if (index >= events.length) {
 			clearInterval(timer);
@@ -228,7 +240,30 @@ function streamEvents(res, events, delayMs = 12) {
 			return;
 		}
 		res.write(events[index++]);
+		if (index === events.length) {
+			clearInterval(timer);
+			res.end();
+		}
 	}, delayMs);
+	// A slow first event is a separate gate, not a different interval.
+	const firstDelay = SLOW_FIRST_MS - delayMs;
+	if (firstDelay > 0) {
+		clearInterval(timer);
+		setTimeout(() => {
+			const rest = setInterval(() => {
+				if (index >= events.length) {
+					clearInterval(rest);
+					res.end();
+					return;
+				}
+				res.write(events[index++]);
+				if (index === events.length) {
+					clearInterval(rest);
+					res.end();
+				}
+			}, delayMs);
+		}, firstDelay);
+	}
 }
 
 createServer((req, res) => {

@@ -258,6 +258,17 @@ button { cursor: pointer; }
 .skill-name { font-weight: 600; }
 .skill-desc { color: var(--text-muted); }
 .pre-block { white-space: pre-wrap; word-break: break-word; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; margin: 0; max-height: 420px; overflow: auto; }
+.trace-run { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 14px; }
+.trace-run:first-of-type { border-top: 0; padding-top: 0; margin-top: 0; }
+.trace-run-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.trace-turn { border-left: 2px solid var(--border); padding: 8px 0 8px 12px; margin-top: 10px; }
+.trace-turn-head { font-size: 12px; color: var(--text-faint); font-family: var(--mono); }
+.trace-text { margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
+.trace-tools { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.trace-tool { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; background: var(--bg-elevated); }
+.trace-tool > summary { cursor: pointer; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.trace-label { margin-top: 8px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-faint); }
+.trace-tool .pre-block { margin-top: 4px; max-height: 320px; }
 
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px; }
 .stat { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; min-width: 0; }
@@ -582,6 +593,7 @@ pre.code {
         <a class="nav-item" href="#permissions" data-view="permissions"><span class="nav-icon" aria-hidden="true">🛡️</span><span>权限与审批</span></a>
         <a class="nav-item" href="#mcp" data-view="mcp"><span class="nav-icon" aria-hidden="true">🔌</span><span>MCP 服务</span></a>
         <a class="nav-item" href="#skills" data-view="skills"><span class="nav-icon" aria-hidden="true">🧩</span><span>技能</span></a>
+        <a class="nav-item" href="#traces" data-view="traces"><span class="nav-icon" aria-hidden="true">🧭</span><span>执行轨迹</span></a>
         <a class="nav-item" href="#schedules" data-view="schedules"><span class="nav-icon" aria-hidden="true">⏰</span><span>定时任务</span></a>
         <a class="nav-item" href="#system" data-view="system"><span class="nav-icon" aria-hidden="true">⚙️</span><span>系统</span></a>
       </nav>
@@ -1082,6 +1094,61 @@ pre.code {
         </div>
       </section>
 
+      <!-- 执行轨迹 -->
+      <section class="view" id="view-traces" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">执行轨迹</h1>
+            <p class="page-desc">一条请求从进来到结束，中间跑了哪几轮、调了哪些工具、吃了什么参数、拿到什么结果。数据来自会话日志本身，没有额外开销；默认隐藏参数里的密钥，勾选「显示原文」才展开。</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn secondary small" id="traceReloadBtn">刷新</button>
+          </div>
+        </div>
+
+        <div class="card card-pad">
+          <div class="field">
+            <div class="label-row">
+              <label for="traceStream">会话</label>
+              <span class="hint">手输 streamId，或者从飞书／微信对话里直接打开。</span>
+            </div>
+            <div class="row">
+              <input id="traceStream" type="text" class="mono" placeholder="streamId，例如 43c4a80fe910" autocomplete="off">
+              <select id="traceChannel" class="mono">
+                <option value="">从对话打开…</option>
+              </select>
+              <button type="button" class="btn primary small" id="traceOpenBtn">查看</button>
+            </div>
+          </div>
+          <div class="row" id="traceRevealRow">
+            <label class="check"><input type="checkbox" id="traceReveal"> 显示原文（不脱敏）</label>
+            <span class="hint" id="traceMaskNote"></span>
+          </div>
+        </div>
+
+        <div class="banner danger" id="traceErrorBanner" hidden>
+          <span aria-hidden="true">⚠️</span>
+          <span id="traceError"></span>
+        </div>
+
+        <div class="stack" id="traceResult" hidden>
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title" id="traceTitle">轨迹</div>
+                <div class="card-sub" id="traceSummary"></div>
+              </div>
+              <span class="badge muted" id="traceBadge"></span>
+            </div>
+          </div>
+          <div id="traceBody"></div>
+        </div>
+
+        <div class="card card-pad" id="traceEmpty">
+          <div class="empty">还没有打开任何会话。手输一个 streamId，或者从上面的下拉框里挑一个最近的对话。</div>
+        </div>
+      </section>
+
       <!-- 定时任务 -->
       <section class="view" id="view-schedules" hidden>
         <div class="page-head">
@@ -1332,7 +1399,7 @@ pre.code {
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "traces", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -1365,6 +1432,10 @@ pre.code {
     schedules: [],
     reminderProblems: [],
     reminderCounts: null,
+    traceStreamId: "",
+    trace: null,
+    traceChannels: [],
+    traceReveal: false,
     watchFile: "",
     editingScheduleName: "",
     system: null,
@@ -1717,6 +1788,7 @@ pre.code {
     else if (state.current === "permissions") loadPermissions();
     else if (state.current === "mcp") loadMcp();
     else if (state.current === "skills") loadSkills();
+    else if (state.current === "traces") loadTraces();
     else if (state.current === "schedules") loadSchedules();
     else if (state.current === "system") loadSystem();
     else loadOverview();
@@ -2502,6 +2574,244 @@ pre.code {
   }
 
   /* ---------- MCP 服务 ---------- */
+
+  /* ---------- 执行轨迹 ---------- */
+
+  /**
+   * One request's chain, drawn from the stream log.
+   *
+   * The server does the walking; the page only draws. Two things it must not do:
+   * show raw arguments before the reader says they may (redaction is the
+   * server's default, reveal=1 is the opt-in), and pretend a still-running call
+   * is finished — the badge says which.
+   */
+  function loadTraces() {
+    // The picker first: the list of recently bound chats is what makes "open the
+    // Feishu conversation" a click instead of a hash somebody has to know.
+    return api("/admin/api/traces").then(function (data) {
+      state.traceChannels = (data && Array.isArray(data.channels)) ? data.channels : [];
+      renderTraceChannels();
+      if (state.traceStreamId) return openTrace(state.traceStreamId);
+      return undefined;
+    }).catch(fail);
+  }
+
+  function renderTraceChannels() {
+    var select = byId("traceChannel");
+    if (!select) return;
+    var channels = state.traceChannels || [];
+    var options = ['<option value="">从对话打开…</option>'];
+    for (var i = 0; i < channels.length; i += 1) {
+      var item = channels[i];
+      options.push('<option value="' + escapeHtml(item.streamId) + '">' + escapeHtml(item.label) + " · " + escapeHtml(String(item.streamId)) + "</option>");
+    }
+    select.innerHTML = options.join("");
+    if (channels.length === 0) select.options[0].textContent = "还没有收到过对话";
+  }
+
+  function openTrace(streamId) {
+    var id = String(streamId || "").trim();
+    if (!id) return Promise.resolve();
+    var url = "/admin/api/traces?streamId=" + encodeURIComponent(id);
+    if (state.traceReveal) url += "&reveal=1";
+    return api(url).then(function (data) {
+      state.traceStreamId = id;
+      state.trace = data || null;
+      var input = byId("traceStream");
+      if (input && document.activeElement !== input) input.value = id;
+      renderTrace();
+    }).catch(function (error) {
+      state.trace = null;
+      renderTrace();
+      showTraceError(errorTextOf(error));
+    });
+  }
+
+  function errorTextOf(error) {
+    if (error && error.message) return error.message;
+    return String(error || "打不开这个会话");
+  }
+
+  function showTraceError(text) {
+    var banner = byId("traceErrorBanner");
+    var node = byId("traceError");
+    if (banner) banner.hidden = false;
+    if (node) node.textContent = text;
+  }
+
+  function hideTraceError() {
+    var banner = byId("traceErrorBanner");
+    if (banner) banner.hidden = true;
+  }
+
+  /** Durations read better in words than in milliseconds once they pass a second. */
+  function formatDuration(ms) {
+    if (typeof ms !== "number" || isNaN(ms)) return "";
+    if (ms < 1000) return ms + "ms";
+    if (ms < 60000) return (ms / 1000).toFixed(1) + "s";
+    var minutes = Math.floor(ms / 60000);
+    var seconds = Math.round((ms % 60000) / 1000);
+    return minutes + "m" + (seconds ? seconds + "s" : "");
+  }
+
+  function formatTime(ts) {
+    if (!ts) return "—";
+    var date = new Date(Number(ts));
+    if (isNaN(date.getTime())) return "—";
+    var pad = function (value) { return (value < 10 ? "0" : "") + value; };
+    return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
+  }
+
+  function formatArgs(args) {
+    if (args === undefined) return "";
+    try { return JSON.stringify(args, null, 2); } catch (error) { return String(args); }
+  }
+
+  var TRACE_STATUS = {
+    running: { text: "运行中", tone: "warn" },
+    settled: { text: "完成", tone: "ok" },
+    failed: { text: "失败", tone: "danger" },
+    cancelled: { text: "已取消", tone: "muted" }
+  };
+
+  function renderTrace() {
+    var result = byId("traceResult");
+    var empty = byId("traceEmpty");
+    var data = state.trace;
+    hideTraceError();
+    var maskNote = byId("traceMaskNote");
+    if (maskNote) maskNote.textContent = (data && data.masked) ? "参数里的密钥已替换成 ***" : "显示的是原始参数";
+    var revealBox = byId("traceReveal");
+    if (revealBox) revealBox.checked = state.traceReveal === true;
+    if (!data) {
+      if (result) result.hidden = true;
+      if (empty) empty.hidden = false;
+      return;
+    }
+    if (result) result.hidden = false;
+    if (empty) empty.hidden = true;
+
+    var badge = byId("traceBadge");
+    if (badge) {
+      badge.textContent = (data.events || 0) + " 个事件";
+      badge.className = "badge muted";
+    }
+    var title = byId("traceTitle");
+    if (title) title.textContent = "会话 " + (data.streamId || "");
+    var summary = byId("traceSummary");
+    if (summary) summary.textContent = data.summaryLine || "";
+
+    var body = byId("traceBody");
+    if (!body) return;
+    var blocks = [];
+    var requests = Array.isArray(data.requests) ? data.requests : [];
+    if (requests.length === 0 && (!data.background || data.background.length === 0)) {
+      body.innerHTML = '<div class="card card-pad"><div class="empty">这个会话还没有任何运行记录。</div></div>';
+      return;
+    }
+    for (var i = 0; i < requests.length; i += 1) blocks.push(renderTraceRequest(requests[i]));
+    if (Array.isArray(data.background) && data.background.length > 0) {
+      blocks.push(renderTraceBackground(data.background, requests.length));
+    }
+    if (Array.isArray(data.compactions) && data.compactions.length > 0) blocks.push(renderTraceCompactions(data.compactions));
+    body.innerHTML = blocks.join("");
+  }
+
+  function renderTraceRequest(request) {
+    var runs = Array.isArray(request.runs) ? request.runs : [];
+    var html = ['<div class="card card-pad">'];
+    html.push('<div class="card-head"><div>');
+    html.push('<div class="card-title">' + escapeHtml(request.text || "（空消息）") + "</div>");
+    var meta = [formatTime(request.at), "#" + request.seq, runs.length + " 次运行"];
+    if (request.steerOf) meta.push("补充进运行中");
+    html.push('<div class="card-sub">' + escapeHtml(meta.join(" · ")) + "</div>");
+    html.push("</div></div>");
+    if (runs.length === 0) html.push('<div class="hint">这条消息没有引发运行（可能被合并进了后一条）。</div>');
+    for (var i = 0; i < runs.length; i += 1) html.push(renderTraceRun(runs[i]));
+    html.push("</div>");
+    return html.join("");
+  }
+
+  function renderTraceBackground(runs, offset) {
+    var html = ['<div class="card card-pad">'];
+    html.push('<div class="card-head"><div><div class="card-title">后台运行</div>');
+    html.push('<div class="card-sub">定时提醒、文件变化、webhook 之类不需要有人开口的运行。</div></div></div>');
+    for (var i = 0; i < runs.length; i += 1) html.push(renderTraceRun(runs[i]));
+    html.push("</div>");
+    return html.join("");
+  }
+
+  function renderTraceCompactions(list) {
+    var rows = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var item = list[i];
+      rows.push('<div class="hint">' + escapeHtml(formatTime(item.at)) + " 压缩：丢掉 " + item.droppedMessages +
+        " 条，保留 " + item.keptMessages + " 条，估算 " + item.beforeTokens + " → " + item.afterTokens + " tokens</div>");
+    }
+    return '<div class="card card-pad"><div class="card-head"><div><div class="card-title">上下文压缩</div>' +
+      '<div class="card-sub">摘要替换掉的历史，会出现在下一轮的系统提示里。</div></div></div>' + rows.join("") + "</div>";
+  }
+
+  function renderTraceRun(run) {
+    var status = TRACE_STATUS[run.status] || TRACE_STATUS.running;
+    var html = ['<div class="trace-run">'];
+    var meta = [formatTime(run.startedAt), run.mode === "background" ? "后台" : "前台"];
+    if (run.durationMs !== undefined) meta.push(formatDuration(run.durationMs));
+    meta.push((run.turns || []).length + " 轮");
+    html.push('<div class="trace-run-head"><span class="badge ' + status.tone + '">' + status.text + "</span>" +
+      '<span class="mono small">' + escapeHtml(run.runId || "") + "</span>" +
+      '<span class="hint">' + escapeHtml(meta.join(" · ")) + "</span></div>");
+    if (run.error) html.push('<div class="banner danger"><span aria-hidden="true">⚠️</span><span>' + escapeHtml(run.error) + "</span></div>");
+    var turns = Array.isArray(run.turns) ? run.turns : [];
+    for (var i = 0; i < turns.length; i += 1) html.push(renderTraceTurn(turns[i], i + 1));
+    html.push("</div>");
+    return html.join("");
+  }
+
+  function renderTraceTurn(turn, index) {
+    var html = ['<div class="trace-turn">'];
+    var meta = ["第 " + index + " 轮", formatTime(turn.startedAt)];
+    if (turn.durationMs !== undefined) meta.push(formatDuration(turn.durationMs));
+    if (turn.usage) meta.push("in " + turn.usage.input + " / out " + turn.usage.output);
+    if (turn.retries) meta.push("重试 " + turn.retries + " 次");
+    html.push('<div class="trace-turn-head">' + escapeHtml(meta.join(" · ")) + "</div>");
+    if (turn.text) html.push('<div class="trace-text">' + escapeHtml(turn.text) + "</div>");
+    if (turn.failed && turn.errorMessage) html.push('<div class="hint danger">' + escapeHtml(turn.errorMessage) + "</div>");
+    var tools = Array.isArray(turn.tools) ? turn.tools : [];
+    if (tools.length > 0) {
+      html.push('<div class="trace-tools">');
+      for (var i = 0; i < tools.length; i += 1) html.push(renderTraceTool(tools[i]));
+      html.push("</div>");
+    }
+    html.push("</div>");
+    return html.join("");
+  }
+
+  function renderTraceTool(tool) {
+    var tone = tool.status === "failed" ? "danger" : tool.status === "running" ? "warn" : "ok";
+    var label = tool.status === "failed" ? "失败" : tool.status === "running" ? "运行中" : "完成";
+    var head = tool.title || tool.name;
+    var html = ['<details class="trace-tool">'];
+    html.push("<summary>" +
+      '<span class="badge ' + tone + '">' + label + "</span> " +
+      '<span class="mono small">' + escapeHtml(head || "") + "</span>" +
+      (tool.kind ? ' <span class="hint">' + escapeHtml(tool.kind) + "</span>" : "") +
+      ' <span class="hint">' + escapeHtml(formatTime(tool.startedAt)) +
+      (tool.durationMs !== undefined ? " · " + formatDuration(tool.durationMs) : "") + "</span>" +
+      "</summary>");
+    if (tool.args !== undefined) {
+      html.push('<div class="trace-label">参数</div><pre class="mono small pre-block">' + escapeHtml(formatArgs(tool.args)) + "</pre>");
+    }
+    if (tool.output !== undefined) {
+      html.push('<div class="trace-label">' + (tool.error ? "错误" : "结果") + '</div><pre class="mono small pre-block">' + escapeHtml(tool.output) + "</pre>");
+    }
+    if (tool.details !== undefined) {
+      html.push('<div class="trace-label">详情</div><pre class="mono small pre-block">' + escapeHtml(formatArgs(tool.details)) + "</pre>");
+    }
+    if (tool.updates > 0) html.push('<div class="hint">过程中有 ' + tool.updates + " 次进度更新</div>");
+    html.push("</details>");
+    return html.join("");
+  }
 
   function loadSkills() {
     return api("/admin/api/skills").then(function (data) {
@@ -3774,6 +4084,34 @@ pre.code {
       var testId = target.getAttribute("data-test-search");
       if (clearId) clearSearchKey(clearId);
       else if (testId) testSearch(testId);
+    });
+
+    var traceReloadBtn = byId("traceReloadBtn");
+    if (traceReloadBtn) traceReloadBtn.addEventListener("click", function () {
+      void loadTraces().then(function () {
+        return state.traceStreamId ? openTrace(state.traceStreamId) : undefined;
+      });
+    });
+    var traceOpenBtn = byId("traceOpenBtn");
+    if (traceOpenBtn) traceOpenBtn.addEventListener("click", function () {
+      var input = byId("traceStream");
+      if (input) void openTrace(input.value);
+    });
+    var traceStream = byId("traceStream");
+    if (traceStream) traceStream.addEventListener("keydown", function (event) {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void openTrace(traceStream.value);
+    });
+    var traceChannel = byId("traceChannel");
+    if (traceChannel) traceChannel.addEventListener("change", function () {
+      if (!traceChannel.value) return;
+      void openTrace(traceChannel.value);
+    });
+    var traceReveal = byId("traceReveal");
+    if (traceReveal) traceReveal.addEventListener("change", function () {
+      state.traceReveal = traceReveal.checked === true;
+      if (state.traceStreamId) void openTrace(state.traceStreamId);
     });
 
     var scheduleReloadBtn = byId("scheduleReloadBtn");

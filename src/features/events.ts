@@ -111,6 +111,13 @@ export interface UserMessageEvent {
 	type: "user.message";
 	text: string;
 	images?: PromptImage[];
+	/**
+	 * The run this message was folded into while it was still going, instead of
+	 * starting a run of its own. A person who adds detail to a question they just
+	 * asked wants that detail in the answer they are waiting for, not in a second
+	 * answer that starts over. Absent on the message that started a run.
+	 */
+	steerOf?: string;
 }
 
 export interface TriggerFiredEvent {

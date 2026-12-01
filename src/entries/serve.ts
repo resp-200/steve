@@ -879,6 +879,22 @@ async function main(): Promise<void> {
 		return output === undefined || output === "" ? `/${name} 没有输出。` : output;
 	};
 
+	/**
+	 * A chat keeps one stream for its whole life: a person's next sentence is the
+	 * next turn of the same conversation, not a new one. The escape hatch is
+	 * explicit — starting a message with `/new` means "forget the earlier thread",
+	 * which is a different stream from then on.
+	 */
+	const streamForChat = (channel: "feishu" | "wechat", key: string, text: string): { streamId: string; text: string; fresh: boolean } => {
+		const base = channel === "feishu" ? streamIdForChat(key) : wechatStreamId(key);
+		const fresh = /^\/new(?:\s+|$)/i.test(text.trim());
+		if (!fresh) return { streamId: base, text, fresh: false };
+		const rest = text.trim().replace(/^\/new(?:\s+|$)/i, "").trim();
+		// Same chat, new thread: the id carries the moment so an old one is never
+		// reused, and the earlier history stays readable in the console.
+		return { streamId: `${base}-${Date.now().toString(36)}`, text: rest === "" ? "我们换个话题。" : rest, fresh: true };
+	};
+
 	const replyToFeishu = async (message: FeishuMessage): Promise<void> => {
 		if (feishuClient === undefined) return;
 		knownChats.set(message.chatId, { id: message.chatId, at: Date.now() });
@@ -897,7 +913,8 @@ async function main(): Promise<void> {
 			return;
 		}
 		setDelivery(`feishu:${message.chatId}`, { channel: "feishu", key: message.chatId });
-		const streamId = streamIdForChat(message.chatId);
+		const routed = streamForChat("feishu", message.chatId, message.text);
+		const streamId = routed.streamId;
 		const existing = await log2.read(streamId);
 		if (existing.length === 0) {
 			await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: `Feishu ${message.chatType}` }]);
@@ -922,12 +939,24 @@ async function main(): Promise<void> {
 		const text = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : "";
 		const submitted = await worker.submit(
 			streamId,
-			{ text, ...(pictures.images.length > 0 ? { images: pictures.images } : {}), scene: "feishu", extraTools: [cardTool] },
+			{
+				// `/new` already opened this stream, so the input is what followed it.
+				text: routed.fresh ? routed.text : text,
+				...(pictures.images.length > 0 ? { images: pictures.images } : {}),
+				scene: "feishu",
+				extraTools: [cardTool],
+				onBusy: "steer",
+			},
 			"foreground",
 		);
 		if (!submitted.accepted) {
 			await feishuClient.replyText(message.messageId, `现在不能开始执行：${submitted.reason ?? "busy"}`);
 			return;
+		}
+		if (submitted.steered === true) {
+			// The answer the person is waiting for is the one already in flight; say
+			// the detail landed so they are not left wondering whether it was read.
+			await feishuClient.replyText(message.messageId, "收到，已经补进正在处理的这轮里了。");
 		}
 		const terminal = await worker.wait(submitted.runId);
 		// A run that died because the model cannot see is worth explaining: the raw
@@ -1031,6 +1060,28 @@ async function main(): Promise<void> {
 		return [...knownWechat.values()].filter((chat) => chat.at >= cutoff);
 	};
 
+	/**
+	 * Which stream each known conversation talks into. The trace page opens from
+	 * "this Feishu chat" by asking here instead of making a person compute a hash
+	 * they cannot see — the same mapping the run path is built on, read once.
+	 */
+	const channelsForTrace = (): { channel: "feishu" | "wechat"; key: string; label: string; streamId: string; at: number }[] => [
+		...freshChats().map((chat) => ({
+			channel: "feishu" as const,
+			key: chat.id,
+			label: `飞书 ${chat.id.slice(0, 8)}`,
+			streamId: streamIdForChat(chat.id),
+			at: knownChats.get(chat.id)?.at ?? 0,
+		})),
+		...freshWechat().map((chat) => ({
+			channel: "wechat" as const,
+			key: chat.userId,
+			label: `微信 ${chat.userId.slice(0, 8)}`,
+			streamId: wechatStreamId(chat.userId),
+			at: knownWechat.get(chat.userId)?.at ?? 0,
+		})),
+	];
+
 	const approvalChannels: ApprovalChannel[] = [
 		{
 			name: "feishu",
@@ -1116,16 +1167,20 @@ async function main(): Promise<void> {
 			return;
 		}
 		setDelivery(`wechat:${event.userId}`, { channel: "wechat", key: event.userId, contextToken: event.contextToken });
-		const streamId = wechatStreamId(event.userId);
+		const routed = streamForChat("wechat", event.userId, event.text);
+		const streamId = routed.streamId;
 		const existing = await log2.read(streamId);
 		if (existing.length === 0) {
 			await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: "WeChat" }]);
 		}
 		const from = (await log2.read(streamId)).at(-1)?.seq ?? 0;
-		const submitted = await worker.submit(streamId, { text: event.text, scene: "wechat" }, "foreground");
+		const submitted = await worker.submit(streamId, { text: routed.text, scene: "wechat", onBusy: "steer" }, "foreground");
 		if (!submitted.accepted) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `现在不能开始执行：${submitted.reason ?? "busy"}` });
 			return;
+		}
+		if (submitted.steered === true) {
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已经补进正在处理的这轮里了。" });
 		}
 		const terminal = await worker.wait(submitted.runId);
 		const events = await log2.read(streamId, from + 1);
@@ -1503,12 +1558,20 @@ async function main(): Promise<void> {
 					exchange.json(202, { runId: `command-${appended.first}`, command: true, reply: reminderReply });
 					return;
 				}
-				const submitted = await worker.submit(streamId, { text: body.text, ...(images !== undefined ? { images } : {}) }, "foreground");
+				const submitted = await worker.submit(
+					streamId,
+					{ text: body.text, ...(images !== undefined ? { images } : {}), ...(body.onBusy === "new" ? { onBusy: "new" as const } : {}) },
+					"foreground",
+				);
 				if (!submitted.accepted) {
 					exchange.json(400, { error: submitted.reason ?? "not accepted" });
 					return;
 				}
-				exchange.json(202, { runId: submitted.runId, ...(submitted.reason !== undefined ? { reason: submitted.reason } : {}) });
+				exchange.json(202, {
+					runId: submitted.runId,
+					...(submitted.reason !== undefined ? { reason: submitted.reason } : {}),
+					...(submitted.steered === true ? { steered: true } : {}),
+				});
 			},
 		},
 		{
@@ -1685,6 +1748,13 @@ async function main(): Promise<void> {
 				// actually connected, and a save goes through the same reload the file
 				// watcher uses — so "saved" and "took effect" are the same moment.
 				mcpState,
+				// The trace page needs two things only this process knows: which stream
+				// a chat talks into, and what each tool calls itself in the console.
+				channels: channelsForTrace,
+				toolDisplay: {
+					kindFor: (name) => assembly.registry.kindFor(name),
+					titleFor: (name, args) => assembly.registry.titleFor(name, args),
+				},
 				saveMcpServers: async (servers) => {
 					const snapshot = readMcpConfig();
 					const next: { name: string; entry: Record<string, unknown> }[] = [];

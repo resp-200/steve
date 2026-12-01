@@ -15,6 +15,8 @@
 - **权限与审批**：三档等级，控制台 / 飞书 / 微信三处都能批准；毁灭性命令在任何等级下都被拒绝。
 - **技能（Skill）**：`~/.steve/skills/<name>/SKILL.md` 就是一份按需加载的操作手册 —— 系统提示里只有名字和一句话用途，模型需要时才用 `skill` 工具读正文、再读同目录附件；改动与新增即时生效，控制台「技能」页可查看、详情、新建。
 - **定时提醒**：直接说「1 分钟后提醒我开会」「每天早上九点念一遍待办」就会到点跑一次，并把结果**推回你说话的那个渠道**（飞书 / 微信 / 控制台）；模型手上有 `schedule_reminder`，后台「定时提醒」页读写的是同一份 `~/.steve/reminders.json`，改完即时生效、重启不丢。
+- **说一半还能补**：它正在干活时你再发一句，这句话会被**折进正在跑的那一轮**（不新开任务、不打断、不丢），只有 `/new` 开头才会另起一件事。
+- **执行轨迹**：后台「🧭 执行轨迹」页能按会话（或直接从飞书/微信对话）打开一条请求的完整链路——请求 → 运行 → 每轮 → 每次工具调用，含参数、返回、耗时和失败原因；参数默认遮住密钥，勾「显示原文」才给全。
 - **MCP 热加载**：`~/.steve/mcp.json` 里加/改/删 server 立即生效，控制台「MCP 服务」页也能直接配；不重启、不抖工具表，`/mcp` 在控制台、飞书、微信、HTTP 里都能问。
 - **插件化**：一切能力走插件（`registerTool` / `registerCommand` / `registerMcpServer` / `registerTrigger`），CLI 与 ACP 两端同时生效。
 - **零运行时依赖**（pi 两个包 + ACP SDK），另带离线 mock server 与 ACP 客户端脚本方便本地验证。
@@ -58,7 +60,7 @@ LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://127.0.0.1:8899/anthropic 
 | --- | --- | --- |
 | L1 入口 | `src/entries/` | CLI、ACP 启动参数、常驻服务 `serve.ts`、管理后台 |
 | L2 协议 | `src/protocols/` | ACP 服务端、HTTP/SSE 基础层、飞书机器人 |
-| L3 功能 | `src/features/` | 会话运行时、事件日志与折叠、投影、权限、技能、定时提醒、本地 / 联网工具、worker、触发器 |
+| L3 功能 | `src/features/` | 会话运行时、事件日志与折叠、投影、权限、技能、定时提醒、执行轨迹、本地 / 联网工具、worker、触发器 |
 | L3′ 拓展 | `src/extensions/` | 插件宿主 + 内置插件（一切能力都由插件贡献） |
 | L4 内核 | `src/kernel/` | **唯一**装配 pi `Agent` 的地方 |
 | L5 模型 | `src/model/` | pi-ai 对接：配置、`Model` 构造、`StreamFn` |
@@ -91,7 +93,7 @@ LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://127.0.0.1:8899/anthropic 
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/](docs/README.md) | **各模块的详细功能介绍**（架构、内核、CLI、工具、权限、技能、定时提醒、联网、插件与 MCP、ACP、常驻服务、渠道、Personal Agent、决策记录、路线图） |
+| [docs/](docs/README.md) | **各模块的详细功能介绍**（架构、内核、CLI、工具、权限、技能、定时提醒、执行轨迹、联网、插件与 MCP、ACP、常驻服务、渠道、Personal Agent、决策记录、路线图） |
 | [doc/](doc/README.md) | 面向使用者的专题手册：模型接入、ACP server、MCP、插件开发、常驻服务、管理后台、配置、跨平台、发布 |
 
 常用入口：
@@ -106,7 +108,7 @@ LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://127.0.0.1:8899/anthropic 
 
 ## 状态与限制
 
-- macOS 上全量验证通过（32 个测试脚本 + headless Chrome 端到端）；**Windows 分支按平台语义编写，未在真机实测**，首次在 Windows 上跑请先 `npm run verify -- --fast`。
+- macOS 上全量验证通过（33 个测试脚本 + headless Chrome 端到端）；**Windows 分支按平台语义编写，未在真机实测**，首次在 Windows 上跑请先 `npm run verify -- --fast`。
 - 当前版本 0.1.10。路线图：[docs/roadmap.md](docs/roadmap.md)。
 
 ## 许可证

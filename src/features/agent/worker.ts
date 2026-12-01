@@ -31,7 +31,7 @@ import { createContextCompactor } from "../context/hook.js";
 import { resolveCompactionPolicy } from "../context/compaction.js";
 import { createSummaryStreamer } from "../context/summary.js";
 import { createStreamFn } from "../../model/stream.js";
-import { isStreamId, type StreamEventInput, type StreamLog } from "../session/stream-log.js";
+import { isStreamId, type AppendedEvents, type StreamEventInput, type StreamLog } from "../session/stream-log.js";
 import type { Logger } from "../../types.js";
 
 /**
@@ -57,13 +57,29 @@ export interface RunInput {
 	 * because a card can only answer the message that started the run.
 	 */
 	extraTools?: readonly AgentTool<any>[];
+	/**
+	 * How to treat a message that arrives while this stream already has a run:
+	 * `steer` folds it into that run, `new` queues it as its own run. Defaults to
+	 * `steer` — someone adding a detail to a question they just asked wants it in
+	 * the answer they are waiting for, not in a second answer that starts over.
+	 */
+	onBusy?: "steer" | "new";
 }
 
 export interface SubmitResult {
 	runId: string;
 	accepted: boolean;
-	/** Set when the run will not start immediately: `queued` or `superseded`. */
+	/**
+	 * Set when the run will not start immediately: `queued` or `superseded`. A
+	 * message that was folded into a run already going reports `steered`, and its
+	 * `runId` is that run's — the answer a caller waits for is the one in flight.
+	 */
 	reason?: string;
+	/**
+	 * The message was folded into a run that was already going, so no new run
+	 * started and `runId` names the one in flight.
+	 */
+	steered?: boolean;
 }
 
 /** A run currently executing (or waiting for its slot) inside the worker. */
@@ -91,6 +107,13 @@ export interface WorkerAgent {
 	setMessages(messages: AgentMessage[]): void;
 	/** Continue the seeded transcript: the input user message is already in it. */
 	proceed(): Promise<void>;
+	/**
+	 * Queue a message to be read before the run's next model call. The kernel
+	 * takes it at the next tool boundary. Optional because an agent only has to
+	 * know this if it can still be running when a message arrives; the worker
+	 * also queues into the run's own pending list, which the turn loop drains.
+	 */
+	steer?(message: AgentMessage): void;
 	subscribe(listener: (event: unknown) => void): () => void;
 	abort(): void;
 }
@@ -112,6 +135,12 @@ export interface RunAgentContext {
 	transcript?: AgentMessage[];
 	/** Ends the run as cancelled (used when a parked approval times out). */
 	cancel?: (reason?: string) => void;
+	/**
+	 * Messages a person sent while this run was going, for the loop to fold into
+	 * the transcript before its next model call. Filled by `submit`; the tool
+	 * boundary is where a running kernel agent can take new input.
+	 */
+	steer(): AgentMessage[];
 }
 
 /** What a background run may do with a tool that needs consent. */
@@ -230,6 +259,16 @@ interface Running {
 	cancelRequested: boolean;
 	settled: Promise<void>;
 	markSettled: () => void;
+	/** Messages to fold into the transcript before the next model call. */
+	pending: AgentMessage[];
+	/**
+	 * `seq` of this run's `run.started`, once the log has it. Everything the run
+	 * writes afterwards hangs off it, which is what makes a trace a chain instead
+	 * of a list: "this tool call came from that run, which came from that message".
+	 */
+	startSeq?: number;
+	/** `seq` of the `turn_start` currently open, so a tool call points at its turn. */
+	turnSeq?: number;
 }
 
 const DEFAULT_RETRIES = 2;
@@ -294,11 +333,12 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 		}
 	};
 
-	const append = async (streamId: string, events: StreamEventInput[]): Promise<void> => {
+	const append = async (streamId: string, events: StreamEventInput[]): Promise<AppendedEvents | undefined> => {
 		try {
-			await options.log.append(streamId, events);
+			return await options.log.append(streamId, events);
 		} catch (error) {
 			logger(`could not append to stream ${streamId}: ${String(error)}`);
+			return undefined;
 		}
 	};
 
@@ -442,6 +482,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 				agent.state.messages = [...messages];
 			},
 			proceed: () => agent.continue(),
+			steer: (message) => agent.steer(message),
 			subscribe: (listener) => agent.subscribe((event) => listener(event)),
 			abort: () => agent.abort(),
 		};
@@ -457,7 +498,10 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			const runConfig = typeof options.config === "function" ? await options.config({ streamId, runId }) : options.config;
 			if (runConfig === undefined) throw new Error(NO_CONFIG_MESSAGE);
 			const environment = await options.resolveEnvironment(streamId, mode);
-			await options.log.append(streamId, [{ type: "run.started", runId, inputCause, environment, mode }]);
+			const started = await options.log.append(streamId, [{ type: "run.started", runId, inputCause, environment, mode }]);
+			// The rest of this run's events point here. Without it a trace can only
+			// order events by seq, which is a flat list, not a chain.
+			run.startSeq = started.first;
 			const messages =
 				options.readState !== undefined
 					? await options.readState(streamId)
@@ -477,9 +521,14 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 					logger(`run ${runId} cancelled: ${reason ?? "requested"}`);
 					run.agent?.abort();
 				},
+				steer: () => takePending(),
 			};
 			const agent = await (options.createAgent ?? defaultAgent)(context);
 			run.agent = agent;
+
+			// Hands the messages sent while this run was busy to the kernel, once.
+			// Everything queued here and not yet consumed goes to the next boundary.
+			const takePending = (): AgentMessage[] => run.pending.splice(0, run.pending.length);
 
 			// Lifecycle events are appended as they happen; assistant messages only
 			// settle once pi finished them, which keeps "assistant before tool result".
@@ -487,13 +536,24 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 				const event = raw as { type?: unknown; message?: unknown };
 				if (event.type === "message_end") {
 					const settled = settledAssistant(runId, event.message);
-					if (settled) await append(streamId, [settled]);
+					if (settled) await append(streamId, [{ ...settled, ...(run.turnSeq !== undefined ? { causeId: run.turnSeq } : {}) }]);
 					return;
 				}
 				const normalized = normalizeKernelEvent(raw as Parameters<typeof normalizeKernelEvent>[0]);
 				if (!normalized) return;
 				emitEvent(normalized);
-				await append(streamId, [normalized]);
+				// A turn owns the tool calls under it; a tool result points back at the
+				// turn that asked for it. Both land on `causeId`, so a trace walks one
+				// edge from `run.started` to every leaf without any extra bookkeeping.
+				const cause =
+					normalized.type === "turn_start"
+						? run.startSeq
+						: normalized.type === "tool_start" || normalized.type === "tool_end" || normalized.type === "tool_update"
+							? (run.turnSeq ?? run.startSeq)
+							: undefined;
+				const appended = await append(streamId, [cause !== undefined ? { ...normalized, causeId: cause } : normalized]);
+				if (normalized.type === "turn_start" && appended !== undefined) run.turnSeq = appended.first;
+				if (normalized.type === "turn_end") run.turnSeq = undefined;
 			});
 
 			const driver: TurnDriver = {
@@ -503,14 +563,32 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 				// The wrapper owns the array it was handed; keep the hook's view current.
 				context.transcript = agent.messages();
 			},
-				prompt: () => agent.proceed(),
+				prompt: async () => {
+				// Hand over what was queued before the turn started, so a kernel that
+				// does not drain the queue itself still hears it on this attempt.
+				for (const message of takePending()) agent.steer?.(message);
+				await agent.proceed();
+				// A message folded in while the kernel was finishing lands in the queue
+				// just after the loop decides to stop. Continuing once more is what makes
+				// "one answer that took the follow-up into account" true instead of
+				// "one answer, then a second run nobody asked for". Bounded by the queue
+				// itself: each pass consumes it, so an agent that never takes messages
+				// cannot spin here.
+				for (;;) {
+					if (run.cancelRequested) return;
+					const waiting = takePending();
+					if (waiting.length === 0) return;
+					for (const message of waiting) agent.steer?.(message);
+					await agent.proceed();
+				}
+			},
 				abort: () => agent.abort(),
 			};
 			const promptOptions: PromptOptions = {
 				...(options.retries !== undefined ? { retries: options.retries } : {}),
 				...(options.retryDelayMs !== undefined ? { retryDelayMs: options.retryDelayMs } : {}),
 				onRetry: (reason) => {
-					void append(streamId, [{ type: "run.failed", runId, error: reason, retryable: true }]);
+					void append(streamId, [{ type: "run.failed", runId, error: reason, retryable: true, ...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}) }]);
 				},
 			};
 			const result = await runTurn(driver, input.text, promptOptions, options.retries ?? DEFAULT_RETRIES);
@@ -530,11 +608,11 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			]);
 			if (result.stopReason === "cancelled" || run.cancelRequested) {
 				const reason = run.cancelRequested ? "cancelled" : "interrupted";
-				await append(streamId, [{ type: "run.cancelled", runId, reason }]);
+				await append(streamId, [{ type: "run.cancelled", runId, reason, ...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}) }]);
 				settle(runId, { runId, status: "cancelled", reason });
 			} else if (result.failed) {
 				const error = describeFailure(result);
-				await append(streamId, [{ type: "run.failed", runId, error, retryable: false }]);
+				await append(streamId, [{ type: "run.failed", runId, error, retryable: false, ...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}) }]);
 				settle(runId, { runId, status: "failed", error });
 			} else {
 				const outcome: RunOutcome = {
@@ -543,12 +621,12 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 					contextTokens: result.contextTokens,
 					retries: result.retries,
 				};
-				await append(streamId, [{ type: "run.settled", runId, outcome }]);
+				await append(streamId, [{ type: "run.settled", runId, outcome, ...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}) }]);
 				settle(runId, { runId, status: "settled", outcome });
 			}
 		} catch (error) {
 			const message = String(error);
-			await append(streamId, [{ type: "run.failed", runId, error: message, retryable: false }]);
+			await append(streamId, [{ type: "run.failed", runId, error: message, retryable: false, ...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}) }]);
 			settle(runId, { runId, status: "failed", error: message });
 		} finally {
 			unsubscribe?.();
@@ -571,6 +649,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			cancelRequested: false,
 			settled,
 			markSettled,
+			pending: [],
 		};
 		running.set(queued.streamId, run);
 		void runOne(run, queued.input, queued.inputCause);
@@ -589,12 +668,44 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 		const run = running.get(streamId);
 		if (!run || run.runId !== runId) return;
 		run.cancelRequested = true;
-		await append(streamId, [{ type: "run.cancel_requested", runId, by: "user" }]);
+		await append(streamId, [{ type: "run.cancel_requested", runId, by: "user", ...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}) }]);
 		run.agent?.abort();
+	};
+
+	/**
+	 * Fold a message into the run already going on this stream. The input is read
+	 * from the log by that run's own loop, which the kernel asks for a new message
+	 * before every model call, so nothing has to be pushed at it here — this only
+	 * has to make the message visible and wake the loop.
+	 */
+	const steer = async (streamId: string, run: Running, input: RunInput): Promise<SubmitResult> => {
+		const appended = await options.log.append(streamId, [
+			{
+				type: "user.message",
+				text: input.text,
+				...(imageBlocks(input.images) ? { images: imageBlocks(input.images) } : {}),
+				steerOf: run.runId,
+				// It did not start the run, it joined one: the chain says so.
+				...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}),
+			},
+		]);
+		const message: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text: input.text }],
+			timestamp: Date.now(),
+		} as AgentMessage;
+		run.pending.push(message);
+		// A custom kernel (the test seam) need not implement the steering queue;
+		// the pending list is what the run's own turn loop reads either way.
+		run.agent?.steer?.(message);
+		logger(`run ${run.runId}: folded a message sent mid-turn into the answer in flight`);
+		return { runId: run.runId, accepted: true, reason: "steered", steered: true };
 	};
 
 	const submit = async (streamId: string, input: RunInput, mode: RunMode = "foreground"): Promise<SubmitResult> => {
 		if (!isStreamId(streamId)) return { runId: "", accepted: false, reason: "invalid stream id" };
+		const busy = running.get(streamId);
+		if (busy !== undefined && (input.onBusy ?? "steer") === "steer") return await steer(streamId, busy, input);
 		const runId = randomUUID();
 		let inputCause: number;
 		if (input.append === false) {
