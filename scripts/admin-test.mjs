@@ -13,7 +13,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createStreamLog } from "../dist/features/stream-log.js";
+import { createStreamLog } from "../dist/features/session/stream-log.js";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const VERSION = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;

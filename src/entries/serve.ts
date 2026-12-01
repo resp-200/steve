@@ -8,43 +8,43 @@
  * same event vocabulary the CLI and ACP speak, so the views stay consistent.
  */
 import { randomUUID } from "node:crypto";
-import { compactionEventFor } from "../features/compaction.js";
+import { compactionEventFor } from "../features/context/compaction.js";
 import { spawn } from "node:child_process";
 import { mkdirSync, rmSync, statSync, watchFile, unwatchFile, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
-import { createApprovalGate } from "../features/approval.js";
-import { readAdminConfig, writeAdminConfig } from "../features/admin-config.js";
-import { createApprovalBroker, type ApprovalChoice, type PendingApproval } from "../features/approval-broker.js";
+import { createApprovalGate } from "../features/policy/approval.js";
+import { readAdminConfig, writeAdminConfig } from "../features/config/load.js";
+import { createApprovalBroker, type ApprovalChoice, type PendingApproval } from "../features/approval/broker.js";
 import {
 	ApprovalRoutes,
 	approvalMessage,
 	createChannelNotifier,
 	parseApprovalReply,
 	type ApprovalChannel,
-} from "../features/approval-channels.js";
-import { DEFAULT_PERMISSION_SETTINGS } from "../features/admin-config.js";
-import { describePolicy, policyFrom, type PermissionPolicy, type PermissionSettings } from "../features/access-policy.js";
-import { describeModel, placeholderConfig, publicState, resolveLiveModelConfig, type ModelConfigState, type PublicModelConfigState } from "../features/live-config.js";
-import { createMcpManager, type McpManager, type McpReloadResult } from "../features/mcp-manager.js";
-import { coerceMcpEntry, mcpConfigPath, readMcpConfig, specsFromConfig, writeMcpConfig, type McpConfigSnapshot, type McpFileEntry } from "../features/mcp-config.js";
-import { assembleAgent } from "../features/agent-assembly.js";
+} from "../features/approval/channels.js";
+import { DEFAULT_PERMISSION_SETTINGS } from "../features/config/load.js";
+import { describePolicy, policyFrom, type PermissionPolicy, type PermissionSettings } from "../features/policy/access.js";
+import { describeModel, placeholderConfig, publicState, resolveLiveModelConfig, type ModelConfigState, type PublicModelConfigState } from "../features/config/live.js";
+import { createMcpManager, type McpManager, type McpReloadResult } from "../features/mcp/manager.js";
+import { coerceMcpEntry, mcpConfigPath, readMcpConfig, specsFromConfig, writeMcpConfig, type McpConfigSnapshot, type McpFileEntry } from "../features/mcp/config.js";
+import { assembleAgent } from "../features/agent/assembly.js";
 import type { AgentTool } from "../features/contract.js";
 import { createLogger, defaultLogDir, isLogLevel, type LogLevel } from "../features/logging.js";
-import { DEFAULT_POLICIES, project, type Audience, type ProjectionHooks } from "../features/projection.js";
+import { DEFAULT_POLICIES, project, type Audience, type ProjectionHooks } from "../features/session/projection.js";
 import { snapshotEnvironment } from "../features/environment.js";
-import { createTriggerEngine, type TriggerEngine } from "../features/trigger.js";
+import { createTriggerEngine, type TriggerEngine } from "../features/trigger/engine.js";
 import type { StreamEvent } from "../features/events.js";
-import { createSendCardTool } from "../features/feishu-card-tool.js";
-import { createRunWorker, type RunTerminal, type RunWorker } from "../features/worker.js";
-import { createStreamLog, isStreamId, type StreamLog } from "../features/stream-log.js";
-import { modelInfo, workspacePolicy } from "../features/session-policy.js";
+import { createSendCardTool } from "../features/tools/feishu-card.js";
+import { createRunWorker, type RunTerminal, type RunWorker } from "../features/agent/worker.js";
+import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
+import { modelInfo, workspacePolicy } from "../features/session/policy.js";
 import { loadExtensions, type ExtensionHost } from "../extensions/host.js";
 import { loadConfig, steveHomeDir, type AppConfig } from "../model/config.js";
 import { VERSION } from "../model/version.js";
-import { ADMIN_PAGE } from "./admin-page.js";
-import { ADMIN_PAGE_PATHS, createAdminRoutes } from "./admin.js";
+import { ADMIN_PAGE } from "./admin/page.js";
+import { ADMIN_PAGE_PATHS, createAdminRoutes } from "./admin/routes.js";
 import { startHttpServer, type HttpExchange, type HttpRoute } from "../protocols/http/events.js";
 import {
 	classifyFeishuPayload,
@@ -68,9 +68,9 @@ import {
 	WechatSessionExpired,
 	wechatSessionPath,
 	writeWechatSession,
-} from "../features/wechat.js";
-import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat.js";
-import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service-runtime.js";
+} from "../features/channel/wechat.js";
+import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat/client.js";
+import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service/pidfile.js";
 import { RESTART_EXIT_CODE, runSupervised } from "./supervisor.js";
 import type { McpServerStatus, WorkspaceAccess } from "../types.js";
 import type { SessionAccessors } from "../extensions/api.js";

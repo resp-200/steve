@@ -51,7 +51,7 @@ async function waitForPort(port, timeoutMs = 10_000) {
 /* ------------------------- A. session store ------------------------------ */
 
 async function storeChecks() {
-	const { createSessionStore } = await import("../dist/features/session-store.js");
+	const { createSessionStore } = await import("../dist/features/session/session-store.js");
 
 	const dir = mkdtempSync(join(tmpdir(), "steve-sessions-"));
 	const logs = [];
@@ -95,7 +95,7 @@ async function storeChecks() {
 /* --------------------------- B. runtime snapshot ------------------------- */
 
 async function runtimeChecks() {
-	const { createAgentRuntime } = await import("../dist/features/runtime.js");
+	const { createAgentRuntime } = await import("../dist/features/agent/runtime.js");
 	const { loadConfig } = await import("../dist/model/config.js");
 
 	// `loadConfig()` creates `~/.steve` on first run; keep that inside the scratch

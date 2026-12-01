@@ -14,8 +14,8 @@ import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentMessage } from "../features/contract.js";
 import type { AgentRuntimeEvent } from "../features/events.js";
-import type { ToolAnnotations } from "../features/tool-annotations.js";
-import type { TriggerRegistration } from "../features/trigger.js";
+import type { ToolAnnotations } from "../features/tools/annotations.js";
+import type { TriggerRegistration } from "../features/trigger/engine.js";
 import {
 	createExtensionAPI,
 	createExtensionContext,

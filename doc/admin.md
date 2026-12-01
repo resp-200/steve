@@ -70,7 +70,7 @@ steve-serve --port 8892 --token <你的-token>
 - 仍有 `.env` 时两者会合并（保留 `.env` 的上下文窗口/最大输出，换上供应商的 key 与模型）。
 - 编辑时 API Key 留空表示**保持原值**；列表和接口只返回 `****xxxx` 掩码。
 - **保存 / 激活 / 删除都立即生效，不需要重启**：每一轮对话开始时重新解析一次配置
-  （`src/features/live-config.ts`），所以下一个会话、甚至正在进行中的会话的下一条消息
+  （`src/features/config/live.ts`），所以下一个会话、甚至正在进行中的会话的下一条消息
   都会用上新的供应商。接口返回的 `restartRequired` 恒为 `false`。
 - 控制台看到的「当前模型来源」（`/admin/api/overview` 的 `configState`）有三种：
   `console`（来自激活的供应商）、`env`（来自 `~/.steve/.env`）、`none`（还不能用，带

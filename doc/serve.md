@@ -216,7 +216,7 @@ steve-wechat --logout    # 删掉登录，之后 serve 不再接微信
 
 后台和终端写的是同一个文件，登录成功后都要**重启 `steve-serve`** 才生效（收消息的长轮询是启动时按文件建的，热替换会留下两个循环抢同一个游标）。后台页面上会显示当前是「已登录 / 未登录」，以及扫码号、机器人 ID、登录时间和额外白名单。
 
-二维码是自研编码器画的（`src/features/qr.ts`，无新依赖）：终端用两行半块字符渲染；网页里由服务端把 `qrcode_img_content` **自己编码成 PNG data URL** 再交给 `<img>`——那个字段实际是一个用 JS 画码的网页（`content-type: text/html`），直接当图片地址用只会显示成破图。**登录不等于启动**：`steve-wechat` 只负责拿 token，收消息是 `steve-serve` 的事——这样扫码命令和长驻进程可以分开跑，进程重启也不用重新扫。
+二维码是自研编码器画的（`src/features/channel/qr.ts`，无新依赖）：终端用两行半块字符渲染；网页里由服务端把 `qrcode_img_content` **自己编码成 PNG data URL** 再交给 `<img>`——那个字段实际是一个用 JS 画码的网页（`content-type: text/html`），直接当图片地址用只会显示成破图。**登录不等于启动**：`steve-wechat` 只负责拿 token，收消息是 `steve-serve` 的事——这样扫码命令和长驻进程可以分开跑，进程重启也不用重新扫。
 
 **第二步：启动**
 

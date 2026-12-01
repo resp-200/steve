@@ -7,7 +7,7 @@
  */
 import type { ToolCallContent } from "@agentclientprotocol/sdk";
 import type { PromptImage } from "../../features/events.js";
-import type { ToolChangePreview } from "../../features/permissions.js";
+import type { ToolChangePreview } from "../../features/policy/permissions.js";
 import { truncate } from "./content.js";
 
 /** Tool output shown in the client's tool-call UI: text, images, embedded terminal. */

@@ -55,7 +55,7 @@ const LAYERS = {
 const SHARED = new Set(["types.ts"]);
 
 /** 功能层 → 拓展层：只允许这两个文件（worker 需要 attachSession 等钩子），且必须是 `import type`。 */
-const LATERAL_TO_EXTENSIONS = new Set(["features/runtime.ts", "features/worker.ts", "features/agent-assembly.ts"]);
+const LATERAL_TO_EXTENSIONS = new Set(["features/agent/runtime.ts", "features/agent/worker.ts", "features/agent/assembly.ts"]);
 /** 拓展层 → 功能层：只允许这几个契约文件（工具契约 / 事件词表 / 工具声明 / 触发器与环境快照）。 */
 const CONTRACTS_FOR_EXTENSIONS = new Set([
 	"contract.ts",
@@ -245,12 +245,12 @@ check(
 
 // §3.2 是新模块的唯一落位表：同名模块出现在别处，说明有人绕开了约定目录。
 const PLANNED_MODULES = [
-	"features/stream-log.ts",
-	"features/state-fold.ts",
-	"features/projection.ts",
+	"features/session/stream-log.ts",
+	"features/session/state-fold.ts",
+	"features/session/projection.ts",
 	"features/environment.ts",
-	"features/worker.ts",
-	"features/trigger.ts",
+	"features/agent/worker.ts",
+	"features/trigger/engine.ts",
 	"extensions/builtin/watch-config.ts",
 	"protocols/http/events.ts",
 	"entries/serve.ts",

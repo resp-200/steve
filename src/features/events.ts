@@ -177,7 +177,7 @@ export interface RunCancelledEvent {
  * 上下文压缩：一次摘要替换掉了前段历史。落盘是为了让「日志的真相」包含它——
  * `foldTranscript` 据此重建压缩后的上下文，否则恢复会话会把摘要丢掉、再次爆窗。
  *
- * 决策见 `features/compaction.ts`；`message` 是替换前段的那条摘要消息。
+ * 决策见 `features/context/compaction.ts`；`message` 是替换前段的那条摘要消息。
  */
 export interface CompactionEvent {
 	type: "compaction";

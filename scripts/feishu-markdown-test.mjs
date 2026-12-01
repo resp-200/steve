@@ -17,7 +17,7 @@ function check(name, fn) {
 }
 
 const { MAX_MESSAGE_CHARS, buildPostContent, looksLikeMarkdown, splitMessage, stripMarkdown } = await import(
-	"../dist/model/feishu-markdown.js"
+	"../dist/model/feishu/markdown.js"
 );
 
 /* ------------------------- A. markdown detection ------------------------ */

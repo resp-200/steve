@@ -41,18 +41,18 @@ export default function gitStatus(pi) {
 | 核心保留 | 为什么 |
 | --- | --- |
 | 引导：`kernel/`、`model/`、`extensions/host.ts` | 插件宿主不能加载自己；没有模型就没有 agent |
-| 边界：`features/permissions.ts`、路径收敛、截断 | 插件只能**加**约束，永远不能放宽安全边界 |
+| 边界：`features/policy/permissions.ts`、路径收敛、截断 | 插件只能**加**约束，永远不能放宽安全边界 |
 | 协议：`protocols/`、`entries/` | 插件 API 协议中立，协议层是宿主，插件不该认识 ACP |
 
 判据是 **dogfooding**：如果内置能力写不成插件，那是 API 不够用。目前已经这样搬过三轮 ——
 
 1. 内置命令（`/tools` `/stats` `/model` `/new` `/mcp` `/help`）→ `src/extensions/builtin/session-commands.ts`
 2. MCP → 插件用 `registerMcpServer()` 声明，核心负责连接（CLI 侧唯一的 MCP 入口）
-3. 演示工具（`get_current_time`）→ `src/extensions/builtin/demo-tools.ts`，`src/features/tools.ts` 已删除
+3. 演示工具（`get_current_time`）→ `src/extensions/builtin/demo-tools.ts`，该文件已删除
 4. 本地工具（6 个）→ `src/extensions/builtin/local-tools.ts`：入口只发布策略（`workspace.access` 阶梯 `none → read → write → exec`），
-   插件按策略注册；`features/local-tools.ts` 只剩实现。**默认不注册**：前端不发布策略就没有本地能力
+   插件按策略注册；`features/tools/local-tools.ts` 只剩实现。**默认不注册**：前端不发布策略就没有本地能力
 
-**核心工具和插件工具用同一套声明**（`src/features/tool-annotations.ts`）：`read_file` / `write_file` / `run_command` 这些核心工具也是自己声明 `permission`、`metadata`、`describe`；**协议层现在不认识任何工具名**（连兜底名字表都删了，只保留 `protocols/acp/tools.ts` 里"定义"客户端工具的那三处），权限闸门也只看声明。`arch:test` 会挡住回退。
+**核心工具和插件工具用同一套声明**（`src/features/tools/annotations.ts`）：`read_file` / `write_file` / `run_command` 这些核心工具也是自己声明 `permission`、`metadata`、`describe`；**协议层现在不认识任何工具名**（连兜底名字表都删了，只保留 `protocols/acp/tools.ts` 里"定义"客户端工具的那三处），权限闸门也只看声明。`arch:test` 会挡住回退。
 
 插件能贡献的东西：
 

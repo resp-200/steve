@@ -1,5 +1,5 @@
 import type { StreamEventBody } from "../features/events.js";
-import { oneLine, type ProjectedEvent, type UserProjectedBody } from "../features/projection.js";
+import { oneLine, type ProjectedEvent, type UserProjectedBody } from "../features/session/projection.js";
 
 const useColor = process.stdout.isTTY === true && !process.env.NO_COLOR;
 

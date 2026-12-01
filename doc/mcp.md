@@ -2,7 +2,7 @@
 
 本文说明 steve 怎么连 MCP（Model Context Protocol）server：三种来源、优先级、工具怎么进工具表、
 连接时机与生命周期、`/mcp` 怎么看、以及**没实现什么**。
-对应源码：`src/features/mcp.ts`、`src/extensions/builtin/mcp-config.ts`，实测过的 server 见 §10。
+对应源码：`src/features/mcp/client.ts`、`src/extensions/builtin/mcp-config.ts`，实测过的 server 见 §10。
 
 ---
 
@@ -21,7 +21,7 @@ server 的来源有三个，工具以 `mcp__<server>__<tool>` 命名进工具表
 | **ACP 客户端** | 客户端在 `session/new` / `session/load` 里传 `mcpServers` | `client` |
 | **全局配置** | `~/.steve/mcp.json` | `global` |
 
-同名时按优先级取一个（`src/features/mcp.ts` 的 `SOURCE_PRIORITY`）：
+同名时按优先级取一个（`src/features/mcp/client.ts` 的 `SOURCE_PRIORITY`）：
 
 ```
 plugin = client (3)  >  global (1)
@@ -230,16 +230,16 @@ amap-maps [plugin] stdio — npx -y @amap/amap-maps-mcp-server
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/features/mcp.ts` | 最小 MCP 客户端：stdio 分帧、`initialize`/`tools/list`/`tools/call`、超时、stderr 末行、按来源优先级去重、`onServer` 增量回调 |
+| `src/features/mcp/client.ts` | 最小 MCP 客户端：stdio 分帧、`initialize`/`tools/list`/`tools/call`、超时、stderr 末行、按来源优先级去重、`onServer` 增量回调 |
 | `src/extensions/builtin/mcp-config.ts` | 内置插件：读 `~/.steve/mcp.json`，校验每个条目 |
 | `src/extensions/api.ts` | `registerMcpServer` 与 `PluginMcpServer` 类型 |
 | `src/extensions/builtin/session-commands.ts` | `/mcp` 命令（读 `ctx.session.mcp`） |
 | `src/types.ts` | `McpServerStatus`（跨层共享的状态形状） |
 | `src/protocols/acp/agent.ts` | 合并客户端 + 插件声明的 server，后台连接并逐个挂到会话 |
-| `src/features/mcp-manager.ts` | 可热替换的连接集合：指纹去重、串行 reload、状态重建、`onChange` |
-| `src/features/mcp-config.ts` | 读写 `~/.steve/mcp.json`（原子替换、坏条目逐条报错、控制台与插件共用一套校验） |
+| `src/features/mcp/manager.ts` | 可热替换的连接集合：指纹去重、串行 reload、状态重建、`onChange` |
+| `src/features/mcp/config.ts` | 读写 `~/.steve/mcp.json`（原子替换、坏条目逐条报错、控制台与插件共用一套校验） |
 | `src/entries/serve.ts` | 常驻服务的接线：文件 watcher、`applyMcp`、`/mcp` 的会话视图、`/admin/api/mcp*` |
-| `src/entries/admin-page.ts` | 控制台的「MCP 服务」页：列表、添加/编辑/移除、状态与工具展示 |
+| `src/entries/admin/page.ts` | 控制台的「MCP 服务」页：列表、添加/编辑/移除、状态与工具展示 |
 | `scripts/mock-mcp-server.mjs` | 离线 MCP server fixture |
 | `scripts/mcp-test.mjs` | 42 项机检（`npm run mcp:test`） |
 | `scripts/mcp-hot-test.mjs` | 21 项机检：热加载、不重连、`/mcp`、坏条目（`npm run mcp-hot:test`） |

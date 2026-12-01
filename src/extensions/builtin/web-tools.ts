@@ -23,7 +23,7 @@
  * It is a Tier 1 plugin: shipped with the product, loaded by default, and its
  * failure is reported loudly rather than silently skipped.
  */
-import { createWebTools, resolveSearchProvider, searchSettings } from "../../features/web-tools.js";
+import { createWebTools, resolveSearchProvider, searchSettings } from "../../features/web/web-tools.js";
 import type { ExtensionAPI, PluginTool } from "../api.js";
 
 export function webTools(pi: ExtensionAPI): void {

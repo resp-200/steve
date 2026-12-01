@@ -353,7 +353,7 @@ Access-Control-Allow-Private-Network: true
 每个会话的 transcript 存到 `<session-dir>/<id>.json`（默认 `~/.steve/sessions`，`--no-sessions` 关闭）。
 `session/load` 会读回它、回放给客户端、并把该会话重新挂上（客户端重启后能接着聊）。
 
-- 文件格式与 CLI 共用（`features/session-store.ts` 的 `sessionRecord()` 是唯一的记录装配处）。
+- 文件格式与 CLI 共用（`features/session/session-store.ts` 的 `sessionRecord()` 是唯一的记录装配处）。
 - 写入是"临时文件 + rename"，崩溃不会留下半个 transcript。
 - 任何持久化失败都只记日志并吞掉：丢历史不能影响对话本身。
 

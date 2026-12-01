@@ -25,7 +25,7 @@ import {
 	SERVE_DEFAULT_PORT,
 	servicePidFile,
 	stopProcess,
-} from "../dist/features/service-runtime.js";
+} from "../dist/features/service/pidfile.js";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CLI = join(ROOT, "dist", "entries", "cli.js");

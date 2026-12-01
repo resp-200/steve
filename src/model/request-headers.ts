@@ -30,7 +30,7 @@ import type { Model, ProviderId } from "@earendil-works/pi-ai";
  *    like baseUrl; only apiKey is masked.
  *
  * This module is the model layer's view of the provider (the same seam as
- * `Model`): `features/admin-config.ts` owns persistence and adapts its
+ * `Model`): `features/config/load.ts` owns persistence and adapts its
  * `ProviderEntry` to `RequestHeadersProvider`.
  */
 export interface RequestHeadersProvider {
