@@ -62,6 +62,11 @@ export interface AgentRuntimeOptions {
 	 * so an edit in the console would only take effect in a new session.
 	 */
 	refreshPrompt?: () => { persona?: string; identity?: string } | undefined | Promise<{ persona?: string; identity?: string } | undefined>;
+	/**
+	 * The skill catalog (names + descriptions, no bodies), read again with
+	 * `refreshPrompt` so installing a skill mid-session reaches the next turn.
+	 */
+	skills?: () => string | undefined;
 	beforeToolCall?: (context: BeforeToolCallContext, signal?: AbortSignal) => Promise<BeforeToolCallResult | undefined>;
 	/** Plugins loaded for this session (their tools, hooks, commands and events). */
 	extensions?: ExtensionHost;
@@ -162,13 +167,16 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 	/** Same array identity for the session lifetime: `/mcp` sees background updates. */
 	const mcpServers: McpServerStatus[] = [...(options.mcpServers ?? [])];
 
-	const composePrompt = (identity: string | undefined, persona: string | undefined): string =>
-		composeSystemPrompt({
+	const composePrompt = (identity: string | undefined, persona: string | undefined): string => {
+		const skills = options.skills?.();
+		return composeSystemPrompt({
 			scene: "cli",
 			...(identity !== undefined ? { identity } : {}),
 			...(persona !== undefined ? { persona } : {}),
+			...(skills !== undefined && skills !== "" ? { skills } : {}),
 			details: { cwd: process.cwd() },
 		});
+	};
 	let systemPrompt = options.systemPrompt ?? composePrompt(config.identity, config.persona);
 
 	/**
@@ -179,10 +187,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 	 * cache still hits within a turn; the file is small and reads are cheap.
 	 */
 	const reapplyPrompt = async (): Promise<void> => {
-		if (options.systemPrompt !== undefined || options.refreshPrompt === undefined) return;
+		if (options.systemPrompt !== undefined) return;
+		if (options.refreshPrompt === undefined && options.skills === undefined) return;
 		// A refresh that returns nothing means "the user's part is gone now", not
 		// "keep what you had": clearing the box in the console must clear the prompt.
-		const fresh = (await options.refreshPrompt()) ?? {};
+		const fresh = (await options.refreshPrompt?.()) ?? {};
 		const next = composePrompt(fresh.identity ?? config.identity, fresh.persona);
 		if (next === systemPrompt) return;
 		systemPrompt = next;

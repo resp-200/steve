@@ -26,7 +26,7 @@ steve 是一个最小但完整的流式对话 Agent，直接基于 `@earendil-wo
 | --- | --- | --- |
 | L1 入口 | `src/entries/` | 进程入口：CLI（REPL / 单次提问 / slash 命令）、常驻服务 `serve.ts`、后台服务启停（`service.ts` / `supervisor.ts` / `reload.ts`）、微信登录，以及管理后台（`admin/routes.ts` + 内嵌单文件页面 `admin/page.ts`） |
 | L2 协议 | `src/protocols/` | ACP 服务端（`acp/`：传输、方法处理、`session/update` 映射、由客户端执行的工具）、HTTP/SSE 基础层（`http/`：路由、JSON、SSE 帧、token）与飞书机器人（`feishu/`：HTTP 回调解析/签名/加密、长连接 WebSocket + protobuf 帧、Open API 客户端） |
-| L3 功能 | `src/features/` | 按模块分子目录：`agent/`（运行时、装配、归一化、重试、运行执行器）、`session/`（事件日志、折叠、投影、存储、会话策略）、`config/`（配置读取与热更新）、`policy/`（权限）、`approval/`（人工审批）、`context/`（上下文压缩）、`mcp/`、`tools/`、`web/`（联网）、`trigger/`（主动触发）、`channel/`（微信与二维码）、`service/`（pidfile）；契约与公共设施（`contract.ts` / `events.ts` / `environment.ts` / `logging.ts`）留在根部 |
+| L3 功能 | `src/features/` | 按模块分子目录：`agent/`（运行时、装配、归一化、重试、运行执行器）、`session/`（事件日志、折叠、投影、存储、会话策略）、`config/`（配置读取与热更新）、`policy/`（权限）、`approval/`（人工审批）、`context/`（上下文压缩）、`mcp/`、`skill/`（技能目录与 `skill` 工具）、`tools/`、`web/`（联网）、`trigger/`（主动触发）、`channel/`（微信与二维码）、`service/`（pidfile）；契约与公共设施（`contract.ts` / `events.ts` / `environment.ts` / `logging.ts`）留在根部 |
 | L3′ 拓展 | `src/extensions/` | 插件宿主 + **内置插件**（会话命令就住在这里）；一切能力都通过插件贡献 |
 | L4 内核 | `src/kernel/` | **唯一**装配 pi-agent-core `Agent` 的地方：streamFn、上下文净化、thinking 等级、hooks |
 | L5 模型 | `src/model/` | pi-ai 对接：`.env` / `AppConfig`、`Model` 构造、`StreamFn`（协议路由 + 鉴权 + 错误编码进流） |
@@ -91,6 +91,9 @@ features/mcp/                   MCP
   client.ts                     最小 MCP 客户端：stdio 分帧、initialize/tools/list/call、超时、按来源优先级去重
   config.ts                     `~/.steve/mcp.json` 读写：原子替换、坏条目逐条报错
   manager.ts                    可热替换的连接集合：指纹去重、串行 reload、状态重建
+features/skill/                 技能（按需加载的操作手册）
+  catalog.ts                    扫描 ~/.steve/skills：front matter、正文与附件、系统提示片段、读写校验
+  tool.ts                       `skill` 工具的 schema 与结果形状（名字找不到就抛错，附件按名字读）
 features/tools/                 工具
   local-tools.ts                本地工具（read_file / glob / grep / write_file / edit_file / run_command）
   annotations.ts                工具声明（permission / metadata / describe）的注册表

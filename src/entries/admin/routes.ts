@@ -65,7 +65,13 @@ import { publicState, type PublicModelConfigState } from "../../features/config/
 import { resolveApi, steveHomeDir } from "../../model/config.js";
 import { applyHeaders, hostOf, providerHeaders } from "../../model/request-headers.js";
 import { VERSION } from "../../model/version.js";
+import { readSkillDocument, type SkillCatalog } from "../../features/skill/catalog.js";
 import type { HttpExchange, HttpRoute } from "../../protocols/http/events.js";
+
+/** What the console asks for: write a skill, or remove one. */
+export type SkillSaveRequest =
+	| { kind: "save"; name: string; description: string; body: string }
+	| { kind: "delete"; name: string };
 
 export interface AdminDeps {
 	cwd: string;
@@ -106,6 +112,15 @@ export interface AdminDeps {
 	 * so a save takes effect before the response says it did.
 	 */
 	saveMcpServers?: (servers: { name: string; entry: unknown }[]) => Promise<{ ok: true } | { ok: false; error: string }>;
+	/**
+	 * Skills on disk. The console shows the catalog (the same list the model gets
+	 * in its prompt, plus sizes and file counts) and writes into the same folder,
+	 * so a skill added here is usable on the next message — no restart, and no
+	 * second copy of the truth.
+	 */
+	skillsState?: () => Promise<SkillCatalog>;
+	/** Saves or deletes one skill; returns the fresh catalog so the page redraws once. */
+	saveSkills?: (operation: SkillSaveRequest) => Promise<{ ok: true; catalog: SkillCatalog } | { ok: false; error: string }>;
 	/**
 	 * Web search settings, handed over by the plugin that owns the capability.
 	 * Absent when that plugin failed to load, in which case the console says so
@@ -180,8 +195,16 @@ export interface ScheduleEntry {
 	mode: "foreground" | "background";
 }
 
+/**
+ * Every failure carries `ok: false` as well as the message.
+ *
+ * The status code is the contract; `ok` is what the console checks before it
+ * reads anything else, because a page that only looks at `data.ok` would
+ * otherwise treat a 400 as a fresh payload — which is exactly how a rejected
+ * save once looked like a successful one.
+ */
 function fail(exchange: HttpExchange, status: number, message: string): void {
-	exchange.json(status, { error: message });
+	exchange.json(status, { ok: false, error: message });
 }
 
 /**
@@ -215,6 +238,32 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
 
 function asString(value: unknown): string {
 	return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * One POST body → either a save or a delete.
+ *
+ * Shape validation lives here rather than in the skill module because the module
+ * is also called by the tool path, where a `delete` makes no sense. Everything
+ * about *what a skill is* (name rules, size limits) stays in the module, so the
+ * console and a hand-written `SKILL.md` are held to the same standard.
+ */
+function readSkillOperation(body: Record<string, unknown>): { request: SkillSaveRequest } | { error: string } {
+	const action = asString(body.action) === "" ? "save" : asString(body.action);
+	if (action === "delete") {
+		const name = asString(body.name);
+		if (name === "") return { error: "要删除哪个技能：name 不能为空" };
+		return { request: { kind: "delete", name } };
+	}
+	if (action !== "save") return { error: `不认识的 action：${action}（只有 save 和 delete）` };
+	return {
+		request: {
+			kind: "save",
+			name: asString(body.name),
+			description: typeof body.description === "string" ? body.description : "",
+			body: typeof body.body === "string" ? body.body : "",
+		},
+	};
 }
 
 /** The trigger table lives next to the other global config: `~/.steve/watch.json`. */
@@ -1386,6 +1435,89 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					// means something different here than it does in the form.
 					roots: normalizeRoots(saved.directories.filter((entry) => entry.enabled).map((entry) => entry.path)),
 				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/skills`,
+			handle: async (exchange) => {
+				if (deps.skillsState === undefined) {
+					exchange.json(200, { ok: true, unavailable: "this entry point does not manage skills", skills: [], problems: [], dir: "" });
+					return;
+				}
+				try {
+					const catalog = await deps.skillsState();
+					exchange.json(200, { ok: true, ...catalog, restartRequired: false });
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+				}
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/skills/body`,
+			handle: async (exchange) => {
+				if (deps.skillsState === undefined) {
+					fail(exchange, 503, "this entry point does not manage skills");
+					return;
+				}
+				// The list is the catalog (what the model sees in its prompt); the body
+				// is the second tier, fetched only when someone opens a skill.
+				const name = exchange.request.query.get("name")?.trim() ?? "";
+				if (name === "") {
+					fail(exchange, 400, "name 不能为空");
+					return;
+				}
+				try {
+					const catalog = await deps.skillsState();
+					const skill = readSkillDocument(catalog, name);
+					if (skill === undefined) {
+						fail(exchange, 404, `没有叫 ${name} 的技能，或者它的 SKILL.md 读不了`);
+						return;
+					}
+					exchange.json(200, { ok: true, ...skill });
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+				}
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/skills/save`,
+			handle: async (exchange) => {
+				if (deps.saveSkills === undefined) {
+					fail(exchange, 503, "this entry point does not manage skills");
+					return;
+				}
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const operation = readSkillOperation(body);
+				if ("error" in operation) {
+					fail(exchange, 400, operation.error);
+					return;
+				}
+				let result: { ok: true; catalog: SkillCatalog } | { ok: false; error: string };
+				try {
+					result = await deps.saveSkills(operation.request);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				if (!result.ok) {
+					fail(exchange, 400, result.error);
+					return;
+				}
+				logger.info(
+					operation.request.kind === "delete"
+						? `[admin] skill ${operation.request.name} removed, the next message sees ${result.catalog.skills.length} skill(s)`
+						: `[admin] skill ${operation.request.name} saved, the next message sees ${result.catalog.skills.length} skill(s)`,
+				);
+				exchange.json(200, { ok: true, restartRequired: false, ...result.catalog });
 			},
 		},
 		{

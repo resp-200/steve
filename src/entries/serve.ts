@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { compactionEventFor } from "../features/context/compaction.js";
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, statSync, watchFile, unwatchFile, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
@@ -29,6 +29,16 @@ import { describePolicy, policyFrom, type PermissionPolicy, type PermissionSetti
 import { describeModel, placeholderConfig, publicState, resolveLiveModelConfig, type ModelConfigState, type PublicModelConfigState } from "../features/config/live.js";
 import { createMcpManager, type McpManager, type McpReloadResult } from "../features/mcp/manager.js";
 import { coerceMcpEntry, mcpConfigPath, readMcpConfig, specsFromConfig, writeMcpConfig, type McpConfigSnapshot, type McpFileEntry } from "../features/mcp/config.js";
+import {
+	describeSkillCatalog,
+	readSkillCatalog,
+	removeSkill,
+	skillCatalogPrompt,
+	skillTreeStamp,
+	skillsDir,
+	writeSkill,
+	type SkillCatalog,
+} from "../features/skill/catalog.js";
 import { assembleAgent } from "../features/agent/assembly.js";
 import type { AgentTool } from "../features/contract.js";
 import { createLogger, defaultLogDir, isLogLevel, type LogLevel } from "../features/logging.js";
@@ -516,15 +526,28 @@ async function main(): Promise<void> {
 	const workspace = { ...workspacePolicy({ cwd, access: parsed.access }), outsideApproved: true };
 	// Plugins branch on `supportsImages`, so they get the model that is in effect,
 	// and a placeholder (never "an image-capable model") while nothing is configured.
+	/**
+	 * Skills on disk, re-read per run.
+	 *
+	 * Progressive disclosure in three tiers: this catalog (names + one-line
+	 * descriptions) goes into the system prompt, the `skill` tool opens a body,
+	 * and a second `file` argument opens the files beside it. Reading the catalog
+	 * here rather than at boot is what makes a skill dropped into the folder — or
+	 * saved in the console — usable on the very next message, with no restart.
+	 */
+	let skillCatalog: SkillCatalog = readSkillCatalog();
+	const refreshSkills = (reason: string): SkillCatalog => {
+		skillCatalog = readSkillCatalog();
+		for (const problem of skillCatalog.problems) log(`[skill] ${problem}`);
+		log(`[skill] reloaded (${reason}): ${skillCatalog.skills.length} skill(s) in ${skillCatalog.dir}`);
+		return skillCatalog;
+	};
+	const skillsPrompt = (): string => skillCatalogPrompt(skillCatalog);
+
 	const extensions = await loadExtensions({ cwd, mode: "cli", workspace, model: describeModel(liveModel), log });
 	const assembly = assembleAgent({
 		config,
 		liveConfig: () => liveConfig,
-		tools: extensions.tools.map((tool) => ({
-			...tool,
-			label: tool.label ?? tool.name,
-			parameters: tool.parameters as AgentTool<any>["parameters"],
-		})),
 		extensions,
 		logger: log,
 		permissions: {
@@ -664,6 +687,10 @@ async function main(): Promise<void> {
 			const admin = await readAdminConfig();
 			return admin.persona === undefined ? undefined : { persona: admin.persona };
 		},
+		// Names and descriptions only; the bodies stay on disk until the model
+		// calls the `skill` tool, which is the whole point of a skill. The catalog
+		// is re-read on every file change, so a new skill needs no restart.
+		skills: skillsPrompt,
 		hooks: assembly.hooks,
 		// A background run's compaction has to reach the same log as its turns, or
 		// the next run rebuilds the pre-compaction history and overflows again.
@@ -1357,6 +1384,25 @@ async function main(): Promise<void> {
 					await reloadMcpFromFile("console save");
 					return { ok: true as const };
 				},
+				// Skills: the console lists what is on disk and saves into the same
+				// folder the tool reads, so "saved" and "the model can use it" are the
+				// same moment. The stamp is refreshed before publishing so the watcher
+				// does not fire a second reload for our own write.
+				skillsState: async () => skillCatalog,
+				saveSkills: async (operation) => {
+					if (operation.kind === "delete") {
+						const removed = await removeSkill(operation.name);
+						if (!removed.ok) return { ok: false as const, error: removed.error };
+						refreshSkills("console delete");
+						skillsStampOf();
+						return { ok: true as const, catalog: skillCatalog };
+					}
+					const written = await writeSkill(operation);
+					if (!written.ok) return { ok: false as const, error: written.error };
+					refreshSkills("console save");
+					skillsStampOf();
+					return { ok: true as const, catalog: skillCatalog };
+				},
 				// The console's view of the model, read on demand: saving a provider has
 				// to show up immediately, and "nothing configured yet" is a state the
 				// page draws rather than a reason the service could not start.
@@ -1446,6 +1492,38 @@ async function main(): Promise<void> {
 		});
 	});
 
+	// Skills are a tree, and the file that matters is one level down: editing
+	// `SKILL.md` does not change the parent directory's mtime, and `stat` polling
+	// on a directory does not notice changes to its children. `fs.watch` with
+	// `recursive` does — on macOS and Windows natively, and on Linux since Node 20
+	// — so that is what runs here, with the stamp deciding whether a burst of
+	// events (write, rename, chmod) is worth one reload.
+	const skillsRoot = skillsDir();
+	let skillsStamp = "";
+	const skillsStampOf = (): string => {
+		skillsStamp = skillTreeStamp(skillsRoot);
+		return skillsStamp;
+	};
+	skillsStamp = skillsStampOf();
+	refreshSkills("startup");
+	let skillsWatcher: FSWatcher | undefined;
+	try {
+		skillsWatcher = watch(skillsRoot, { recursive: true, persistent: false }, () => {
+			const previous = skillsStamp;
+			const stamp = skillsStampOf();
+			if (stamp === previous) return;
+			refreshSkills("file changed");
+		});
+		skillsWatcher.on("error", (error: unknown) => {
+			log(`[skill] watcher stopped: ${error instanceof Error ? error.message : String(error)}; edit skills then call /skills or restart`);
+		});
+	} catch (error) {
+		// A missing directory is the normal first-run case, not a failure: the
+		// catalog is re-read on every run anyway, so only the live reload is lost.
+		log(`[skill] live reload off: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	const closeSkillsWatcher = (): void => skillsWatcher?.close();
+
 	// MCP servers are connected alongside the other plugins, not after them: a
 	// server declared in `mcp.json` is exactly as much part of the tool list as a
 	// built-in tool, and connecting is what makes `/mcp` and the console show
@@ -1492,6 +1570,7 @@ async function main(): Promise<void> {
 		// drain open until the broker's timeout.
 		channelNotifier.stop();
 		disposeApprovals();
+		closeSkillsWatcher();
 		longConnection?.stop();
 		// The poll only checks this between requests, so it can lag by one long poll
 		// (up to 40s). It is not awaited: a shutdown must not wait on ClawBot.

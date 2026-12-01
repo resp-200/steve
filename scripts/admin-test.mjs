@@ -702,6 +702,42 @@ try {
 	check("MCP 面板走同一套保存接口", mcpSource.includes("/admin/api/mcp/save"));
 
 	/* ---------------------------------------------------------------- */
+	/* E4. 技能：名单、正文、保存/删除都走同一条路                         */
+	/* ---------------------------------------------------------------- */
+	// A skill is a folder with a SKILL.md that the model opens only when it needs
+	// it. The console is where a person writes one, so what matters here is that
+	// the page can list what is installed, show the body it would hand the model,
+	// write a new one in the same layout, and say the change needs no restart.
+	const skillsEmpty = await request("GET", "/admin/api/skills");
+	check("技能面板能读到目录（没有技能也不报错）", skillsEmpty.status === 200 && Array.isArray(skillsEmpty.body.skills), describe(skillsEmpty.body));
+	check("技能面板报出目录路径", String(skillsEmpty.body.dir).endsWith(join(".steve", "skills")), String(skillsEmpty.body.dir));
+
+	const skillSaved = await request("POST", "/admin/api/skills/save", {
+		body: { action: "save", name: "release-notes", description: "把提交整理成发布说明", body: "# 步骤\n1. 跑 git log。" },
+	});
+	check("控制台保存技能成功", skillSaved.status === 200 && skillSaved.body.ok === true, describe(skillSaved.body));
+	check("保存技能明确说不用重启", skillSaved.body.restartRequired === false, JSON.stringify(skillSaved.body.restartRequired));
+	check("保存后列表里就有它", (skillSaved.body.skills ?? []).some((skill) => skill.name === "release-notes"), JSON.stringify(skillSaved.body.skills));
+	const skillFile = readFileSync(join(steveHome, "skills", "release-notes", "SKILL.md"), "utf8");
+	check("按约定写成带 front matter 的 SKILL.md", skillFile.startsWith("---\nname: release-notes\ndescription: 把提交整理成发布说明\n---\n"), skillFile.slice(0, 160));
+
+	const skillBody = await request("GET", "/admin/api/skills/body?name=release-notes");
+	check("详情接口给出模型会看到的正文", skillBody.status === 200 && String(skillBody.body.body).includes("跑 git log"), describe(skillBody.body));
+	const skillMissing = await request("GET", "/admin/api/skills/body?name=nope");
+	check("问不存在的技能是 404 且 ok:false", skillMissing.status === 404 && skillMissing.body.ok === false, describe(skillMissing.body));
+	const skillBadName = await request("POST", "/admin/api/skills/save", { body: { action: "save", name: "Bad Name", description: "x", body: "y" } });
+	check("控制台拒绝非法技能名", skillBadName.status === 400 && skillBadName.body.ok === false, describe(skillBadName.body));
+	const skillNoDescription = await request("POST", "/admin/api/skills/save", { body: { action: "save", name: "no-desc", description: " ", body: "y" } });
+	check("控制台拒绝缺描述（模型靠它判断何时打开）", skillNoDescription.status === 400 && String(skillNoDescription.body.error).includes("description"), describe(skillNoDescription.body));
+	const skillRemoved = await request("POST", "/admin/api/skills/save", { body: { action: "delete", name: "release-notes" } });
+	check("控制台能删掉技能", skillRemoved.status === 200 && !(skillRemoved.body.skills ?? []).some((skill) => skill.name === "release-notes"), describe(skillRemoved.body));
+
+	check("控制台有技能页签", String(page.body).includes('id="view-skills"') && String(page.body).includes('data-view="skills"'));
+	check("技能页签有新增表单、列表与详情", String(page.body).includes('id="skillForm"') && String(page.body).includes('id="skillList"') && String(page.body).includes('id="skillDetailBody"'));
+	const skillSource = inlineScripts.join("\n");
+	check("技能面板走同一套接口", skillSource.includes("/admin/api/skills/save") && skillSource.includes("/admin/api/skills/body"));
+
+	/* ---------------------------------------------------------------- */
 	/* F. 只靠控制台也能启动（没有 .env）                                  */
 	/* ---------------------------------------------------------------- */
 	// The console writes providers; an entry point must then start from that

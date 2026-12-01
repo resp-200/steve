@@ -201,7 +201,20 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
   重载函数，所以不会出现「页面显示的」和「实际连着的」不一样。
 - 细节（指纹去重、为什么不抖工具表、`/mcp` 怎么看）见 [mcp.md](./mcp.md#65-常驻服务里的热加载steve-serve)。
 
-### 8. 系统
+### 8. 技能
+
+> 同样是热更新的：保存、删除、改文件都**不用重启**，下一条消息就生效。
+
+- **已装的技能**：列出 `~/.steve/skills` 下每个目录的名字、描述、体积；没有 front matter 的
+  目录会在页头「问题」里点名，而不是悄悄消失。
+- **详情**：点开就是模型会读到的正文原样，加上附件清单——控制台看什么，模型就读什么，
+  不存在两套数据。
+- **新建 / 修改**：名字（小写字母、数字、`.`、`_`、`-`）、描述（模型靠它判断什么时候该打开，
+  所以写「什么时候用」而不是「是什么」）、正文。同名保存即覆盖。
+- **删除**：立即从可用列表里消失；正在跑的那一轮不受影响。
+- 细节（渐进式披露的三层、热部署怎么监听、`/skills` 指令）见 [docs/skills.md](../docs/skills.md)。
+
+### 9. 系统
 
 - 版本 / Node / PID / 工作目录 / streams 目录。
 - **日志**：级别 `debug|info|warn|error` 与**日志目录**（只接受文件夹路径，留空用默认的
@@ -259,6 +272,9 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | POST | `/admin/api/approvals/answer` | `{id,choice}`，`choice` 为 `allow_once`/`allow_always`/`deny`；已结算返回 404 |
 | GET | `/admin/api/mcp` | `{ok,file,problems,servers:[{name,entry,status}]}`：配置文件路径、读不动的条目、每个 server 的声明与连接状态（`status.status` 为 `connected`/`failed`/`unsupported`/`skipped`，带 `tools` 与 `error`） |
 | POST | `/admin/api/mcp/save` | `{servers:[{name,entry:{command,args?,env?,timeoutMs?}}]}` → `{ok,restartRequired:false,file,problems,servers}`；**立即生效**，缺 `command` / 空名字返回 400，坏条目里其余照常保存 |
+| GET | `/admin/api/skills` | `{ok,dir,skills:[{name,description,dir,bodyBytes,files,problem?}],problems}` |
+| GET | `/admin/api/skills/body?name=<名字>` | `{ok,name,description,body,files}`：正文与附件清单；找不到返回 404 `{ok:false,error}` |
+| POST | `/admin/api/skills/save` | `{action:"save",name,description,body}` 或 `{action:"delete",name}` → `{ok,restartRequired:false,dir,skills,problems}`；**立即生效**，名字非法 / 缺描述 / 缺正文返回 400 |
 | POST | `/admin/api/system/save` | `{logLevel?,logDir?,persona?}`；`persona` 传空串即清除 |
 | GET | `/admin/api/files?path=...&reveal=0\|1` | 读取白名单配置文件 |
 | POST | `/admin/api/system/restart` | 重启：回 202 `{ok,restarting}`，随后由看管进程或 `steve-reload` 拉起新进程 |

@@ -253,6 +253,11 @@ button { cursor: pointer; }
 .mcp-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 260px; }
 .mcp-main .mono { word-break: break-all; }
 .mcp-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.skill-row { cursor: pointer; }
+.skill-row:hover .skill-name { text-decoration: underline; }
+.skill-name { font-weight: 600; }
+.skill-desc { color: var(--text-muted); }
+.pre-block { white-space: pre-wrap; word-break: break-word; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; margin: 0; max-height: 420px; overflow: auto; }
 
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px; }
 .stat { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; min-width: 0; }
@@ -576,6 +581,7 @@ pre.code {
         <a class="nav-item" href="#search" data-view="search"><span class="nav-icon" aria-hidden="true">🔍</span><span>联网搜索</span></a>
         <a class="nav-item" href="#permissions" data-view="permissions"><span class="nav-icon" aria-hidden="true">🛡️</span><span>权限与审批</span></a>
         <a class="nav-item" href="#mcp" data-view="mcp"><span class="nav-icon" aria-hidden="true">🔌</span><span>MCP 服务</span></a>
+        <a class="nav-item" href="#skills" data-view="skills"><span class="nav-icon" aria-hidden="true">🧩</span><span>技能</span></a>
         <a class="nav-item" href="#schedules" data-view="schedules"><span class="nav-icon" aria-hidden="true">⏰</span><span>定时任务</span></a>
         <a class="nav-item" href="#system" data-view="system"><span class="nav-icon" aria-hidden="true">⚙️</span><span>系统</span></a>
       </nav>
@@ -997,6 +1003,85 @@ pre.code {
         </div>
       </section>
 
+      <!-- 技能 -->
+      <section class="view" id="view-skills" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">技能</h1>
+            <p class="page-desc">技能是一段写好的做事步骤。史蒂夫平时只知道每个技能叫什么、什么时候用；真到要用的时候才去读正文——所以装几十个也不占上下文。保存后立刻生效，不用重启。</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn secondary small" id="skillReloadBtn">刷新</button>
+            <button type="button" class="btn primary small" id="skillNewBtn">新增技能</button>
+          </div>
+        </div>
+
+        <div class="banner warn" id="skillProblemBanner" hidden>
+          <span aria-hidden="true">⚠️</span>
+          <span>有技能读不了：<span id="skillProblems" class="mono small"></span></span>
+        </div>
+
+        <div class="stack">
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">已安装的技能</div>
+                <div class="card-sub">存在 <span class="mono" id="skillDir">~/.steve/skills</span>，每个技能一个目录，里面有 <span class="mono">SKILL.md</span>。点一行看正文。</div>
+              </div>
+              <span id="skillBadge" class="badge muted">加载中</span>
+            </div>
+            <div id="skillList"><div class="empty">还没有技能。点右上角「新增技能」，或者直接把一个目录放进技能文件夹。</div></div>
+          </div>
+
+          <div class="card card-pad" id="skillDetailCard" hidden>
+            <div class="card-head">
+              <div>
+                <div class="card-title" id="skillDetailName">技能正文</div>
+                <div class="card-sub" id="skillDetailMeta"></div>
+              </div>
+              <div class="page-actions">
+                <button type="button" class="btn ghost small" id="skillEditBtn">编辑</button>
+                <button type="button" class="btn ghost small" id="skillDeleteBtn">删除</button>
+              </div>
+            </div>
+            <pre class="mono small pre-block" id="skillDetailBody"></pre>
+            <div id="skillDetailFiles" class="hint" hidden></div>
+          </div>
+
+          <div class="card card-pad" id="skillFormCard">
+            <div class="card-head">
+              <div>
+                <div class="card-title" id="skillFormTitle">新增技能</div>
+                <div class="card-sub">描述只写一句「什么时候该用它」：模型就是靠这一句决定要不要打开。正文写具体步骤。</div>
+              </div>
+            </div>
+            <form id="skillForm" novalidate>
+              <div class="field">
+                <label for="skillName">名字</label>
+                <input id="skillName" type="text" class="mono" placeholder="release-notes" autocomplete="off">
+                <span class="hint">字母、数字、点、下划线、短横线；同时是文件夹名，改了就是另一个技能。</span>
+              </div>
+              <div class="field">
+                <label for="skillDescription">什么时候用它</label>
+                <input id="skillDescription" type="text" placeholder="把两个版本之间的提交整理成一段发布说明" autocomplete="off">
+                <span class="hint">一句话，写清触发场景；不写就保存不了。</span>
+              </div>
+              <div class="field">
+                <div class="label-row">
+                  <label for="skillBody">正文</label>
+                  <span class="hint">支持 Markdown。可以写「模板见 templates/x.md」，到时候模型会自己来读。</span>
+                </div>
+                <textarea id="skillBody" class="mono" rows="10" placeholder="1. 跑 git log --oneline 上个版本..HEAD 拿到提交 2. 按 feat / fix / chore 分类 3. 每条写一句人话"></textarea>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="skillSaveBtn">保存并立即生效</button>
+                <button type="button" class="btn ghost" id="skillResetBtn">清空</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <!-- 定时任务 -->
       <section class="view" id="view-schedules" hidden>
         <div class="page-head">
@@ -1252,7 +1337,7 @@ pre.code {
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -1277,6 +1362,9 @@ pre.code {
     permissionDirs: [],
     mcp: null,
     mcpServers: [],
+    skills: null,
+    skillDetail: null,
+    editingSkill: "",
     approvals: [],
     approvalsTimer: null,
     schedules: [],
@@ -1297,6 +1385,10 @@ pre.code {
   function valueOf(id) {
     var element = byId(id);
     return element && typeof element.value === "string" ? element.value : "";
+  }
+
+  function escapeAttr(value) {
+    return escapeHtml(value);
   }
 
   function escapeHtml(value) {
@@ -1627,6 +1719,7 @@ pre.code {
     else if (state.current === "search") loadSearch();
     else if (state.current === "permissions") loadPermissions();
     else if (state.current === "mcp") loadMcp();
+    else if (state.current === "skills") loadSkills();
     else if (state.current === "schedules") loadSchedules();
     else if (state.current === "system") loadSystem();
     else loadOverview();
@@ -2412,6 +2505,192 @@ pre.code {
   }
 
   /* ---------- MCP 服务 ---------- */
+
+  function loadSkills() {
+    return api("/admin/api/skills").then(function (data) {
+      state.skills = data || {};
+      renderSkills();
+      // Keep the detail pane in step: a skill edited elsewhere may have changed.
+      if (state.skillDetail) showSkill(state.skillDetail);
+    }).catch(fail);
+  }
+
+  function renderSkills() {
+    var data = state.skills || {};
+    var dirNode = byId("skillDir");
+    if (dirNode && data.dir) dirNode.textContent = data.dir;
+    var skills = Array.isArray(data.skills) ? data.skills : [];
+    var problems = Array.isArray(data.problems) ? data.problems : [];
+    var banner = byId("skillProblemBanner");
+    var problemsNode = byId("skillProblems");
+    if (banner) banner.hidden = problems.length === 0;
+    if (problemsNode) problemsNode.textContent = problems.join("　");
+    var badge = byId("skillBadge");
+    if (badge) {
+      badge.textContent = skills.length === 0 ? "还没有技能" : skills.length + " 个";
+      badge.className = "badge " + (skills.length === 0 ? "muted" : "ok");
+    }
+
+    var list = byId("skillList");
+    if (!list) return;
+    if (skills.length === 0) {
+      list.innerHTML = '<div class="empty">还没有技能。点右上角「新增技能」，或者直接把一个目录放进技能文件夹。</div>';
+      return;
+    }
+    list.innerHTML = skills.map(function (skill) {
+      var size = skill.bodyBytes ? Math.max(1, Math.round(skill.bodyBytes / 1024)) + " KB" : "空";
+      var files = Array.isArray(skill.files) && skill.files.length > 0 ? " · " + skill.files.length + " 个附件" : "";
+      var declared = skill.declaredName ? ' <span class="badge warn">目录名与内部 name 不一致</span>' : "";
+      return '<div class="mcp-row skill-row" data-skill="' + escapeAttr(skill.name) + '">' +
+        '<div class="mcp-main">' +
+        '<div class="row"><span class="skill-name mono">' + escapeHtml(skill.name) + '</span>' + declared +
+        '<span class="badge muted">' + escapeHtml(size + files) + '</span></div>' +
+        '<div class="skill-desc small">' + escapeHtml(skill.description || "") + '</div>' +
+        '</div>' +
+        '<div class="mcp-actions"><button type="button" class="btn ghost small" data-skill-view="' + escapeAttr(skill.name) + '">查看</button></div>' +
+        '</div>';
+    }).join("");
+  }
+
+  function showSkill(name) {
+    var data = state.skills || {};
+    var skills = Array.isArray(data.skills) ? data.skills : [];
+    var skill = null;
+    for (var i = 0; i < skills.length; i++) {
+      if (skills[i] && skills[i].name === name) skill = skills[i];
+    }
+    if (!skill) {
+      state.skillDetail = null;
+      var gone = byId("skillDetailCard");
+      if (gone) gone.hidden = true;
+      return;
+    }
+    state.skillDetail = name;
+    var card = byId("skillDetailCard");
+    if (card) card.hidden = false;
+    var title = byId("skillDetailName");
+    if (title) title.textContent = skill.name;
+    var meta = byId("skillDetailMeta");
+    if (meta) {
+      var bits = [skill.dir];
+      if (skill.declaredName) bits.push("内部 name: " + skill.declaredName + "（以目录名为准）");
+      meta.textContent = bits.join(" · ");
+    }
+    // The body is not part of the list payload: it is fetched on demand, the same
+    // two-step the model goes through — the list is the catalog, this is the skill.
+    var body = byId("skillDetailBody");
+    if (body) body.textContent = "读取中…";
+    api("/admin/api/skills/body?name=" + encodeURIComponent(name)).then(function (detail) {
+      if (state.skillDetail !== name) return;
+      if (body) body.textContent = (detail && detail.body) || "（正文是空的）";
+      var files = byId("skillDetailFiles");
+      if (files) {
+        var list = detail && Array.isArray(detail.files) ? detail.files : [];
+        files.hidden = list.length === 0;
+        files.textContent = list.length === 0 ? "" : "附带文件：" + list.join("、");
+      }
+    }).catch(function (error) {
+      if (body) body.textContent = "读不了这个技能：" + (error && error.message ? error.message : String(error));
+    });
+  }
+
+  function fillSkillForm(skill) {
+    var name = byId("skillName");
+    var description = byId("skillDescription");
+    var body = byId("skillBody");
+    if (name) { name.value = skill ? skill.name : ""; name.disabled = !!(skill && skill.name); }
+    if (description) description.value = skill ? skill.description || "" : "";
+    if (body) body.value = skill ? skill.body || "" : "";
+    state.editingSkill = skill ? skill.name : "";
+    var title = byId("skillFormTitle");
+    if (title) title.textContent = skill ? "编辑 " + skill.name : "新增技能";
+    var save = byId("skillSaveBtn");
+    if (save) save.textContent = skill ? "保存并立即生效" : "保存并立即生效";
+  }
+
+  function resetSkillForm() {
+    fillSkillForm(null);
+  }
+
+  function editSkill(name) {
+    var data = state.skills || {};
+    var skills = Array.isArray(data.skills) ? data.skills : [];
+    var skill = null;
+    for (var i = 0; i < skills.length; i++) {
+      if (skills[i] && skills[i].name === name) skill = skills[i];
+    }
+    if (!skill) return;
+    api("/admin/api/skills/body?name=" + encodeURIComponent(name)).then(function (detail) {
+      fillSkillForm({ name: name, description: skill.description, body: detail && detail.body ? detail.body : "" });
+      var form = byId("skillFormCard");
+      if (form && form.scrollIntoView) form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }).catch(fail);
+  }
+
+  function saveSkillForm(event) {
+    if (event) event.preventDefault();
+    var name = String((byId("skillName") || {}).value || "").trim();
+    var description = String((byId("skillDescription") || {}).value || "").trim();
+    var body = String((byId("skillBody") || {}).value || "");
+    if (name === "") {
+      toast("先给技能起个名字", "warn");
+      return;
+    }
+    if (description === "") {
+      toast("写一句「什么时候用它」，模型就靠这句判断要不要打开", "warn");
+      return;
+    }
+    if (body.trim() === "") {
+      toast("正文还是空的", "warn");
+      return;
+    }
+    var button = byId("skillSaveBtn");
+    if (button) button.disabled = true;
+    api("/admin/api/skills/save", { method: "POST", body: { action: "save", name: name, description: description, body: body } })
+      .then(function (data) {
+        if (data && data.ok === false) {
+          toast(data.error || "保存失败", "warn");
+          return;
+        }
+        toast("已生效：" + name + "，下一条消息就能用", "ok");
+        state.skills = data || {};
+        renderSkills();
+        resetSkillForm();
+        showSkill(name);
+      }).catch(fail).then(function () {
+        if (button) button.disabled = false;
+      });
+  }
+
+  function removeSkill(name) {
+    if (typeof window !== "undefined" && window.confirm("删除技能 " + name + "？整个文件夹都会删掉，包括里面的附件。") === false) return;
+    api("/admin/api/skills/save", { method: "POST", body: { action: "delete", name: name } }).then(function (data) {
+      if (data && data.ok === false) {
+        toast(data.error || "删除失败", "warn");
+        return;
+      }
+      toast("已删除 " + name, "ok");
+      if (state.skillDetail === name) {
+        state.skillDetail = null;
+        var card = byId("skillDetailCard");
+        if (card) card.hidden = true;
+      }
+      state.skills = data || {};
+      renderSkills();
+    }).catch(fail);
+  }
+
+  function onSkillListClick(event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    var view = target.closest("[data-skill-view]");
+    if (view) {
+      showSkill(view.getAttribute("data-skill-view"));
+      return;
+    }
+    var row = target.closest("[data-skill]");
+    if (row) showSkill(row.getAttribute("data-skill"));
+  }
 
   function loadMcp() {
     return api("/admin/api/mcp").then(function (data) {
@@ -3516,6 +3795,31 @@ pre.code {
     });
     var permDirs = byId("permDirs");
     if (permDirs) permDirs.addEventListener("click", onPermissionDirClick);
+    var skillForm = byId("skillForm");
+    if (skillForm) skillForm.addEventListener("submit", saveSkillForm);
+    var skillList = byId("skillList");
+    if (skillList) skillList.addEventListener("click", onSkillListClick);
+    var skillReloadBtn = byId("skillReloadBtn");
+    if (skillReloadBtn) skillReloadBtn.addEventListener("click", function () { loadSkills(); });
+    var skillNewBtn = byId("skillNewBtn");
+    if (skillNewBtn) skillNewBtn.addEventListener("click", function () {
+      var form = byId("skillFormCard");
+      if (form && form.scrollIntoView) form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      resetSkillForm();
+      var input = byId("skillName");
+      if (input) input.focus();
+    });
+    var skillResetBtn = byId("skillResetBtn");
+    if (skillResetBtn) skillResetBtn.addEventListener("click", resetSkillForm);
+    var skillEditBtn = byId("skillEditBtn");
+    if (skillEditBtn) skillEditBtn.addEventListener("click", function () {
+      if (state.skillDetail) editSkill(state.skillDetail);
+    });
+    var skillDeleteBtn = byId("skillDeleteBtn");
+    if (skillDeleteBtn) skillDeleteBtn.addEventListener("click", function () {
+      if (state.skillDetail) removeSkill(state.skillDetail);
+    });
+
     var mcpForm = byId("mcpForm");
     if (mcpForm) mcpForm.addEventListener("submit", saveMcpForm);
     var mcpList = byId("mcpList");

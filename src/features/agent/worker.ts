@@ -156,6 +156,12 @@ export interface RunWorkerOptions {
 	 * runs; called per run.
 	 */
 	refreshPrompt?: () => { persona?: string; identity?: string } | undefined | Promise<{ persona?: string; identity?: string } | undefined>;
+	/**
+	 * The skill catalog (names + descriptions, no bodies), read again before each
+	 * run so a skill installed while the service is up is visible to the next
+	 * message. Returns "" or undefined for "no skills".
+	 */
+	skills?: () => string | undefined;
 	/** Kernel hooks the host assembles (extension gate, permissions, context). */
 	hooks?: KernelHooks;
 	retries?: number;
@@ -354,9 +360,11 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 		if (options.systemPrompt !== undefined) return options.systemPrompt;
 		const identity = editable.identity ?? context.config.identity;
 		const persona = editable.persona ?? context.config.persona;
+		const skills = options.skills?.();
 		const shared = {
 			...(identity !== undefined ? { identity } : {}),
 			...(persona !== undefined ? { persona } : {}),
+			...(skills !== undefined && skills !== "" ? { skills } : {}),
 		};
 		if (context.scene === "feishu") return composeSystemPrompt({ scene: "feishu", ...shared });
 		if (context.scene === "wechat") return composeSystemPrompt({ scene: "wechat", ...shared });

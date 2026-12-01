@@ -21,6 +21,8 @@
  * It is a Tier 1 plugin: shipped with the product, loaded by default, and its
  * failure is reported loudly rather than silently skipped.
  */
+import { describeSkillCatalog, readSkillCatalog } from "../../features/skill/catalog.js";
+import { createSkillTool } from "../../features/skill/tool.js";
 import { createLocalTools } from "../../features/tools/local-tools.js";
 import type { ExtensionAPI, PluginTool, WorkspaceAccess } from "../api.js";
 
@@ -45,4 +47,19 @@ export function localTools(pi: ExtensionAPI): void {
 		// hand them straight through like the other built-in plugins do.
 		pi.registerTool(tool as unknown as PluginTool);
 	}
+
+	// `skill` is local in exactly the same sense as `read_file`: it reads files in
+	// a fixed place and nothing else. It sits here rather than in its own plugin
+	// because the catalog it serves (`~/.steve/skills`) is machine-wide, not a
+	// per-session ACP policy the front end must grant — installing a skill is the
+	// grant. Read-only, so the permission gate never stops on it.
+	pi.registerTool(createSkillTool() as unknown as PluginTool);
+
+	pi.registerCommand({
+		name: "skills",
+		description: "列出已安装的技能（名字、大小、用途）。",
+		// Read on demand rather than from a cache: the point of the listing is to
+		// show what is on disk right now, including a skill edited a second ago.
+		run: () => describeSkillCatalog(readSkillCatalog()),
+	});
 }
