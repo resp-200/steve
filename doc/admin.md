@@ -2,13 +2,13 @@
 
 `steve-serve` 自带一个单页管理后台：不依赖额外进程、不引入前端构建，页面由服务端作为
 一个内嵌 HTML 直接返回。它面向的是**这台机器上的运维者**，用来配置模型供应商、网关、
-定时任务、日志和服务重启。
+定时提醒、日志和服务重启。
 
 > 设计原则：后台只改**配置文件**（`~/.steve/admin.json`、`~/.steve/.env`、
-> `~/.steve/watch.json`），不绕过任何功能层。**模型供应商是热更新的**：保存、激活、
-> 删除都在下一条消息生效，不需要重启（见下面的「模型供应商」一节）。网关、定时任务的
-> 注册仍在进程启动时完成，写完会提示重启，重启由服务自己的看管进程（`steve start`）
-> 或 `steve-reload` 完成；日志级别也是热更新的设置。
+> `~/.steve/mcp.json`、`~/.steve/reminders.json`、`~/.steve/skills/`），不绕过任何
+> 功能层。**模型供应商、权限、MCP、技能、定时提醒都是热更新的**：保存即在下一步生效，
+> 不需要重启。仍在进程启动时注册的只有网关（飞书/微信凭据）与 watch 触发器的文件，
+> 写完会提示重启，重启由服务自己的看管进程（`steve start`）或 `steve-reload` 完成。
 
 ## 启动与访问
 
@@ -171,21 +171,26 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 
 对应接口见下面 API 表；文件职责见 [README 权限与审批一节](../README.md#权限与审批)。
 
-### 6. 定时任务
+### 6. 定时提醒
 
-业内常见做法就是把「定时任务」实现为一条 **cron 触发器**：到点向某个流投递一条提示
-词，由运行执行器在后台跑一轮，结果写进该流的事件日志（可被网关或前端消费）。本后台
-即按此设计：
+> 这一节是**热更新**的：保存、删除、改文件都**不用重启**，下一分钟就到点。
 
-- 任务字段：名称、cron（5 段：分 时 日 月 周）、时区（可选，如 `Asia/Shanghai`）、
-  目标流、模式（`background` 默认 / `foreground`）、提示词。
-- 保存写入 `~/.steve/watch.json` 的 `triggers`，由 `watch-config` 插件在启动时注册，
-  所以**保存后需要重启生效**。
-- 「立即运行」不依赖 cron 调度：直接向目标流提交一次后台 run，返回 `runId`，方便验证
-  提示词效果。
-- 删除只移除该 cron 触发器，不影响同文件里的其它 `predicate` / `fs` / `webhook` 条目。
-- 生产建议：目标流固定、模式用 `background`；需要审批的工具在后台 run 中会挂起，
-  可在控制台「🛡️ 权限与审批」里处理（也会推到飞书/微信），见第 5 节。
+这里的「定时提醒」和聊天里说的「1 分钟后提醒我开会」**是同一份数据**：`~/.steve/reminders.json`。
+谁建的都一样，控制台只是这份文件的另一个编辑入口。
+
+- 字段：名称、cron（5 段：分 时 日 月 周）、时区（可选，如 `Asia/Shanghai`）、到点要做的事
+  （提示词）。到点后 AI 跑一轮，**结果推回建提醒时所在的那个渠道**（飞书 / 微信 / 控制台）。
+- 列表显示 名称 / 时间 / 下次触发 / 推送目标 / 上次结果，`上次结果` 为空表示还没触发过，
+  有红色标记表示上次投递失败（原因紧随其后，例如微信 contextToken 过期）。
+- 「立即运行」不依赖 cron 调度：直接向这条提醒自己的流（`reminder-<名字>`）提交一次后台
+  run，返回 `runId`，方便验证提示词效果。
+- 删除立即卸掉定时器，不影响同文件里的其它提醒。
+- **只钉日期不钉星期**：一次性提醒（「10 分钟后」）会被翻译成 `分 时 日 月 *`。标准 cron 里
+  日期和星期是或关系，两个都钉住会变成每周重复。
+- 生产建议：需要审批的工具在后台 run 中会挂起，可在控制台「🛡️ 权限与审批」里处理
+  （也会推到飞书/微信），见第 5 节。
+- 细节（一次性提醒怎么转 cron、投递怎么回原渠道、引擎里 32 位定时器的坑）见
+  [docs/reminders.md](../docs/reminders.md)。
 
 ### 7. MCP 服务
 
@@ -261,10 +266,10 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | GET | `/admin/api/search` | 联网搜索：`{providers:[{id,label,keyless,envKey?,hasKey,signup?,blurb}],keyless,active,requested,pinned}` |
 | POST | `/admin/api/search/save` | 保存 `{tavily?,exa?,brave?,provider?}`（留空保持不变）或 `{clear:"<provider>"}` |
 | POST | `/admin/api/search/test` | 用某 provider 发一次真实查询 `{provider,query?,key?}` → `{ok,count,elapsedMs,sample}` |
-| GET | `/admin/api/schedules` | 定时任务列表 |
-| POST | `/admin/api/schedules/save` | 保存 `{name,cron,timezone?,prompt,targetStream,mode?}` |
-| POST | `/admin/api/schedules/delete` | 删除 `{name}` |
-| POST | `/admin/api/schedules/run` | 立即运行 `{name}` → `{runId}` |
+| GET | `/admin/api/schedules` | 定时提醒：`{ok,file,problems,counts:{total,upcoming,past},reminders:[{name,kind,cron,timezone,prompt,at?,targetStream,channel,key,lastFiredAt?,lastError?,nextAt,description}],restartRequired:false}` |
+| POST | `/admin/api/schedules/save` | 保存 `{name,cron,timezone?,prompt}` → `{ok,restartRequired:false}`；坏 cron / 空内容返回 400 `{ok:false,error}`；**立即生效** |
+| POST | `/admin/api/schedules/delete` | 删除 `{name}` → `{ok,restartRequired:false}`；删不存在的是 404 `{ok:false,error}` |
+| POST | `/admin/api/schedules/run` | 立即运行 `{name}` → `{runId,streamId}` |
 | GET | `/admin/api/system` | 系统信息与配置文件列表 |
 | GET | `/admin/api/permissions` | `{level,directories,levels,blockedCommands,cwd}`：当前等级、目录、三档文案与危险命令清单 |
 | POST | `/admin/api/permissions/save` | `{level,directories:[{path,enabled}]}` → `{ok,restartRequired:false,level,directories,roots}`；**立即生效** |
@@ -294,6 +299,6 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
 - 后台只做配置管理，不提供「删除流 / 直接执行任意命令」之类的高危操作；流内容仍通过
   `/streams` 系列接口访问。
 - 重启会中断进行中的 run；有长任务时建议手动挑时间。
-- 定时任务是**单进程内存调度**（与 watch 引擎一致），进程退出期间错过的触发不会补跑
+- 定时提醒是**单进程内存调度**（与 watch 引擎一致），进程退出期间错过的触发不会补跑
   （触发引擎会记 `watch.dedupe{reason:"missed"}`）；需要严格准点请交给外部调度器调
   `POST /streams/:id/messages`。

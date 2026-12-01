@@ -113,6 +113,19 @@ export interface AdminDeps {
 	 */
 	saveMcpServers?: (servers: { name: string; entry: unknown }[]) => Promise<{ ok: true } | { ok: false; error: string }>;
 	/**
+	 * Reminders as `~/.steve/reminders.json` holds them, plus what each one did
+	 * last time it fired. The page and the model's `schedule_reminder` tool read
+	 * the same file, which is why a reminder set in chat shows up here instantly.
+	 */
+	remindersState?: () => Promise<{
+		file: string;
+		reminders: { name: string; kind: "once" | "cron"; cron: string; timezone: string; prompt: string; at?: number; targetStream: string; channel: string; key: string; lastFiredAt?: number; lastError?: string; nextAt?: number; description: string }[];
+		problems: string[];
+		counts: { total: number; upcoming: number; past: number };
+	}>;
+	/** Saves or deletes one reminder and re-arms the engine; live, not on restart. */
+	saveReminder?: (operation: { action: "save" | "delete"; name: string; prompt?: string; cron?: string; timezone?: string }) => Promise<{ ok: true } | { ok: false; error: string }>;
+	/**
 	 * Skills on disk. The console shows the catalog (the same list the model gets
 	 * in its prompt, plus sizes and file counts) and writes into the same folder,
 	 * so a skill added here is usable on the next message — no restart, and no
@@ -1093,8 +1106,14 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 			method: "GET",
 			path: `${ADMIN_API}/schedules`,
 			handle: async (exchange) => {
+				if (deps.remindersState !== undefined) {
+					const state = await deps.remindersState();
+					exchange.json(200, { ok: true, ...state, restartRequired: false });
+					return;
+				}
+				// Entries that did not wire reminders still show the trigger file.
 				const watch = await readWatchFile(logger);
-				exchange.json(200, { schedules: schedulesFromWatch(watch), watchFile: WATCH_FILE });
+				exchange.json(200, { ok: true, schedules: schedulesFromWatch(watch), watchFile: WATCH_FILE, restartRequired: true });
 			},
 		},
 		{
@@ -1132,6 +1151,16 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
 				if (prompt === "") {
 					fail(exchange, 400, "prompt is required");
+					return;
+				}
+				if (deps.saveReminder !== undefined) {
+					const saved = await deps.saveReminder({ action: "save", name, prompt, cron, ...(timezone !== "" ? { timezone } : {}) });
+					if (!saved.ok) {
+						fail(exchange, 400, saved.error);
+						return;
+					}
+					logger.info(`[admin] saved reminder "${name}" (${cron}), live without a restart`);
+					exchange.json(200, { ok: true, restartRequired: false });
 					return;
 				}
 				const targetStream = asString(body.targetStream);
@@ -1173,6 +1202,16 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				const name = asString(body.name);
+				if (deps.saveReminder !== undefined) {
+					const deleted = await deps.saveReminder({ action: "delete", name });
+					if (!deleted.ok) {
+						fail(exchange, 404, deleted.error);
+						return;
+					}
+					logger.info(`[admin] deleted reminder "${name}"`);
+					exchange.json(200, { ok: true, restartRequired: false });
+					return;
+				}
 				const watch = await readWatchFile(logger);
 				const triggers = asObject(watch.triggers);
 				if (triggers === undefined || triggers[name] === undefined) {
@@ -1203,13 +1242,19 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				const name = asString(body.name);
-				const watch = await readWatchFile(logger);
-				const schedule = schedulesFromWatch(watch).find((entry) => entry.name === name);
+				const state = deps.remindersState === undefined ? undefined : await deps.remindersState();
+				const schedule =
+					state === undefined
+						? schedulesFromWatch(await readWatchFile(logger)).find((entry) => entry.name === name)
+						: state.reminders.find((entry) => entry.name === name);
 				if (schedule === undefined) {
 					fail(exchange, 404, `unknown schedule "${name}"`);
 					return;
 				}
-				const submitted = await deps.worker.submit(schedule.targetStream, { text: schedule.prompt }, schedule.mode);
+				// A reminder runs like its own trigger does: in the background, with the
+				// same prompt the trigger would have written.
+				const mode = "mode" in schedule ? schedule.mode : "background";
+				const submitted = await deps.worker.submit(schedule.targetStream, { text: schedule.prompt }, mode);
 				if (!submitted.accepted) {
 					fail(exchange, 409, submitted.reason ?? "the worker is busy");
 					return;

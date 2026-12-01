@@ -22,7 +22,20 @@ export type PermissionLevel = "readonly" | "workspace" | "full";
 export const PERMISSION_LEVELS: readonly PermissionLevel[] = ["readonly", "workspace", "full"];
 
 /** Tools that only read. Everything else is a write as far as the policy cares. */
-export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read_file", "glob", "grep", "view_image", "list_dir", "skill"]);
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+	"read_file",
+	"glob",
+	"grep",
+	"view_image",
+	"list_dir",
+	"skill",
+	// A reminder is a row in `~/.steve/reminders.json`, not a file in the
+	// workspace: refusing to let a read-only agent set one would make "remind me
+	// at nine" a privilege escalation rather than an ordinary request.
+	"schedule_reminder",
+	"list_reminders",
+	"cancel_reminder",
+]);
 
 /** Tools that run a command; the ones with a name that implies a shell. */
 const COMMAND_TOOLS: ReadonlySet<string> = new Set(["run_command", "bash", "shell", "exec"]);

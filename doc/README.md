@@ -21,7 +21,7 @@
 | [mcp.md](./mcp.md) | MCP 接入：来源与优先级、`~/.steve/mcp.json`、工具映射、连接时机、`/mcp`、没实现什么 |
 | [plugins.md](./plugins.md) | 插件开发：发现位置、`pi.ctx`、四类钩子、三类贡献、失败语义、什么时候该写成插件 |
 | [serve.md](./serve.md) | 常驻服务 `steve-serve`：HTTP/SSE 接口、token、watch webhook、后台审批、限制 |
-| [admin.md](./admin.md) | 管理后台 `/admin`：供应商/网关/定时任务/系统、重启语义（退出码 75）与安全边界 |
+| [admin.md](./admin.md) | 管理后台 `/admin`：供应商/网关/权限与审批/MCP/技能/定时提醒/系统、重启语义（退出码 75）与安全边界 |
 | [cross-platform.md](./cross-platform.md) | 跨平台：Windows / macOS / Linux 的能力矩阵与已知差异 |
 | [release.md](./release.md) | 打包分发与发布到 npm：装到别处怎么连、ACP 客户端打包、发版流程 |
 | [../docs/personal-agent.md](../docs/personal-agent.md) | 技术方案与实施记录：把 steve 改造成 Personal Agent——事件总线、异步 worker、状态折叠、按受众投影、主动 Watch（S0–S8 已落地） |

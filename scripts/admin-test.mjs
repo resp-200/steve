@@ -173,7 +173,6 @@ mkdirSync(join(workspace, ".steve"), { recursive: true });
 const steveHome = join(workspace, ".steve");
 const adminFile = join(workspace, ".steve", "admin.json");
 const envFile = join(workspace, ".steve", ".env");
-const watchFile = join(workspace, ".steve", "watch.json");
 
 const mock = start("mock", process.execPath, [join(ROOT, "scripts", "mock-server.mjs")], {
 	cwd: ROOT,
@@ -588,10 +587,10 @@ try {
 	check("关闭搜索时提示只留 web_fetch", offView("searchActiveNote").textContent.includes("web_fetch"));
 
 	/* ---------------------------------------------------------------- */
-	/* D. 定时任务                                                       */
+	/* D. 定时提醒                                                       */
 	/* ---------------------------------------------------------------- */
 	const emptySchedules = await request("GET", "/admin/api/schedules");
-	check("定时任务列表初始为空", emptySchedules.status === 200 && emptySchedules.body.schedules.length === 0);
+	check("定时提醒列表初始为空", emptySchedules.status === 200 && Array.isArray(emptySchedules.body.reminders) && emptySchedules.body.reminders.length === 0);
 
 	const scheduleSaved = await request("POST", "/admin/api/schedules/save", {
 		body: {
@@ -599,27 +598,40 @@ try {
 			cron: "0 9 * * 1",
 			timezone: "Asia/Shanghai",
 			prompt: "整理上周的会议纪要",
-			targetStream: "schedule-target",
-			mode: "background",
 		},
 	});
-	check("新增定时任务成功并要求重启", scheduleSaved.status === 200 && scheduleSaved.body.restartRequired === true);
-	const watch = JSON.parse(readFileSync(watchFile, "utf8"));
-	check("watch.json 写入 cron 触发器", watch.triggers["daily-report"].kind === "cron" && watch.triggers["daily-report"].cron === "0 9 * * 1");
+	check("新增定时提醒成功且不用重启", scheduleSaved.status === 200 && scheduleSaved.body.restartRequired === false, describe(scheduleSaved.body));
+	const remindersFile = join(workspace, ".steve", "reminders.json");
+	const rawReminders = readFileSync(remindersFile, "utf8");
+	// reminders.json is a bare array; older builds wrote an object with a
+	// "reminders" key, and staying tolerant keeps the check readable.
+	const parsedReminders = JSON.parse(rawReminders);
+	const savedReminders = Array.isArray(parsedReminders) ? parsedReminders : (parsedReminders.reminders ?? []);
+	const savedOne = savedReminders.find((item) => item.name === "daily-report");
+	check("reminders.json 写入提醒", savedOne !== undefined && savedOne.cron === "0 9 * * 1", String(rawReminders).slice(0, 400));
 	const listedSchedules = await request("GET", "/admin/api/schedules");
-	check("定时任务列表返回字段完整", listedSchedules.body.schedules.length === 1 && listedSchedules.body.schedules[0].prompt === "整理上周的会议纪要" && listedSchedules.body.schedules[0].mode === "background");
+	check(
+		"定时提醒列表返回字段完整",
+		listedSchedules.body.reminders.length === 1 &&
+			listedSchedules.body.reminders[0].prompt === "整理上周的会议纪要" &&
+			listedSchedules.body.reminders[0].kind === "cron" &&
+			typeof listedSchedules.body.reminders[0].nextAt === "number",
+		JSON.stringify(listedSchedules.body.reminders),
+	);
 
-	const badCron = await request("POST", "/admin/api/schedules/save", { body: { name: "bad", cron: "99 9 * * *", prompt: "x", targetStream: "t1" } });
+	const badCron = await request("POST", "/admin/api/schedules/save", { body: { name: "bad", cron: "99 9 * * *", prompt: "x" } });
 	check("非法 cron 返回 400", badCron.status === 400);
-	const badStream = await request("POST", "/admin/api/schedules/save", { body: { name: "bad", cron: "0 9 * * 1", prompt: "x", targetStream: "../evil" } });
-	check("非法目标流返回 400", badStream.status === 400);
+	check("非法 cron 的响应体不是成功载荷", badCron.body.ok === false, describe(badCron.body));
 
 	const ran = await request("POST", "/admin/api/schedules/run", { body: { name: "daily-report" } });
 	check("立即运行定时任务返回 runId", ran.status === 202 && typeof ran.body.runId === "string", describe(ran.body));
+	// A reminder runs on its own stream (reminder-<name>); the console "run now"
+	// button submits to that same stream, so watch it rather than an old target.
+	const targetStream = String(ran.body.streamId ?? "");
 	const streamLog = createStreamLog({ dir: join(workspace, ".steve", "streams") });
 	const raced = await waitFor(
 		async () => {
-			const events = await streamLog.read("schedule-target");
+			const events = await streamLog.read(targetStream);
 			return events.some((event) => event.type === "run.settled") ? events : undefined;
 		},
 		{ label: "scheduled background run" },
@@ -630,8 +642,11 @@ try {
 
 	const scheduleDeleted = await request("POST", "/admin/api/schedules/delete", { body: { name: "daily-report" } });
 	check("删除定时任务成功", scheduleDeleted.status === 200);
-	const watchAfterDelete = JSON.parse(readFileSync(watchFile, "utf8"));
-	check("watch.json 中的触发器已移除", watchAfterDelete.triggers["daily-report"] === undefined);
+	const afterDeleteRaw = JSON.parse(readFileSync(remindersFile, "utf8"));
+	const remainingReminders = Array.isArray(afterDeleteRaw) ? afterDeleteRaw : (afterDeleteRaw.reminders ?? []);
+	check("删除后 reminders.json 里不再有它", remainingReminders.every((item) => item.name !== "daily-report"));
+	const deletedMissing = await request("POST", "/admin/api/schedules/delete", { body: { name: "daily-report" } });
+	check("删不存在的提醒返回 ok:false", deletedMissing.body.ok === false, describe(deletedMissing.body));
 
 	/* ---------------------------------------------------------------- */
 	/* E. 系统：信息 / 日志 / 文件 / 重启                                 */
@@ -736,6 +751,41 @@ try {
 	check("技能页签有新增表单、列表与详情", String(page.body).includes('id="skillForm"') && String(page.body).includes('id="skillList"') && String(page.body).includes('id="skillDetailBody"'));
 	const skillSource = inlineScripts.join("\n");
 	check("技能面板走同一套接口", skillSource.includes("/admin/api/skills/save") && skillSource.includes("/admin/api/skills/body"));
+
+	/* ---------------------------------------------------------------- */
+	/* E5. 定时提醒：控制台与聊天共用 reminders.json                        */
+	/* ---------------------------------------------------------------- */
+	// A reminder set from a chat and one saved here are the same row in
+	// ~/.steve/reminders.json, so the page must read and write that file — it used
+	// to read a different one, which is why "10 分钟后提醒我" never showed up.
+	const remindersEmpty = await request("GET", "/admin/api/schedules");
+	check("定时提醒面板读的是 reminders.json", remindersEmpty.status === 200 && remindersEmpty.body.ok === true && String(remindersEmpty.body.file).endsWith("reminders.json"), describe(remindersEmpty.body));
+	check("定时提醒面板报出条数而不是只有列表", remindersEmpty.body.counts !== undefined && Array.isArray(remindersEmpty.body.reminders), describe(remindersEmpty.body));
+
+	const reminderSaved = await request("POST", "/admin/api/schedules/save", { body: { name: "weekly", cron: "30 8 * * 1", prompt: "整理上周的提交" } });
+	check("控制台能新增提醒", reminderSaved.status === 200 && reminderSaved.body.ok === true, describe(reminderSaved.body));
+	check("新增提醒明确说不用重启", reminderSaved.body.restartRequired === false, JSON.stringify(reminderSaved.body.restartRequired));
+	const reminderRaw = JSON.parse(readFileSync(join(steveHome, "reminders.json"), "utf8"));
+	const reminderRows = Array.isArray(reminderRaw) ? reminderRaw : (reminderRaw.reminders ?? []);
+	check("新增的提醒写进 reminders.json", reminderRows.some((item) => item.name === "weekly" && item.cron === "30 8 * * 1"), JSON.stringify(reminderRows));
+	const reminderListed = await request("GET", "/admin/api/schedules");
+	const listedWeekly = (reminderListed.body.reminders ?? []).find((item) => item.name === "weekly");
+	check("列表里能算出下次触发时间", Number(listedWeekly?.nextAt) > Date.now(), JSON.stringify(listedWeekly));
+	check("列表里写着推送到哪个渠道", typeof listedWeekly?.channel === "string" && listedWeekly.channel.length > 0, JSON.stringify(listedWeekly));
+
+	const reminderBadCron = await request("POST", "/admin/api/schedules/save", { body: { name: "bad", cron: "nope", prompt: "x" } });
+	check("控制台拒绝坏 cron", reminderBadCron.status === 400 && reminderBadCron.body.ok === false, describe(reminderBadCron.body));
+	const reminderNoPrompt = await request("POST", "/admin/api/schedules/save", { body: { name: "empty", cron: "0 9 * * *", prompt: " " } });
+	check("控制台拒绝空内容", reminderNoPrompt.status === 400 && reminderNoPrompt.body.ok === false, describe(reminderNoPrompt.body));
+	const reminderRemoved = await request("POST", "/admin/api/schedules/delete", { body: { name: "weekly" } });
+	check("控制台能删除提醒", reminderRemoved.status === 200 && reminderRemoved.body.ok === true, describe(reminderRemoved.body));
+	const reminderMissing = await request("POST", "/admin/api/schedules/delete", { body: { name: "weekly" } });
+	check("删不存在的提醒会明确报错", reminderMissing.body.ok === false && String(reminderMissing.body.error).includes("没有叫"), describe(reminderMissing.body));
+
+	check("控制台有定时提醒页签", String(page.body).includes('id="view-schedules"') && String(page.body).includes('data-view="schedules"'));
+	check("定时提醒页说明了与聊天共用一份数据", String(page.body).includes("同一份数据"));
+	const reminderSource = inlineScripts.join("\n");
+	check("定时提醒面板走同一套接口", reminderSource.includes("/admin/api/schedules/save") && reminderSource.includes("data.reminders"));
 
 	/* ---------------------------------------------------------------- */
 	/* F. 只靠控制台也能启动（没有 .env）                                  */

@@ -122,6 +122,7 @@ export interface TriggerEngineOptions {
 }
 
 export interface TriggerEngine {
+	/** Arms a registration; the returned function disarms exactly that one. */
 	register(registration: TriggerRegistration): () => void;
 	start(): Promise<void>;
 	stop(): Promise<void>;
@@ -334,6 +335,14 @@ const DEFAULT_CLOCK: TriggerClock = {
 	setTimer: (callback, delayMs) => setTimeout(callback, delayMs),
 	clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
+
+/**
+ * `setTimeout` takes a 32-bit signed delay: anything past ~24.8 days overflows and
+ * Node fires the callback after 1ms instead. A cron slot a year out is ordinary
+ * for `nextCronTime` (it searches up to 366 days), so the wait is split instead of
+ * handed to one timer — otherwise a reminder would re-fire in a tight loop.
+ */
+const MAX_TIMER_MS = 2_147_483_647;
 
 const streamPath = (streamId: string) => streamId;
 
@@ -553,13 +562,31 @@ export function createTriggerEngine(options: TriggerEngineOptions): TriggerEngin
 		runtime.fs = undefined;
 	};
 
+	/**
+	 * Waits for `at`, in as many hops as `setTimeout` allows.
+	 *
+	 * A slot more than ~24.8 days away cannot be one timer (see `MAX_TIMER_MS`), so
+	 * each hop re-checks whether the wait is over and only then calls `done`.
+	 */
+	const waitUntil = (runtime: Runtime, at: number, done: () => void): void => {
+		const remaining = at - settings.clock.now();
+		if (remaining <= MAX_TIMER_MS) {
+			runtime.timer = settings.clock.setTimer(done, Math.max(0, remaining));
+			return;
+		}
+		runtime.timer = settings.clock.setTimer(() => {
+			if (!started) return;
+			waitUntil(runtime, at, done);
+		}, MAX_TIMER_MS);
+	};
+
 	const scheduleCron = (runtime: Runtime): void => {
 		const spec = runtime.registration.spec;
 		if (spec.kind !== "cron") return;
 		if (runtime.cronSpec === undefined) runtime.cronSpec = parseCron(spec.cron);
 		const timezone = spec.timezone;
 		const next = nextCronTime(runtime.cronSpec, settings.clock.now(), timezone);
-		runtime.timer = settings.clock.setTimer(() => {
+		waitUntil(runtime, next, () => {
 			if (!started) return;
 			const scheduledAt = next;
 			const now = settings.clock.now();
@@ -571,7 +598,7 @@ export function createTriggerEngine(options: TriggerEngineOptions): TriggerEngin
 				void fire(runtime.registration, "cron", { scheduledAt, at: new Date(now).toISOString() });
 			}
 			if (started) scheduleCron(runtime);
-		}, Math.max(0, next - settings.clock.now()));
+		});
 	};
 
 	const arm = async (runtime: Runtime): Promise<void> => {
