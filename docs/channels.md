@@ -10,7 +10,7 @@
 | 长连接 WebSocket（protobuf 帧 / ping / 分片 / ack） | `src/protocols/feishu/long-connection.ts` |
 | 卡片构建（`send_feishu_card` 工具产出） | `src/model/feishu-card.ts` |
 | 消息格式：markdown 检测、`post` 正文、纯文本降级、8000 字分块 | `src/model/feishu-markdown.ts` |
-| `send_feishu_card` 工具（只能回给启动这次 run 的那条消息） | `src/features/feishu-card-tool.ts` |
+| `send_feishu_card` 工具（只能回给启动这次 run 的那条消息） | `src/features/tools/feishu-card.ts` |
 
 **两种接入方式**
 
@@ -28,8 +28,8 @@
 | 关注点 | 位置 |
 | --- | --- |
 | iLink 协议：请求头 / `base_info`、消息解析、发送体、会话读写、谁能用机器人 | `src/model/wechat.ts` |
-| 轮询、扫码登录、`context_token` 回复、typing、`-14` 到期、游标 | `src/features/wechat.ts` |
-| 二维码编码器（byte 模式、纠错 L、版本 1–10、终端半块渲染，零依赖） | `src/features/qr.ts` |
+| 轮询、扫码登录、`context_token` 回复、typing、`-14` 到期、游标 | `src/features/channel/wechat.ts` |
+| 二维码编码器（byte 模式、纠错 L、版本 1–10、终端半块渲染，零依赖） | `src/features/channel/qr.ts` |
 | 扫码登录入口 `steve-wechat`（`--status` / `--logout`） | `src/entries/wechat-login.ts` |
 
 **认主**：无主人的登录只认第一条消息的发送者当主人，之后陌生人一律拒绝；白名单可放行。
@@ -42,5 +42,5 @@
 
 - **渠道层不做业务判断**：要不要回复、回什么，全部走功能层的流与 worker；协议层只做「翻译」。
 - **图片走同一条缝**：格式白名单、10 MB 上限在 `src/model/image.ts`，命令行 / 飞书 / ACP 共用。
-- **审批三处可答**：控制台、飞书、微信都能回答同一个审批（`src/features/approval-broker.ts` + `src/features/approval-channels.ts`），见 [permissions.md](./permissions.md)。
+- **审批三处可答**：控制台、飞书、微信都能回答同一个审批（`src/features/approval/broker.ts` + `src/features/approval/channels.ts`），见 [permissions.md](./permissions.md)。
 - **stdout 纪律**只约束 stdio 模式的 ACP；渠道进程的日志照常走 `~/.steve/logs`。

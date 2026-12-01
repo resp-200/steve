@@ -23,8 +23,8 @@ import {
 	providerHeaders,
 	sessionHeaderValue,
 } from "../dist/model/request-headers.js";
-import { coerceProvider, normalizeProviderInput, applyProvider, providerView } from "../dist/features/admin-config.js";
-import { sessionHeaderProvider } from "../dist/features/request-headers.js";
+import { coerceProvider, normalizeProviderInput, applyProvider, providerView } from "../dist/features/config/load.js";
+import { sessionHeaderProvider } from "../dist/features/config/headers.js";
 
 const checks = [];
 const check = (name, passed, detail = "") => {

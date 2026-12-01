@@ -17,9 +17,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, sessionWithBotId, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat.js";
-import { clearWechatSession, createWechatClient, loginWechat, pollWechat, readWechatSession, WechatSessionExpired, writeWechatSession } from "../dist/features/wechat.js";
-import { encodeQr, qrPainter, renderQr, renderQrPng } from "../dist/features/qr.js";
+import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, sessionWithBotId, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat/client.js";
+import { clearWechatSession, createWechatClient, loginWechat, pollWechat, readWechatSession, WechatSessionExpired, writeWechatSession } from "../dist/features/channel/wechat.js";
+import { encodeQr, qrPainter, renderQr, renderQrPng } from "../dist/features/channel/qr.js";
 
 const checks = [];
 const check = (name, passed, detail = "") => {

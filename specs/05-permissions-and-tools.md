@@ -6,7 +6,7 @@
 
 ## 1. 工具声明化
 
-- 每个工具自己声明 `permission` / `metadata` / `describe`（`features/tool-annotations.ts`），**核心工具与插件工具共用同一套**。
+- 每个工具自己声明 `permission` / `metadata` / `describe`（`features/tools/annotations.ts`），**核心工具与插件工具共用同一套**。
 - 协议层与权限闸门「**先问工具，再兜底**」，不再维护工具名硬编码表。
 
 ## 2. 返回值与失败
@@ -37,7 +37,7 @@
 
 ## 6. 不需要人类同意的拒绝
 
-审批之外还有一层：毁灭性系统命令（删根、格式化、写裸设备、关机…）**在任何权限等级下都被拒绝**，包括「完全权限」和 `--permissions allow`。判据集中在 `features/access-policy.ts` 的 `DESTRUCTIVE_RULES`，控制台展示的就是它执行的那份清单。
+审批之外还有一层：毁灭性系统命令（删根、格式化、写裸设备、关机…）**在任何权限等级下都被拒绝**，包括「完全权限」和 `--permissions allow`。判据集中在 `features/policy/access.ts` 的 `DESTRUCTIVE_RULES`，控制台展示的就是它执行的那份清单。
 
 ## 7. 新增一个有副作用的工具时，自检清单
 

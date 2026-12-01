@@ -7,7 +7,7 @@
  * must be enough — no core access required.
  */
 import { Type, type Static } from "../../features/contract.js";
-import type { AnnotatedTool } from "../../features/tool-annotations.js";
+import type { AnnotatedTool } from "../../features/tools/annotations.js";
 import type { ExtensionAPI } from "../api.js";
 
 const TimeParams = Type.Object({

@@ -25,8 +25,8 @@ rmSync(home, { recursive: true, force: true });
 mkdirSync(home, { recursive: true });
 process.env.STEVE_HOME = home;
 
-const { createAgentRuntime } = await import("../dist/features/runtime.js");
-const { readAdminConfig } = await import("../dist/features/admin-config.js");
+const { createAgentRuntime } = await import("../dist/features/agent/runtime.js");
+const { readAdminConfig } = await import("../dist/features/config/load.js");
 
 const checks = [];
 const check = (name, passed, detail = "") => {

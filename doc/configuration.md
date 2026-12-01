@@ -64,7 +64,7 @@ $env:LLM_API_KEY="mock"; $env:LLM_MODEL_ID="mock"; $env:LLM_BASE_URL="http://127
 | 关注点 | 位置 |
 | --- | --- |
 | `.env` 查找链与解析、`Model` 构造 | `src/model/config.ts` |
-| 运行时「现在该用哪个模型」 | `src/features/live-config.ts` |
-| `~/.steve/admin.json` 读写 | `src/features/admin-config.ts` |
+| 运行时「现在该用哪个模型」 | `src/features/config/live.ts` |
+| `~/.steve/admin.json` 读写 | `src/features/config/load.ts` |
 | 服务商请求头（模板、host 匹配、会话头） | `src/model/request-headers.ts` |
 | 分层日志与运行时调级 | `src/features/logging.ts` |

@@ -152,7 +152,7 @@ try {
 			const write = (name, body) => writeFileSync(join(home, ".steve", name), body);
 			${prepare}
 			const { loadConfig } = await import(${JSON.stringify(join(INSTALL, "dist/model/config.js"))});
-			const { readAdminConfig, resolveRuntimeConfig } = await import(${JSON.stringify(join(INSTALL, "dist/features/admin-config.js"))});
+			const { readAdminConfig, resolveRuntimeConfig } = await import(${JSON.stringify(join(INSTALL, "dist/features/config/load.js"))});
 			const admin = await readAdminConfig();
 			const config = resolveRuntimeConfig(loadConfig, admin);
 			console.log(JSON.stringify({ window: config.model.contextWindow, reply: config.model.maxTokens, raw: admin.contextWindow ?? null }));

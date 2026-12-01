@@ -64,7 +64,7 @@ async function waitForLog(chunks, pattern, timeoutMs = 10_000) {
 /* ------------------------------ A. MCP client ---------------------------- */
 
 async function mcpClientChecks() {
-	const { connectMcpServers, connectMcpServer } = await import("../dist/features/mcp.js");
+	const { connectMcpServers, connectMcpServer } = await import("../dist/features/mcp/client.js");
 	const logs = [];
 
 	const connection = await connectMcpServer(stdioServer(), { logger: (message) => logs.push(message) });
@@ -74,7 +74,7 @@ async function mcpClientChecks() {
 		connection.tools.map((tool) => tool.name).join(","),
 	);
 
-	const { createToolRegistry } = await import("../dist/features/tool-annotations.js");
+	const { createToolRegistry } = await import("../dist/features/tools/annotations.js");
 	const mcpRegistry = createToolRegistry(connection.tools);
 	check(
 		"MCP 工具自带权限与标题声明",
@@ -414,7 +414,7 @@ async function cliChecks() {
 
 async function configChecks() {
 	const { loadExtensions } = await import("../dist/extensions/host.js");
-	const { connectMcpServers } = await import("../dist/features/mcp.js");
+	const { connectMcpServers } = await import("../dist/features/mcp/client.js");
 	const dir = mkdtempSync(join(tmpdir(), "steve-mcp-json-"));
 	const logs = [];
 

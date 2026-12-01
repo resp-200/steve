@@ -69,12 +69,12 @@ try {
 	process.env.STEVE_DISCOVERY = "off";
 
 	const { Type } = await import(join(ROOT, "dist/features/contract.js"));
-	const { createStreamLog } = await import(join(ROOT, "dist/features/stream-log.js"));
-	const { createRunWorker } = await import(join(ROOT, "dist/features/worker.js"));
-	const { createAgentRuntime } = await import(join(ROOT, "dist/features/runtime.js"));
-	const { foldStatus, foldTranscript, forkEvents } = await import(join(ROOT, "dist/features/state-fold.js"));
-	const { modelInfo } = await import(join(ROOT, "dist/features/session-policy.js"));
-	const { DEFAULT_POLICIES } = await import(join(ROOT, "dist/features/projection.js"));
+	const { createStreamLog } = await import(join(ROOT, "dist/features/session/stream-log.js"));
+	const { createRunWorker } = await import(join(ROOT, "dist/features/agent/worker.js"));
+	const { createAgentRuntime } = await import(join(ROOT, "dist/features/agent/runtime.js"));
+	const { foldStatus, foldTranscript, forkEvents } = await import(join(ROOT, "dist/features/session/state-fold.js"));
+	const { modelInfo } = await import(join(ROOT, "dist/features/session/policy.js"));
+	const { DEFAULT_POLICIES } = await import(join(ROOT, "dist/features/session/projection.js"));
 	const { loadConfig } = await import(join(ROOT, "dist/model/config.js"));
 
 	const config = loadConfig();

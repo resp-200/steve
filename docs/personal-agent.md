@@ -57,7 +57,7 @@ steve 现在只有一条运转规则：
 
 > 调一次 `prompt()` → 跑完一轮 ReAct（期间 `emit()` 推事件）→ 返回 `TurnResult` → 整份 `messages` 覆盖写盘 → 等下一次输入。
 
-这条规则分别长在下面这些位置（`src/features/runtime.ts` 517 行、`src/protocols/acp/session.ts` 433 行）：
+这条规则分别长在下面这些位置（`src/features/agent/runtime.ts` 517 行、`src/protocols/acp/session.ts` 433 行）：
 
 | 现状事实 | 位置 | 被哪项能力要求打破 |
 | --- | --- | --- |
@@ -142,18 +142,18 @@ steve 现在只有一条运转规则：
 
 | 新文件 | 层 | 职责 | 对应能力 |
 | --- | --- | --- | --- |
-| `src/features/stream-log.ts` | L3 | append-only 事件日志：追加、按 `fromSeq` 读、游标回执、原子追加写 | ① ② |
-| `src/features/state-fold.ts` | L3 | 纯函数 `fold(stream) → AgentMessage[]`、`foldStatus(stream) → StreamStatus` | ④ |
-| `src/features/projection.ts` | L3 | 纯函数 `project(event, audience, policy)` | ⑤ |
+| `src/features/session/stream-log.ts` | L3 | append-only 事件日志：追加、按 `fromSeq` 读、游标回执、原子追加写 | ① ② |
+| `src/features/session/state-fold.ts` | L3 | 纯函数 `fold(stream) → AgentMessage[]`、`foldStatus(stream) → StreamStatus` | ④ |
+| `src/features/session/projection.ts` | L3 | 纯函数 `project(event, audience, policy)` | ⑤ |
 | `src/features/environment.ts` | L3 | `EnvironmentSnapshot` 的形状与装配（`snapshotEnvironment()`），可序列化 | ④ |
-| `src/features/worker.ts` | L3 | `createRunWorker()`：`submit(input) → {runId}`、生命周期事件、取消、重试与回滚 | ③ |
-| `src/features/trigger.ts` | L3 | 触发器调度：`createTriggerEngine()`，四类 spec，防风暴 | ⑥ |
+| `src/features/agent/worker.ts` | L3 | `createRunWorker()`：`submit(input) → {runId}`、生命周期事件、取消、重试与回滚 | ③ |
+| `src/features/trigger/engine.ts` | L3 | 触发器调度：`createTriggerEngine()`，四类 spec，防风暴 | ⑥ |
 | `src/extensions/builtin/watch-config.ts` | L3′ | 内置插件：读 `~/.steve/watch.json`，注册定时 / 文件 / 事件谓词触发器 | ⑥ |
 | `src/protocols/http/events.ts` | L2 | SSE / WebSocket 订阅端点，投影后推送 | ① ⑤ |
 | `src/entries/serve.ts` | L1 | 常驻入口：总线 + worker + 触发器 + HTTP 订阅 + ACP 同时挂上 | ① ② ⑥ |
 | `src/extensions/api.ts`（改） | L3′ | 新增 `registerTrigger()`，`ExtensionAPI` 增加子集能力 | ⑥ |
-| `src/features/runtime.ts`（改） | L3 | 拆出 `SessionRuntime`，保留 `AgentRuntime` 作为单流兼容形态 | ④ |
-| `src/features/session-store.ts`（改） | L3 | 变成「JSONL → 折叠 → `StoredSession`」的兼容层 | ① |
+| `src/features/agent/runtime.ts`（改） | L3 | 拆出 `SessionRuntime`，保留 `AgentRuntime` 作为单流兼容形态 | ④ |
+| `src/features/session/session-store.ts`（改） | L3 | 变成「JSONL → 折叠 → `StoredSession`」的兼容层 | ① |
 | `src/protocols/acp/session.ts`（改） | L2 | 从总线订阅 + 投影，默认 `full` 保持兼容 | ① ⑤ |
 | `src/entries/cli.ts`（改） | L1 | 从总线订阅 + 投影，`--audience` 开关 | ⑤ |
 
@@ -161,7 +161,7 @@ steve 现在只有一条运转规则：
 
 | 边 | 为什么必须有 | 守卫 |
 | --- | --- | --- |
-| `features/runtime.ts → extensions/host.ts` | worker 需要 `attachSession()`、`runToolCall()` 等钩子；与现有 `runtime.ts` 同样的理由 | 已经是白名单成员，只是从"一个文件"扩成"两个文件" |
+| `features/agent/runtime.ts → extensions/host.ts` | worker 需要 `attachSession()`、`runToolCall()` 等钩子；与现有 `runtime.ts` 同样的理由 | 已经是白名单成员，只是从"一个文件"扩成"两个文件" |
 | `extensions/* → features/{trigger,environment}.ts` | 插件要注册触发器、要读环境快照 | 与现有 `contract/events/tool-annotations` 同性质：这两个文件必须是**纯类型 + 纯函数契约**，不得 import 任何运行时实现 |
 
 **明确拒绝的事**：
@@ -176,7 +176,7 @@ steve 现在只有一条运转规则：
 
 以下类型全部只落在源码里，**类型定义位置**决定它属于哪层（见各节）。
 
-### 4.1 事件信封（`features/stream-log.ts`）
+### 4.1 事件信封（`features/session/stream-log.ts`）
 
 ```ts
 /** 所有事件的公共信封。seq 由流内单调递增分配，跨流不保证有序。 */
@@ -229,7 +229,7 @@ export type RunOutcome = { stopReason: TurnStopReason; usage: TurnUsage; context
 
 **关键约束：所有这些事件必须可 JSON 序列化。** `tool_start.args`、`tool_end.details` 已经是模型产生的 JSON，天然满足；`EnvironmentSnapshot` 只有字符串、数组与布尔；`PromptImage` 是 base64 字符串（需要按 §5.3 的体积策略处理）。
 
-### 4.3 状态与状态的唯一出口（`features/state-fold.ts`）
+### 4.3 状态与状态的唯一出口（`features/session/state-fold.ts`）
 
 ```ts
 /** 事件 → 模型上下文。纯函数，无 IO，可单测。 */
@@ -295,7 +295,7 @@ export function snapshotEnvironment(options: {...}): EnvironmentSnapshot;
 
 写入 `run.started.environment`，于是任何一次运行的「当时允许什么」都能从日志回答。
 
-### 4.5 投影策略（`features/projection.ts`）
+### 4.5 投影策略（`features/session/projection.ts`）
 
 ```ts
 export type Audience = "internal" | "user" | "audit" | "full";
@@ -327,7 +327,7 @@ export function project(event: StreamEvent, policy: ProjectionPolicy): Projected
 
 `full` 受众 = 恒等投影，用于兼容 ACP 客户端与 `--audience full`。
 
-### 4.6 触发器规格（`features/trigger.ts`）
+### 4.6 触发器规格（`features/trigger/engine.ts`）
 
 ```ts
 export type TriggerSpec =
@@ -352,9 +352,9 @@ export interface TriggerRegistration {
 
 ## 5. 逐模块设计
 
-### 5.1 `features/stream-log.ts` — append-only 事件日志（能力 ①②）
+### 5.1 `features/session/stream-log.ts` — append-only 事件日志（能力 ①②）
 
-**现状**：`features/session-store.ts` 把整份 `messages` 覆盖写到 `<dir>/<id>.json`（临时文件 + rename）。
+**现状**：`features/session/session-store.ts` 把整份 `messages` 覆盖写到 `<dir>/<id>.json`（临时文件 + rename）。
 
 **改法**：
 
@@ -397,9 +397,9 @@ export interface StreamLog {
 2. **为什么是 JSONL 而不是 `pi-agent-core` 自带的 `JsonlSessionRepo`**：pi 的 harness 期望 `FileSystem` 抽象与 `Context`（chord）传递，引入它会把 pi 的内部状态机（operation leaves、effect gate）带进 L3，与「内核只在一处装配」冲突。我们只借它的**思想**（append-only），不借它的实现。
 3. **`seq` 怎么分配**：每个 stream 一个内存计数器，`append()` 时同步递增并写盘。多进程并发写同一个流不在本期范围（见 §11 未决项「单进程假设」）。
 4. **崩溃一致性**：用 `fs.openSync(..., "a")` + `fs.writeSync` + `fsync`。JSONL 逐行写，半行损坏时读取侧跳过最后一行不完整记录（与 MCP 分帧的容错一致）。
-5. **兼容层**：`features/session-store.ts` 保留现有接口，实现改为「读 streamId 的 JSONL → `foldTranscript()` → 写 `<id>.json` 的 `StoredSession`」。这样今天所有读 `<id>.json` 的路径（ACP `session/load`、CLI `--resume`）都能工作。
+5. **兼容层**：`features/session/session-store.ts` 保留现有接口，实现改为「读 streamId 的 JSONL → `foldTranscript()` → 写 `<id>.json` 的 `StoredSession`」。这样今天所有读 `<id>.json` 的路径（ACP `session/load`、CLI `--resume`）都能工作。
 
-**兼容层的具体映射**（`features/session-store.ts` 改造后的行为）：
+**兼容层的具体映射**（`features/session/session-store.ts` 改造后的行为）：
 
 | 调用 | 改造后 |
 | --- | --- |
@@ -418,7 +418,7 @@ export interface StreamLog {
 - `fork` 后新流 id 独立、seq 从 0 开始；
 - 与 `session-store` 折叠结果一致（同一段对话，新旧两条路径产出相同的 `StoredSession`）。
 
-### 5.2 `features/worker.ts` — 异步执行器（能力 ③，含 ③④ 的交叉点）
+### 5.2 `features/agent/worker.ts` — 异步执行器（能力 ③，含 ③④ 的交叉点）
 
 **现状**：`runtime.prompt()` 里 `await agent.prompt()`、失败重试用 `messages.slice(0, before)` 回滚；`AcpSession` 用 `running` 标志串行化。
 
@@ -489,7 +489,7 @@ submit(streamId, user.message)
 - `serial` / `queue` 两种并发语义各一条断言；
 - 重放：用日志重建上下文，再跑一轮，结果与不重建一致。
 
-### 5.3 `features/projection.ts` — 按受众投影（能力 ⑤）
+### 5.3 `features/session/projection.ts` — 按受众投影（能力 ⑤）
 
 **现状**：`AcpSession.publishEvent()` 把 `thinking_delta` → `agent_thought_chunk`、`tool_end.text` → `tool_call_update.content`（`truncate(text, 4000)` 是唯一的兜底），`tool_start.args` → `rawInput`。
 
@@ -521,11 +521,11 @@ submit(streamId, user.message)
   → 挂起超时（默认 10 分钟）→ 追加 run.cancelled，工具调用不执行
 ```
 
-> 为什么不在前台 run 里也走这套：前台 run 的交互式等待（终端 `[y]/[a]/[n]`、ACP 的 `session/request_permission`）已经工作良好，改成事件往返只会增加一跳。**两套路径共用同一个闸门**（`features/permissions.ts` 的 `createPermissionGate()`），只是「问人的方式」不同：前台直接 await，后台投事件 + 挂起。
+> 为什么不在前台 run 里也走这套：前台 run 的交互式等待（终端 `[y]/[a]/[n]`、ACP 的 `session/request_permission`）已经工作良好，改成事件往返只会增加一跳。**两套路径共用同一个闸门**（`features/policy/permissions.ts` 的 `createPermissionGate()`），只是「问人的方式」不同：前台直接 await，后台投事件 + 挂起。
 
 **体积策略**（新增，属于 ⑤ 的一部分）：
 
-- 给 `features/stream-log.ts` 加 `maxEventBytes`（默认 64 KiB）：超限的事件在**写入前**截断并标记 `truncated: true`，原文不入日志。
+- 给 `features/session/stream-log.ts` 加 `maxEventBytes`（默认 64 KiB）：超限的事件在**写入前**截断并标记 `truncated: true`，原文不入日志。
 - 图片（`PromptImage`）不进日志正文：写入时替换为 `{ imageRef: "blob:<sha256>" }`，blob 落到 `~/.steve/blobs/<sha>`，把日志文件保持在可读量级。
 
 **验收**：`scripts/projection-test.mjs`
@@ -541,7 +541,7 @@ submit(streamId, user.message)
 **改法**：
 
 - 新增 `snapshotEnvironment(options)`：把「一次运行需要知道的所有外部条件」收成一个对象（见 §4.4）。
-- 每个入口只调用这一个函数，不再手写 policy 字面量。现状里 `modelInfo()` / `workspacePolicy()` 由 `features/session-policy.ts` 提供（两个前端各调一次）；改造后它们变成 `snapshotEnvironment()` 的内部实现，对外只暴露快照。
+- 每个入口只调用这一个函数，不再手写 policy 字面量。现状里 `modelInfo()` / `workspacePolicy()` 由 `features/session/policy.ts` 提供（两个前端各调一次）；改造后它们变成 `snapshotEnvironment()` 的内部实现，对外只暴露快照。
 - 快照写入 `run.started.environment`；调试命令 `/env`（插件提供）读出最近一次 run 的快照。
 
 **为什么这个改动虽小但关键**：它把「隐式闭包」变成「显式数据」，是 ④ 里「环境」一侧的落地，也是 ⑥ 里「后台 run 用哪套环境」的判定依据。
@@ -551,7 +551,7 @@ submit(streamId, user.message)
 - 快照 JSON 往返（序列化 → 反序列化 → 深比较）无损；
 - 快照里没有函数、没有 `Agent` 实例（用 `structuredClone` 断言）。
 
-### 5.5 `features/trigger.ts` — 主动 Watch（能力 ⑥）
+### 5.5 `features/trigger/engine.ts` — 主动 Watch（能力 ⑥）
 
 **现状**：无。
 
@@ -641,7 +641,7 @@ export function createTriggerEngine(options: {
 - 因果链深度超限被拒绝；
 - `background` run 遇到 `permission: "ask"` 工具 → 挂起 `approval.pending`，不执行。
 
-### 5.6 状态折叠 `features/state-fold.ts`（能力 ④ 的另一半）
+### 5.6 状态折叠 `features/session/state-fold.ts`（能力 ④ 的另一半）
 
 **现状**：`agent.state.messages` 是真相，`snapshot()/restore()` 整体替换。
 
@@ -719,12 +719,12 @@ SSE 的坑与 ACP 相同：必须回 `X-Accel-Buffering: no`（已在 `protocols
 | --- | --- | --- | --- | --- |
 | **S0** | 拆文件（README「接下来」第 4 项）：`runtime.ts` 拆成 `runtime.ts` + `retry.ts` + `normalize.ts`；`acp/session.ts` 拆出 `publish.ts` | 无 | 纯重构，行为不变 | 全量 `verify` 绿 |
 | **S0′** | 给 `arch:test` 准备新文件的落位检查：登记新增的横向边（§3.2 那两条），并加一条「新模块文件必须存在于约定目录」的断言（S1 起才真正检查，先加规则不生效） | 可与 S0 并行 | `arch:test` 从 20 项扩到 25 项 | `arch:test` 绿 |
-| **S1** | `features/stream-log.ts` + `session-store.ts` 兼容层改造 | S0 | 事件日志可用，ACP/CLI 读写走新日志 | `stream-log-test` + 全量 |
-| **S2** | `features/projection.ts` + `AcpSession`/`Renderer` 改走投影（默认 `full`，行为不变） | S1 | 投影可用，新增 `user` 档位 | `projection-test` + `acp:ui-test` 逐条比对 |
+| **S1** | `features/session/stream-log.ts` + `session-store.ts` 兼容层改造 | S0 | 事件日志可用，ACP/CLI 读写走新日志 | `stream-log-test` + 全量 |
+| **S2** | `features/session/projection.ts` + `AcpSession`/`Renderer` 改走投影（默认 `full`，行为不变） | S1 | 投影可用，新增 `user` 档位 | `projection-test` + `acp:ui-test` 逐条比对 |
 | **S3** | `features/environment.ts` + 各入口改用快照 | S0 | 快照进入 `run.started` | `environment-test` |
-| **S4** | `features/worker.ts` + ACP `session/prompt` 改为 submit+等终态 | S1 S3 | 异步 ReAct | `worker-test` + 全量 |
-| **S5** | `features/state-fold.ts` 落地，`foldTranscript` 作为状态唯一出口；过渡期双写 `<id>.json` 在此停写 | S1 S4 | ④ 完成 | `state-fold-test`（含与旧 snapshot 的等价断言）+ 双写一致性检查 |
-| **S6** | `features/trigger.ts`（先 predicate + cron） + `registerTrigger()` + `watch-config.ts` | S1 S4 | ⑥ 前两类 | `trigger-test` |
+| **S4** | `features/agent/worker.ts` + ACP `session/prompt` 改为 submit+等终态 | S1 S3 | 异步 ReAct | `worker-test` + 全量 |
+| **S5** | `features/session/state-fold.ts` 落地，`foldTranscript` 作为状态唯一出口；过渡期双写 `<id>.json` 在此停写 | S1 S4 | ④ 完成 | `state-fold-test`（含与旧 snapshot 的等价断言）+ 双写一致性检查 |
+| **S6** | `features/trigger/engine.ts`（先 predicate + cron） + `registerTrigger()` + `watch-config.ts` | S1 S4 | ⑥ 前两类 | `trigger-test` |
 | **S7** | fs + webhook 触发器、防风暴、`~/.steve/watch.json` 全量 | S6 | ⑥ 完成 | `trigger-test` 扩充 |
 | **S8** | `protocols/http/events.ts` + `entries/serve.ts` + `doc/serve.md` | S2 S6 | 常驻形态 | `serve-test`（SSE 续订、断线重连、投影） |
 

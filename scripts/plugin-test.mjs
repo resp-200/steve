@@ -201,7 +201,7 @@ async function hostChecks() {
 
 	// The host's view is not enough: the declarations must survive the trip into the
 	// runtime's tool registry, or plugin tools are never gated and never previewed.
-	const { createAgentRuntime } = await import("../dist/features/runtime.js");
+	const { createAgentRuntime } = await import("../dist/features/agent/runtime.js");
 	const runtime = createAgentRuntime({
 		config: {
 			apiKey: "mock",

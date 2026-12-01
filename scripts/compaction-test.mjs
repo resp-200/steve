@@ -27,11 +27,11 @@ const check = (name, passed, detail = "") => {
 
 let exitCode = 0;
 try {
-	const compaction = await import(join(ROOT, "dist/features/compaction.js"));
-	const hook = await import(join(ROOT, "dist/features/compaction-hook.js"));
-	const summary = await import(join(ROOT, "dist/features/compaction-summary.js"));
-	const { foldTranscript } = await import(join(ROOT, "dist/features/state-fold.js"));
-	const { project, DEFAULT_POLICIES } = await import(join(ROOT, "dist/features/projection.js"));
+	const compaction = await import(join(ROOT, "dist/features/context/compaction.js"));
+	const hook = await import(join(ROOT, "dist/features/context/hook.js"));
+	const summary = await import(join(ROOT, "dist/features/context/summary.js"));
+	const { foldTranscript } = await import(join(ROOT, "dist/features/session/state-fold.js"));
+	const { project, DEFAULT_POLICIES } = await import(join(ROOT, "dist/features/session/projection.js"));
 	const {
 		COMPACTION_PREFIX,
 		estimateContextTokens,

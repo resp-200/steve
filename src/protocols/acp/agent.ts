@@ -11,9 +11,9 @@ import { VERSION } from "../../model/version.js";
 import type { Logger } from "../../types.js";
 import { loadExtensions } from "../../extensions/host.js";
 import type { AgentTool } from "../../features/contract.js";
-import type { SessionStore } from "../../features/session-store.js";
-import { connectMcpServers, type McpConnectOptions, type McpServerLike } from "../../features/mcp.js";
-import { modelInfo, workspacePolicy } from "../../features/session-policy.js";
+import type { SessionStore } from "../../features/session/session-store.js";
+import { connectMcpServers, type McpConnectOptions, type McpServerLike } from "../../features/mcp/client.js";
+import { modelInfo, workspacePolicy } from "../../features/session/policy.js";
 import type { McpServerStatus } from "../../types.js";
 import { AcpSession, type PermissionMode } from "./session.js";
 

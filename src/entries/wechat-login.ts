@@ -14,9 +14,9 @@
  */
 
 import process from "node:process";
-import { clearWechatSession, loginWechat, readWechatSession, wechatSessionPath, writeWechatSession } from "../features/wechat.js";
+import { clearWechatSession, loginWechat, readWechatSession, wechatSessionPath, writeWechatSession } from "../features/channel/wechat.js";
 import { color } from "./render.js";
-import { renderQr } from "../features/qr.js";
+import { renderQr } from "../features/channel/qr.js";
 
 const HELP = `
 steve-wechat — 扫码把微信 ClawBot 绑到本机

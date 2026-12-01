@@ -1,0 +1,1492 @@
+/**
+ * Admin console backend: the `/admin` page and the JSON API behind it.
+ *
+ * It is deliberately a thin host-level surface: providers and logging live in
+ * `~/.steve/admin.json`, the Feishu gateway in `~/.steve/.env`, schedules in
+ * `~/.steve/watch.json` — the same files a hand edit would change. Nothing here
+ * re-implements stream, run or trigger semantics; the console drives the same
+ * worker and log the HTTP API already uses.
+ *
+ * Everything except the page itself sits behind the server's bearer token. The
+ * page has to be reachable by a plain browser navigation (which cannot send an
+ * Authorization header), so it is exempt and stores the token in localStorage.
+ */
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import process from "node:process";
+import {
+	activeProvider,
+	adminConfigPath,
+	configContextWindow,
+	configMaxTokens,
+	coerceContextWindow,
+	describe,
+	coerceHeaderFields,
+	envFilePath,
+	normalizeProviderInput,
+	providerView,
+	readAdminConfig,
+	updateEnvFile,
+	writeAdminConfig,
+	envContextWindow,
+	envMaxTokens,
+	MAX_CONTEXT_WINDOW,
+	MIN_CONTEXT_WINDOW,
+	type AdminConfig,
+	type ProviderEntry,
+} from "../../features/config/load.js";
+import { isLogLevel, type LeveledLogger } from "../../features/logging.js";
+import { isSessionId } from "../../features/session/session-store.js";
+import {
+	clearWechatSession,
+	createWechatClient,
+	readWechatQrCodeStatus,
+	readWechatSession,
+	requestWechatQrCode,
+	wechatSessionPath,
+	writeWechatSession,
+	type WechatQrCode,
+} from "../../features/channel/wechat.js";
+import { parseAllowList, QR_STATUS_TIMEOUT_MS, type WechatSession } from "../../model/wechat/client.js";
+import { renderQrPng } from "../../features/channel/qr.js";
+import type { StreamLog } from "../../features/session/stream-log.js";
+import { isValidTimezone, parseCron } from "../../features/trigger/schedule.js";
+import type { RunWorker } from "../../features/agent/worker.js";
+import type { SearchSettingsApi } from "../../extensions/settings.js";
+import {
+	PERMISSION_LEVELS,
+	destructiveRules,
+	normalizeRoots,
+	type PermissionLevel,
+	type PermissionSettings,
+} from "../../features/policy/access.js";
+import type { ApprovalChoice, PendingApproval } from "../../features/approval/broker.js";
+import { publicState, type PublicModelConfigState } from "../../features/config/live.js";
+import { resolveApi, steveHomeDir } from "../../model/config.js";
+import { applyHeaders, hostOf, providerHeaders } from "../../model/request-headers.js";
+import { VERSION } from "../../model/version.js";
+import type { HttpExchange, HttpRoute } from "../../protocols/http/events.js";
+
+export interface AdminDeps {
+	cwd: string;
+	adminPage: string;
+	startedAt: number;
+	streamsDir: string;
+	watchEnabled: boolean;
+	log: StreamLog;
+	worker: RunWorker;
+	logger: LeveledLogger;
+	/** Called after the response for POST /admin/api/system/restart has flushed. */
+	restart: () => void;
+	/**
+	 * The model configuration in effect right now ("nothing configured yet" is a
+	 * state, not an error). The server entry re-reads the files on every call, so
+	 * the page and the next turn never disagree — which is what makes saving or
+	 * activating a provider take effect without a restart.
+	 */
+	configState: () => Promise<PublicModelConfigState>;
+	/**
+	 * The permission level and directories in force, and the setter the console
+	 * writes through. Live on purpose: raising the level has to land on the next
+	 * tool call, not the next restart.
+	 */
+	permissions: () => Promise<PermissionSettings>;
+	savePermissions: (settings: PermissionSettings) => Promise<PermissionSettings>;
+	/** Requests waiting for an answer, waiting list oldest first. */
+	pendingApprovals: () => PendingApproval[];
+	/** Answers one; false when it is already gone (answered elsewhere or expired). */
+	answerApproval: (id: string, choice: ApprovalChoice) => boolean;
+	/**
+	 * MCP servers as `~/.steve/mcp.json` declares them, joined with what the
+	 * manager actually connected. Absent when the entry did not wire MCP.
+	 */
+	mcpState?: () => Promise<{ file: string; servers: unknown[]; problems: string[] }>;
+	/**
+	 * Writes the whole set and reloads it. The same reload the file watcher uses,
+	 * so a save takes effect before the response says it did.
+	 */
+	saveMcpServers?: (servers: { name: string; entry: unknown }[]) => Promise<{ ok: true } | { ok: false; error: string }>;
+	/**
+	 * Web search settings, handed over by the plugin that owns the capability.
+	 * Absent when that plugin failed to load, in which case the console says so
+	 * instead of drawing a form that cannot save.
+	 */
+	search?: SearchSettingsApi;
+	/** Live Feishu transport state supplied by the server entry. */
+	feishuStatus?: () => {
+		mode?: "ws" | "http" | "off";
+		configured?: boolean;
+		connected?: boolean;
+		attempts?: number;
+		fatal?: boolean;
+		lastError?: string;
+	};
+	/** Live WeChat ClawBot state: the saved login plus whether the poll is running. */
+	wechatStatus?: () => WechatStatus;
+	/** Where the ClawBot login endpoints live; tests point this at a fake server. */
+	wechatBaseUrl?: string;
+}
+
+/** What the console shows for ClawBot. Secrets never leave the server. */
+export interface WechatStatus {
+	/** A login file exists and the channel is enabled. */
+	enabled: boolean;
+	/** The channel is turned on for this process (`--no-wechat` turns it off). */
+	loginConfigured: boolean;
+	ownerId?: string;
+	botId?: string;
+	baseUrl?: string;
+	loginTime?: string;
+	/** The owner may drive the agent. False when the file has no owner and no allow list. */
+	willAnswer: boolean;
+	allowList: readonly string[];
+	sessionFile: string;
+	/** Why the channel is refusing everyone, when it is. */
+	note?: string;
+}
+
+export const ADMIN_PAGE_PATHS = ["/admin", "/admin/"] as const;
+export const ADMIN_API = "/admin/api";
+export const WATCH_FILE = "watch.json";
+export const FEISHU_API_BASE_DEFAULT = "https://open.feishu.cn";
+/** How long a console-driven QR login stays open waiting for a scan. */
+export const WECHAT_LOGIN_TIMEOUT_MS = 120_000;
+
+/** Raw configuration files the console may display (all inside `~/.steve`). */
+const RAW_FILE_NAMES = [".env", "admin.json", "watch.json", "mcp.json"] as const;
+
+/** Absolute path of a raw configuration file (`~/.steve/<name>`). */
+function rawFilePath(name: string): string {
+	return join(steveHomeDir(), name);
+}
+
+/** Keys whose values are always masked in the file viewer. */
+const SECRET_ENV_KEYS = new Set([
+	"LLM_API_KEY",
+	"FEISHU_APP_SECRET",
+	"FEISHU_VERIFICATION_TOKEN",
+	"FEISHU_ENCRYPT_KEY",
+	"AMAP_MAPS_API_KEY",
+]);
+
+const SCHEDULE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+export interface ScheduleEntry {
+	name: string;
+	cron: string;
+	timezone?: string;
+	prompt: string;
+	targetStream: string;
+	mode: "foreground" | "background";
+}
+
+function fail(exchange: HttpExchange, status: number, message: string): void {
+	exchange.json(status, { error: message });
+}
+
+/**
+ * The web-tools plugin owns the search config; when it is not loaded (disabled
+ * build, or it threw while loading) there is nothing to read or write. Answered
+ * as a plain 503 so the console can say "not available" instead of showing an
+ * empty form whose save would silently do nothing.
+ */
+function requireSearch(exchange: HttpExchange, search: SearchSettingsApi | undefined): SearchSettingsApi | undefined {
+	if (search) return search;
+	fail(exchange, 503, "web-tools plugin not loaded: web search settings are unavailable");
+	return undefined;
+}
+
+function parseBody(exchange: HttpExchange): Record<string, unknown> {
+	if (exchange.request.body.trim() === "") return {};
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(exchange.request.body);
+	} catch (error) {
+		throw new Error(`invalid JSON body: ${describe(error)}`);
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("body must be a JSON object");
+	return parsed as Record<string, unknown>;
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+	return value as Record<string, unknown>;
+}
+
+function asString(value: unknown): string {
+	return typeof value === "string" ? value.trim() : "";
+}
+
+/** The trigger table lives next to the other global config: `~/.steve/watch.json`. */
+const watchFilePath = (): string => join(steveHomeDir(), WATCH_FILE);
+
+async function readWatchFile(logger: LeveledLogger): Promise<Record<string, unknown>> {
+	try {
+		const text = await readFile(watchFilePath(), "utf8");
+		const parsed: unknown = JSON.parse(text);
+		return asObject(parsed) ?? {};
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") logger.warn(`[admin] could not read ${WATCH_FILE}: ${describe(error)}`);
+		return {};
+	}
+}
+
+async function writeWatchFile(value: Record<string, unknown>): Promise<void> {
+	const file = watchFilePath();
+	await mkdir(dirname(file), { recursive: true });
+	const temporary = `${file}.${process.pid}.tmp`;
+	await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+	await rename(temporary, file);
+}
+
+function scheduleFromTrigger(name: string, raw: unknown): ScheduleEntry | undefined {
+	const entry = asObject(raw);
+	if (entry === undefined || entry.kind !== "cron") return undefined;
+	const cron = asString(entry.cron);
+	const prompt = typeof entry.prompt === "string" ? entry.prompt : "";
+	const targetStream = asString(entry.targetStream);
+	if (cron === "" || prompt === "" || targetStream === "") return undefined;
+	const timezone = asString(entry.timezone);
+	return {
+		name,
+		cron,
+		...(timezone !== "" ? { timezone } : {}),
+		prompt,
+		targetStream,
+		mode: entry.mode === "foreground" ? "foreground" : "background",
+	};
+}
+
+function schedulesFromWatch(watch: Record<string, unknown>): ScheduleEntry[] {
+	const triggers = asObject(watch.triggers);
+	if (triggers === undefined) return [];
+	const schedules: ScheduleEntry[] = [];
+	for (const [name, value] of Object.entries(triggers)) {
+		const schedule = scheduleFromTrigger(name, value);
+		if (schedule !== undefined) schedules.push(schedule);
+	}
+	return schedules.sort((left, right) => left.name.localeCompare(right.name));
+}
+
+function text(value: string, max: number): string {
+	return value.length <= max ? value : `${value.slice(0, max)}…`;
+}
+
+function maskEnv(content: string): string {
+	return content
+		.split(/\r?\n/)
+		.map((line) => {
+			const match = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.*)$/.exec(line);
+			if (match === null) return line;
+			const key = match[2] as string;
+			if (!SECRET_ENV_KEYS.has(key)) return line;
+			const value = (match[4] as string).trim().replace(/^["']|["']$/g, "");
+			return `${match[1]}${key}${match[3]}${maskSecretValue(value)}`;
+		})
+		.join("\n");
+}
+
+function maskSecretValue(value: string): string {
+	if (value === "") return "";
+	return value.length <= 4 ? "****" : `****${value.slice(-4)}`;
+}
+
+function maskJson(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(maskJson);
+	const object = asObject(value);
+	if (object === undefined) return value;
+	const masked: Record<string, unknown> = {};
+	for (const [key, item] of Object.entries(object)) {
+		if (typeof item === "string" && /apikey|secret|token|encryptkey/i.test(key)) masked[key] = maskSecretValue(item);
+		else masked[key] = maskJson(item);
+	}
+	return masked;
+}
+
+function maskFileContent(path: string, content: string): string {
+	if (path.endsWith(".env")) return maskEnv(content);
+	if (path.endsWith(".json")) {
+		try {
+			return `${JSON.stringify(maskJson(JSON.parse(content)), null, 2)}\n`;
+		} catch {
+			return content;
+		}
+	}
+	return content;
+}
+
+function feishuMode(): "ws" | "http" {
+	return process.env.FEISHU_MODE?.trim().toLowerCase() === "http" ? "http" : "ws";
+}
+
+/**
+ * Keep the running process' view in sync with what was just written to
+ * `~/.steve/.env`, so the console echoes saved values before a restart.
+ * (Changes still need a restart to affect the live bot/connection.)
+ */
+function applyEnvUpdates(updates: Record<string, string | undefined>): void {
+	for (const [key, value] of Object.entries(updates)) {
+		if (value === undefined || value === "") delete process.env[key];
+		else process.env[key] = value;
+	}
+}
+
+/** The ClawBot view when the server entry wired nothing (tests, standalone admin). */
+function defaultWechatStatus(): WechatStatus {
+	const session = readWechatSession();
+	const allowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
+	const willAnswer = session !== undefined && (session.ownerId !== undefined || allowList.length > 0);
+	return {
+		enabled: session !== undefined,
+		loginConfigured: session !== undefined,
+		...(session?.ownerId !== undefined ? { ownerId: session.ownerId } : {}),
+		...(session?.botId !== undefined ? { botId: session.botId } : {}),
+		...(session?.baseUrl !== undefined ? { baseUrl: session.baseUrl } : {}),
+		...(session?.loginTime !== undefined ? { loginTime: session.loginTime } : {}),
+		willAnswer,
+		allowList,
+		sessionFile: wechatSessionPath(),
+		...(session !== undefined && !willAnswer
+			? {
+					note: "登录记录里没有扫码人的身份，这台机器会拒绝所有微信消息；重新扫码登录一次即可。",
+				}
+			: {}),
+	};
+}
+
+function feishuState(): { mode: "ws" | "http"; configured: boolean; appId: string; appSecret: string; verificationToken: string; encryptKey: string; apiBase: string } {
+	const mode = feishuMode();
+	const appId = process.env.FEISHU_APP_ID?.trim() ?? "";
+	const appSecret = process.env.FEISHU_APP_SECRET?.trim() ?? "";
+	const verificationToken = process.env.FEISHU_VERIFICATION_TOKEN?.trim() ?? "";
+	const encryptKey = process.env.FEISHU_ENCRYPT_KEY?.trim() ?? "";
+	const apiBase = process.env.FEISHU_API_BASE?.trim() || FEISHU_API_BASE_DEFAULT;
+	const configured = appId !== "" && appSecret !== "" && (mode === "ws" || verificationToken !== "");
+	return { mode, configured, appId, appSecret, verificationToken, encryptKey, apiBase };
+}
+
+/** Standard OpenAI-compatible listing path; tolerate a base that already has /v1. */
+/**
+ * The request headers a provider would send, as the save response reports them.
+ * `sample-session` stands in for the conversation id so the console can show the
+ * expansion; it is never sent to the provider from here.
+ */
+function sentHeadersFor(provider: ProviderEntry): Record<string, string> {
+	const headers = providerHeaders(provider, hostOf(provider.baseUrl), { sessionId: "sample-session" });
+	// The console's explicit opt-out also applies to the preview, or the preview
+	// would show a header the request then does not send.
+	if (provider.requestSessionHeader === false) delete headers["x-opencode-session"];
+	return headers;
+}
+
+function modelsEndpoint(baseUrl: string): string {
+	const trimmed = baseUrl.replace(/\/+$/, "");
+	return /\/v\d+$/.test(trimmed) ? `${trimmed}/models` : `${trimmed}/v1/models`;
+}
+
+interface ModelCandidate {
+	id: string;
+	ownedBy?: string;
+	type?: string;
+	contextWindow?: number;
+	maxTokens?: number;
+}
+
+function positiveNumber(value: unknown): number | undefined {
+	const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+	return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : undefined;
+}
+
+/** Pull the model id plus the spec fields providers commonly publish on /v1/models. */
+function extractModels(payload: unknown): ModelCandidate[] {
+	const record = asObject(payload);
+	const list = Array.isArray(record?.data) ? record.data : Array.isArray(record?.models) ? record.models : [];
+	const byId = new Map<string, ModelCandidate>();
+	for (const item of list) {
+		if (typeof item === "string") {
+			if (item !== "" && !byId.has(item)) byId.set(item, { id: item });
+			continue;
+		}
+		const model = asObject(item);
+		if (model === undefined) continue;
+		const id = asString(model.id);
+		if (id === "" || byId.has(id)) continue;
+		const ownedBy = asString(model.owned_by) || asString(model.ownedBy) || asString(model.provider) || asString(model.organization);
+		const type = asString(model.type) || asString(model.object);
+		const contextWindow =
+			positiveNumber(model.context_window) ??
+			positiveNumber(model.context_length) ??
+			positiveNumber(model.max_context_length) ??
+			positiveNumber(model.max_input_tokens) ??
+			positiveNumber(model.input_token_limit);
+		const maxTokens =
+			positiveNumber(model.max_tokens) ?? positiveNumber(model.max_output_tokens) ?? positiveNumber(model.output_token_limit);
+		byId.set(id, {
+			id,
+			...(ownedBy !== "" ? { ownedBy } : {}),
+			...(type !== "" ? { type } : {}),
+			...(contextWindow !== undefined ? { contextWindow } : {}),
+			...(maxTokens !== undefined ? { maxTokens } : {}),
+		});
+	}
+	return [...byId.values()].sort((left, right) => left.id.localeCompare(right.id));
+}
+
+/** A console-driven QR login between "code shown" and "scanned or given up". */
+interface WechatLoginState {
+	/** The code currently on screen; replaced when the previous one expired. */
+	qr: WechatQrCode;
+	/** When the whole login (not just this code) stops waiting. */
+	deadline: number;
+}
+
+/** How the console labels each level; kept next to the routes that serve it. */
+const LEVEL_TEXT: Record<PermissionLevel, { name: string; hint: string }> = {
+	readonly: { name: "仅查看", hint: "可以读工作区，改不了任何东西。" },
+	workspace: { name: "工作区内可修改", hint: "工作区内直接读写；工作区外的写操作和命令会发申请，读不受影响。" },
+	full: { name: "完全权限", hint: "不再询问写操作，但会毁灭机器的命令永远拒绝。" },
+};
+
+export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
+	const { cwd, logger } = deps;
+	// One QR login at a time: a second scan would overwrite the first token, and the
+	// poll loop that starts on the next boot reads exactly one file.
+	//
+	// The session lives in the route table rather than in the request that started
+	// it, because showing a QR code and waiting for a scan are two separate steps:
+	// a single blocking call left the page unable to render anything until the scan
+	// was already done.
+	let wechatLogin: WechatLoginState | undefined;
+
+	const baseUrlOption = (): { baseUrl?: string } => (deps.wechatBaseUrl === undefined ? {} : { baseUrl: deps.wechatBaseUrl });
+
+	/**
+	 * The QR as the page should show it.
+	 *
+	 * ClawBot's `qrcode_img_content` is a web page that draws the code with its
+	 * own JavaScript, not an image — putting it in an `<img>` shows nothing. The
+	 * payload to encode is that page's URL, which is what the README documents for
+	 * the terminal flow too, so we encode it ourselves and hand over a data URL.
+	 */
+	const qrView = (qr: WechatQrCode): { image: string; key: string } => ({ image: renderQrPng(qr.image), key: qr.key });
+
+	/** Every way the console can see the login end; all of them drop the lock. */
+	const finishWechatLogin = (): void => {
+		wechatLogin = undefined;
+	};
+
+	const readConfig = (): Promise<AdminConfig> => readAdminConfig((message) => logger.warn(message));
+
+	return [
+		{
+			method: "GET",
+			path: "/admin",
+			handle: (exchange) => {
+				exchange.text(200, deps.adminPage, "text/html; charset=utf-8");
+			},
+		},
+		{
+			method: "GET",
+			path: "/admin/",
+			handle: (exchange) => {
+				exchange.text(200, deps.adminPage, "text/html; charset=utf-8");
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/overview`,
+			handle: async (exchange) => {
+				const config = await readConfig();
+				const provider = activeProvider(config);
+				const feishu = feishuState();
+				const streams = await deps.log.listStreams();
+				exchange.json(200, {
+					version: VERSION,
+					node: process.version,
+					uptimeMs: Math.round(process.uptime() * 1_000),
+					startedAt: deps.startedAt,
+					pid: process.pid,
+					cwd,
+					streamsDir: deps.streamsDir,
+					watchEnabled: deps.watchEnabled,
+					feishu: { configured: feishu.configured, apiBase: feishu.apiBase },
+					activeProvider: provider?.name ?? null,
+					providerCount: config.providers.length,
+					// What the next message would actually use. `source: "none"` is the
+					// fresh-machine state: the service runs, the console works, and the
+					// page says what to do about it.
+					configState: await deps.configState(),
+					logLevel: config.logLevel,
+					logDir: config.logDir ?? deps.logger.dir ?? "",
+					persona: config.persona ?? "",
+					// What the running process plans against, and where each number came
+					// from — a value in the file that the environment overrides would
+					// otherwise look like it is in effect when it is not.
+					contextWindow: configContextWindow(config),
+					contextWindowSource: envContextWindow() !== undefined ? "env" : config.contextWindow !== undefined ? "admin" : "default",
+					contextWindowEnv: envContextWindow() ?? null,
+					contextWindowMin: MIN_CONTEXT_WINDOW,
+					contextWindowMax: MAX_CONTEXT_WINDOW,
+					maxTokens: configMaxTokens(config),
+					maxTokensSource: envMaxTokens() !== undefined ? "env" : config.maxTokens !== undefined ? "admin" : "default",
+					maxTokensEnv: envMaxTokens() ?? null,
+					streams: streams.length,
+				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/providers`,
+			handle: async (exchange) => {
+				const config = await readConfig();
+				exchange.json(200, {
+					providers: config.providers.map((provider) => providerView(provider, config.activeProviderId)),
+					activeProviderId: config.activeProviderId ?? null,
+				});
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/providers/models`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const config = await readConfig();
+				const id = asString(body.id);
+				const known = id !== "" ? config.providers.find((provider) => provider.id === id) : undefined;
+				if (id !== "" && known === undefined) {
+					fail(exchange, 404, `unknown provider "${id}"`);
+					return;
+				}
+				const baseUrl = asString(body.baseUrl) || known?.baseUrl || "";
+				if (!/^https?:\/\//i.test(baseUrl)) {
+					fail(exchange, 400, "baseUrl must be an http(s) URL");
+					return;
+				}
+				// Editing an existing provider: a blank key means "use the stored one".
+				const apiKey = asString(body.apiKey) || known?.apiKey || "";
+				if (apiKey === "") {
+					fail(exchange, 400, "API key is required to list models");
+					return;
+				}
+				const url = modelsEndpoint(baseUrl);
+				const api = resolveApi(baseUrl);
+				const headers: Record<string, string> =
+					api === "anthropic-messages"
+						? { "x-api-key": apiKey, "anthropic-version": "2023-06-01", accept: "application/json" }
+						: { authorization: `Bearer ${apiKey}`, accept: "application/json" };
+				// The provider's own request headers apply here too: a gateway that needs
+				// x-opencode-session for routing rejects the key with a 400 otherwise,
+				// and this listing would report "provider returned HTTP 400" forever.
+				// The edit form's unsaved values win over the stored entry, so adding a
+				// header to fix a 400 gateway works before the first save.
+				const edited = body.headers === undefined && body.hosts === undefined ? undefined : coerceHeaderFields(body);
+				const headerSource = known === undefined ? undefined : { ...known, ...(edited ?? { headers: known.headers ?? {} }) };
+				if (headerSource !== undefined) {
+					applyHeaders(headers, sentHeadersFor(headerSource));
+				}
+				let response: Response;
+				try {
+					response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+				} catch (error) {
+					fail(exchange, 502, `could not reach ${url}: ${describe(error)}`);
+					return;
+				}
+				const text = await response.text();
+				if (!response.ok) {
+					fail(exchange, 502, `provider returned HTTP ${response.status}: ${text.slice(0, 200).trim()}`);
+					return;
+				}
+				let payload: unknown;
+				try {
+					payload = JSON.parse(text);
+				} catch {
+					fail(exchange, 502, "provider did not return JSON; /v1/models may be unsupported");
+					return;
+				}
+				const items = extractModels(payload);
+				if (items.length === 0) {
+					fail(exchange, 502, "no models found; the provider may not support /v1/models");
+					return;
+				}
+				const models = items.map((model) => model.id);
+				exchange.json(200, { ok: true, models, items, count: models.length, url });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/providers/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				let config: AdminConfig;
+				try {
+					body = parseBody(exchange);
+					config = await readConfig();
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const raw = asObject(body.provider);
+				if (raw === undefined) {
+					fail(exchange, 400, "provider must be an object");
+					return;
+				}
+				const incomingId = asString(raw.id);
+				const existing: ProviderEntry | undefined = incomingId === "" ? undefined : config.providers.find((provider) => provider.id === incomingId);
+				if (incomingId !== "" && existing === undefined) {
+					fail(exchange, 404, `unknown provider "${incomingId}"`);
+					return;
+				}
+				let provider: ProviderEntry;
+				try {
+					provider = normalizeProviderInput(raw, existing);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const providers = existing === undefined ? [...config.providers, provider] : config.providers.map((item) => (item.id === existing.id ? provider : item));
+				const next: AdminConfig = { ...config, providers };
+				await writeAdminConfig(next);
+				logger.info(`[admin] saved provider "${provider.name}" (${provider.id})`);
+				exchange.json(200, {
+					ok: true,
+					provider: providerView(provider, config.activeProviderId),
+					// What would actually be sent: placeholders expanded with a sample id,
+					// so "did my ${sessionId} survive the save" is answered on the spot.
+					sentHeaders: sentHeadersFor(provider),
+					// A saved provider is read again on the next turn, so a restart is not
+					// what makes it take effect — only activating it (if it is not) does.
+					restartRequired: false,
+					configState: await deps.configState(),
+				});
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/providers/delete`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				let config: AdminConfig;
+				try {
+					body = parseBody(exchange);
+					config = await readConfig();
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const id = asString(body.id);
+				if (id === "") {
+					fail(exchange, 400, "id is required");
+					return;
+				}
+				if (!config.providers.some((provider) => provider.id === id)) {
+					fail(exchange, 404, `unknown provider "${id}"`);
+					return;
+				}
+				const providers = config.providers.filter((provider) => provider.id !== id);
+				const next: AdminConfig = {
+					providers,
+					logLevel: config.logLevel,
+					...(config.logDir !== undefined ? { logDir: config.logDir } : {}),
+					...(config.persona !== undefined ? { persona: config.persona } : {}),
+					...(config.contextWindow !== undefined ? { contextWindow: config.contextWindow } : {}),
+					...(config.maxTokens !== undefined ? { maxTokens: config.maxTokens } : {}),
+					...(config.activeProviderId !== undefined && config.activeProviderId !== id ? { activeProviderId: config.activeProviderId } : {}),
+				};
+				await writeAdminConfig(next);
+				logger.info(`[admin] deleted provider ${id}`);
+				exchange.json(200, { ok: true, restartRequired: false, configState: await deps.configState() });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/providers/activate`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				let config: AdminConfig;
+				try {
+					body = parseBody(exchange);
+					config = await readConfig();
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const id = asString(body.id);
+				if (!config.providers.some((provider) => provider.id === id)) {
+					fail(exchange, 404, `unknown provider "${id}"`);
+					return;
+				}
+				await writeAdminConfig({ ...config, activeProviderId: id });
+				logger.info(`[admin] activated provider ${id}`);
+				// The switch is live: the next turn resolves the config again.
+				exchange.json(200, { ok: true, activeProviderId: id, restartRequired: false, configState: await deps.configState() });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/search`,
+			handle: (exchange) => {
+				if (!deps.search) {
+					exchange.json(200, { unavailable: "web-tools plugin not loaded" });
+					return;
+				}
+				exchange.json(200, deps.search.view());
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/search/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const search = requireSearch(exchange, deps.search);
+				if (!search) return;
+				try {
+					if (typeof body.clear === "string") {
+						const envKey = await search.clear(body.clear);
+						logger.info(`[admin] cleared ${envKey} from ~/.steve/.env`);
+					} else {
+						const keys: Record<string, string> = {};
+						for (const id of Object.keys(search.keyEnv)) {
+							if (body[id] !== undefined) keys[id] = asString(body[id]);
+						}
+						const changed = await search.save({
+							keys,
+							...(body.provider !== undefined ? { provider: asString(body.provider) } : {}),
+						});
+						logger.info(`[admin] saved web search settings (${changed.join(", ")})`);
+					}
+				} catch (error) {
+					// A bad value is the caller's fault; a write failure is ours.
+					const message = describe(error);
+					fail(exchange, /unknown search provider|no stored key|must not contain|nothing to update|enter a/.test(message) ? 400 : 500, message);
+					return;
+				}
+				// No restart: the plugin resolves its provider when a session starts, so the next
+				// conversation picks the new key up while this one keeps the old one.
+				exchange.json(200, { ok: true, restartRequired: false });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/search/test`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const search = requireSearch(exchange, deps.search);
+				if (!search) return;
+				try {
+					exchange.json(
+						200,
+						await search.probe(asString(body.provider), {
+							...(body.query !== undefined ? { query: asString(body.query) } : {}),
+							...(body.key !== undefined ? { key: asString(body.key) } : {}),
+						}),
+					);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+				}
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/gateways`,
+			handle: (exchange) => {
+				const feishu = feishuState();
+				const live = deps.feishuStatus?.() ?? {};
+				exchange.json(200, {
+					feishu: {
+						mode: feishu.mode,
+						configured: feishu.configured,
+						verificationTokenRequired: feishu.mode === "http",
+						appIdMasked: maskSecretValue(feishu.appId),
+						hasSecret: feishu.appSecret !== "",
+						hasVerificationToken: feishu.verificationToken !== "",
+						hasEncryptKey: feishu.encryptKey !== "",
+						apiBase: feishu.apiBase,
+						connection: {
+							mode: live.mode ?? feishu.mode,
+							connected: live.connected ?? false,
+							attempts: live.attempts ?? 0,
+							fatal: live.fatal ?? false,
+							...(live.lastError !== undefined ? { lastError: live.lastError } : {}),
+						},
+					},
+					wechat: deps.wechatStatus?.() ?? defaultWechatStatus(),
+					available: ["feishu", "wechat"],
+					planned: ["wecom", "qq"],
+				});
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const feishu = asObject(body.feishu);
+				if (feishu === undefined && body.clear !== true) {
+					fail(exchange, 400, "feishu must be an object");
+					return;
+				}
+				const updates: Record<string, string | undefined> = {};
+				if (body.clear === true) {
+					updates.FEISHU_APP_ID = "";
+					updates.FEISHU_APP_SECRET = "";
+					updates.FEISHU_VERIFICATION_TOKEN = "";
+					updates.FEISHU_ENCRYPT_KEY = "";
+					updates.FEISHU_API_BASE = "";
+					updates.FEISHU_MODE = "";
+				} else if (feishu !== undefined) {
+					let nextMode: "ws" | "http" = feishuMode();
+					if (feishu.mode !== undefined) {
+						const mode = asString(feishu.mode).toLowerCase();
+						if (mode !== "ws" && mode !== "http") {
+							fail(exchange, 400, 'feishu.mode must be "ws" or "http"');
+							return;
+						}
+						nextMode = mode;
+						updates.FEISHU_MODE = mode;
+					}
+					const mapping: [string, unknown][] = [
+						["FEISHU_APP_ID", feishu.appId],
+						["FEISHU_APP_SECRET", feishu.appSecret],
+						["FEISHU_VERIFICATION_TOKEN", feishu.verificationToken],
+						["FEISHU_ENCRYPT_KEY", feishu.encryptKey],
+						["FEISHU_API_BASE", feishu.apiBase],
+					];
+					for (const [key, raw] of mapping) {
+						if (raw === undefined) continue;
+						const value = asString(raw);
+						if (value !== "") updates[key] = value;
+					}
+					if (nextMode === "http") {
+						const token = updates.FEISHU_VERIFICATION_TOKEN ?? process.env.FEISHU_VERIFICATION_TOKEN?.trim() ?? "";
+						if (token === "") {
+							fail(exchange, 400, "http callback mode needs a verification token");
+							return;
+						}
+					}
+				}
+				if (Object.keys(updates).length === 0) {
+					fail(exchange, 400, "nothing to update; leave a field blank to keep it");
+					return;
+				}
+				try {
+					await updateEnvFile(updates);
+				} catch (error) {
+					fail(exchange, 500, `could not write ${envFilePath()}: ${describe(error)}`);
+					return;
+				}
+				applyEnvUpdates(updates);
+				logger.info(`[admin] updated Feishu gateway settings in ~/.steve/.env`);
+				exchange.json(200, { ok: true, restartRequired: true });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/login`,
+			handle: async (exchange) => {
+				// Step one: hand the page a QR code and return at once. The scan is
+				// picked up by GET .../wechat/login/status below, so the modal can show
+				// the code instead of spinning on a request that only ends once the user
+				// has already scanned it.
+				//
+				// The login is one-shot — two tabs scanning at once would each overwrite
+				// the other's token — so a second start is refused rather than queued.
+				if (wechatLogin !== undefined) {
+					fail(exchange, 409, "已经有一次扫码登录在进行，等它结束再试");
+					return;
+				}
+				let qr: WechatQrCode;
+				try {
+					qr = await requestWechatQrCode(baseUrlOption());
+				} catch (error) {
+					fail(exchange, 502, `获取二维码失败：${describe(error)}`);
+					return;
+				}
+				wechatLogin = { qr, deadline: Date.now() + WECHAT_LOGIN_TIMEOUT_MS };
+				logger.info("[admin] WeChat login started; waiting for a scan");
+				exchange.json(200, { ok: true, qr: qrView(qr), expiresInMs: WECHAT_LOGIN_TIMEOUT_MS });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/gateways/wechat/login/status`,
+			handle: async (exchange) => {
+				// Step two: one long poll. The browser repeats it until the login ends.
+				// Every outcome that ends the login also drops the lock, or a closed tab
+				// would leave the console refusing to try again forever.
+				const current = wechatLogin;
+				if (current === undefined) {
+					fail(exchange, 409, "没有正在进行的扫码登录");
+					return;
+				}
+				const remaining = current.deadline - Date.now();
+				if (remaining <= 0) {
+					finishWechatLogin();
+					fail(exchange, 410, "扫码登录超时，已停止等待；需要的话重新点一次扫码登录");
+					return;
+				}
+				let read: Awaited<ReturnType<typeof readWechatQrCodeStatus>>;
+				try {
+					read = await readWechatQrCodeStatus(current.qr.key, {
+						timeoutMs: Math.min(QR_STATUS_TIMEOUT_MS, remaining),
+						...baseUrlOption(),
+					});
+				} catch (error) {
+					// A poll that died with the clock is the timeout above, not a fault.
+					if (Date.now() >= current.deadline - 1_000) {
+						finishWechatLogin();
+						fail(exchange, 410, "扫码登录超时，已停止等待；需要的话重新点一次扫码登录");
+						return;
+					}
+					fail(exchange, 502, `查询扫码状态失败：${describe(error)}`);
+					return;
+				}
+				if (read.session !== undefined) {
+					finishWechatLogin();
+					const saved: WechatSession = read.session;
+					try {
+						writeWechatSession(saved);
+					} catch (error) {
+						fail(exchange, 500, `保存登录失败：${describe(error)}`);
+						return;
+					}
+					const allowList = parseAllowList(process.env.STEVE_WECHAT_ALLOW);
+					logger.info(`[admin] WeChat login saved to ${wechatSessionPath()} (owner ${saved.ownerId ?? "unknown"})`);
+					exchange.json(200, {
+						ok: true,
+						state: "confirmed",
+						login: {
+							ownerId: saved.ownerId ?? "",
+							loginTime: saved.loginTime,
+							// A saved login only takes effect on the next start: the poll loop
+							// was built from the session read at boot, and swapping it live
+							// would leave two loops competing for the same cursor.
+							restartRequired: true,
+							willAnswer: saved.ownerId !== undefined || allowList.length > 0,
+						},
+						status: deps.wechatStatus?.() ?? defaultWechatStatus(),
+					});
+					return;
+				}
+				if (read.status === "expired") {
+					// A code nobody scanned in time: show a fresh one, same login session.
+					// Slow phone-users get a working code instead of a dead dialog.
+					try {
+						const qr = await requestWechatQrCode(baseUrlOption());
+						wechatLogin = { qr, deadline: current.deadline };
+						exchange.json(200, { ok: true, state: "expired", qr: qrView(qr) });
+					} catch (error) {
+						finishWechatLogin();
+						fail(exchange, 502, `二维码过期后重新获取失败：${describe(error)}`);
+					}
+					return;
+				}
+				exchange.json(200, { ok: true, state: "waiting", qr: qrView(current.qr) });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/login/cancel`,
+			handle: (exchange) => {
+				// Closing the dialog must free the lock; otherwise the next click gets 409
+				// for a login nobody is looking at any more.
+				const wasRunning = wechatLogin !== undefined;
+				finishWechatLogin();
+				if (wasRunning) logger.info("[admin] WeChat login cancelled from the console");
+				exchange.json(200, { ok: true, cancelled: wasRunning });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/gateways/wechat/logout`,
+			handle: (exchange) => {
+				try {
+					clearWechatSession();
+				} catch (error) {
+					fail(exchange, 500, `删除登录文件失败：${describe(error)}`);
+					return;
+				}
+				logger.info(`[admin] WeChat login cleared (${wechatSessionPath()})`);
+				exchange.json(200, { ok: true, restartRequired: true, status: deps.wechatStatus?.() ?? defaultWechatStatus() });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/gateways/wechat`,
+			handle: (exchange) => {
+				exchange.json(200, { ok: true, status: deps.wechatStatus?.() ?? defaultWechatStatus() });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/schedules`,
+			handle: async (exchange) => {
+				const watch = await readWatchFile(logger);
+				exchange.json(200, { schedules: schedulesFromWatch(watch), watchFile: WATCH_FILE });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/schedules/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const name = asString(body.name);
+				if (!SCHEDULE_NAME.test(name)) {
+					fail(exchange, 400, "name must be 1-64 letters, digits, underscores or dashes");
+					return;
+				}
+				const cron = asString(body.cron);
+				if (cron === "") {
+					fail(exchange, 400, "cron is required (5 fields: minute hour day-of-month month day-of-week)");
+					return;
+				}
+				try {
+					parseCron(cron);
+				} catch (error) {
+					fail(exchange, 400, `invalid cron: ${describe(error)}`);
+					return;
+				}
+				const timezone = asString(body.timezone);
+				if (timezone !== "" && !isValidTimezone(timezone)) {
+					fail(exchange, 400, `unknown timezone "${timezone}"`);
+					return;
+				}
+				const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+				if (prompt === "") {
+					fail(exchange, 400, "prompt is required");
+					return;
+				}
+				const targetStream = asString(body.targetStream);
+				if (!isSessionId(targetStream)) {
+					fail(exchange, 400, "targetStream must be a valid stream id (1-128 letters, digits, underscores or dashes)");
+					return;
+				}
+				const mode = body.mode === "foreground" ? "foreground" : "background";
+				const watch = await readWatchFile(logger);
+				const triggers = asObject(watch.triggers) ?? {};
+				triggers[name] = {
+					kind: "cron",
+					cron,
+					...(timezone !== "" ? { timezone } : {}),
+					targetStream,
+					mode,
+					prompt,
+				};
+				watch.triggers = triggers;
+				try {
+					await writeWatchFile(watch);
+				} catch (error) {
+					fail(exchange, 500, `could not write ${WATCH_FILE}: ${describe(error)}`);
+					return;
+				}
+				logger.info(`[admin] saved schedule "${name}" (${cron})`);
+				exchange.json(200, { ok: true, restartRequired: true });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/schedules/delete`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const name = asString(body.name);
+				const watch = await readWatchFile(logger);
+				const triggers = asObject(watch.triggers);
+				if (triggers === undefined || triggers[name] === undefined) {
+					fail(exchange, 404, `unknown schedule "${name}"`);
+					return;
+				}
+				delete triggers[name];
+				watch.triggers = triggers;
+				try {
+					await writeWatchFile(watch);
+				} catch (error) {
+					fail(exchange, 500, `could not write ${WATCH_FILE}: ${describe(error)}`);
+					return;
+				}
+				logger.info(`[admin] deleted schedule "${name}"`);
+				exchange.json(200, { ok: true, restartRequired: true });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/schedules/run`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const name = asString(body.name);
+				const watch = await readWatchFile(logger);
+				const schedule = schedulesFromWatch(watch).find((entry) => entry.name === name);
+				if (schedule === undefined) {
+					fail(exchange, 404, `unknown schedule "${name}"`);
+					return;
+				}
+				const submitted = await deps.worker.submit(schedule.targetStream, { text: schedule.prompt }, schedule.mode);
+				if (!submitted.accepted) {
+					fail(exchange, 409, submitted.reason ?? "the worker is busy");
+					return;
+				}
+				logger.info(`[admin] ran schedule "${name}" as ${submitted.runId}`);
+				exchange.json(202, { ok: true, runId: submitted.runId, streamId: schedule.targetStream });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/system`,
+			handle: async (exchange) => {
+				const config = await readConfig();
+				const files: { path: string; exists: boolean; size?: number; mtime?: string }[] = [];
+				for (const name of RAW_FILE_NAMES) {
+					const path = rawFilePath(name);
+					try {
+						const info = await stat(path);
+						files.push({ path, exists: true, size: info.size, mtime: info.mtime.toISOString() });
+					} catch {
+						files.push({ path, exists: false });
+					}
+				}
+				exchange.json(200, {
+					version: VERSION,
+					node: process.version,
+					pid: process.pid,
+					cwd,
+					streamsDir: deps.streamsDir,
+					logLevel: config.logLevel,
+					logDir: config.logDir ?? deps.logger.dir ?? "",
+					persona: config.persona ?? "",
+					watchEnabled: deps.watchEnabled,
+					adminFile: adminConfigPath(),
+					envFile: envFilePath(),
+					watchFile: rawFilePath(WATCH_FILE),
+					files,
+				});
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/system/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const config = await readConfig();
+				const rawLevel = body.logLevel;
+				if (rawLevel !== undefined && !isLogLevel(rawLevel)) {
+					fail(exchange, 400, "logLevel must be debug, info, warn or error");
+					return;
+				}
+				let logDir: string | undefined = config.logDir;
+				if (body.logDir !== undefined) {
+					if (typeof body.logDir !== "string") {
+						fail(exchange, 400, "logDir must be a string");
+						return;
+					}
+					logDir = asString(body.logDir) === "" ? undefined : asString(body.logDir);
+				}
+				// The window and the reply cap are read once, when the agent is assembled,
+				// so accepting them here only schedules the change. Refusing an
+				// out-of-range value now beats silently using the default after a restart.
+				let contextWindow: number | undefined = config.contextWindow;
+				if (body.contextWindow !== undefined) {
+					const coerced = coerceContextWindow(body.contextWindow);
+					if (coerced === undefined) {
+						fail(exchange, 400, `contextWindow must be a number of tokens between ${MIN_CONTEXT_WINDOW} and ${MAX_CONTEXT_WINDOW}`);
+						return;
+					}
+					contextWindow = coerced;
+				}
+				let maxTokens: number | undefined = config.maxTokens;
+				if (body.maxTokens !== undefined) {
+					const coerced = coerceContextWindow(body.maxTokens, undefined, "maxTokens");
+					if (coerced === undefined) {
+						fail(exchange, 400, `maxTokens must be a number of tokens between ${MIN_CONTEXT_WINDOW} and ${MAX_CONTEXT_WINDOW}`);
+						return;
+					}
+					maxTokens = coerced;
+				}
+				let persona: string | undefined = config.persona;
+				if (body.persona !== undefined) {
+					if (typeof body.persona !== "string") {
+						fail(exchange, 400, "persona must be a string");
+						return;
+					}
+					const trimmed = asString(body.persona).trim();
+					persona = trimmed === "" ? undefined : trimmed;
+				}
+				const next: AdminConfig = {
+					...config,
+					...(isLogLevel(rawLevel) ? { logLevel: rawLevel } : {}),
+					...(logDir !== undefined ? { logDir } : {}),
+					...(persona !== undefined ? { persona } : {}),
+					...(contextWindow !== undefined ? { contextWindow } : {}),
+					...(maxTokens !== undefined ? { maxTokens } : {}),
+				};
+				if (logDir === undefined) delete next.logDir;
+				if (persona === undefined) delete next.persona;
+				await writeAdminConfig(next);
+				deps.logger.setLevel(next.logLevel);
+				deps.logger.setDir(next.logDir);
+				logger.info(`[admin] logging set to ${next.logLevel} -> ${next.logDir ?? "default"}`);
+				// The persona is read when a session starts, so a live session keeps the
+				// prompt it was created with; the next one picks this up.
+				if ((next.persona ?? "") !== (config.persona ?? "")) logger.info("[admin] persona updated; new sessions will use it");
+				const restartRequired =
+					configContextWindow(next) !== configContextWindow(config) || configMaxTokens(next) !== configMaxTokens(config);
+				if (restartRequired) {
+					logger.info(
+						`[admin] context window ${configContextWindow(config)} -> ${configContextWindow(next)}, max tokens ${configMaxTokens(config)} -> ${configMaxTokens(next)}; restart required to apply`,
+					);
+				}
+				exchange.json(200, {
+					ok: true,
+					logLevel: next.logLevel,
+					logDir: next.logDir ?? "",
+					persona: next.persona ?? "",
+					contextWindow: configContextWindow(next),
+					contextWindowSource: envContextWindow() !== undefined ? "env" : next.contextWindow !== undefined ? "admin" : "default",
+					contextWindowEnv: envContextWindow() ?? null,
+					maxTokens: configMaxTokens(next),
+					maxTokensSource: envMaxTokens() !== undefined ? "env" : next.maxTokens !== undefined ? "admin" : "default",
+					maxTokensEnv: envMaxTokens() ?? null,
+					restartRequired,
+				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/files`,
+			handle: async (exchange) => {
+				// Accept the absolute path (what /system returns) and the bare name
+				// (`.env`, `admin.json`, …), so the console can use either.
+				const requested = (exchange.request.query.get("path") ?? "").trim();
+				const name = requested.startsWith("/")
+					? requested.slice(steveHomeDir().length + 1)
+					: requested.replace(/^\.?\//, "").replace(/^\.steve\//, "");
+				const matched = (RAW_FILE_NAMES as readonly string[]).find((candidate) => candidate === name);
+				if (matched === undefined) {
+					fail(exchange, 400, `path must be one of ${RAW_FILE_NAMES.map((entry) => rawFilePath(entry)).join(", ")}`);
+					return;
+				};
+				const matchedPath = rawFilePath(matched);
+				const reveal = exchange.request.query.get("reveal") === "1" || exchange.request.query.get("reveal") === "true";
+				let content: string;
+				try {
+					content = await readFile(matchedPath, "utf8");
+				} catch (error) {
+					fail(exchange, 404, `could not read ${matchedPath}: ${describe(error)}`);
+					return;
+				}
+				exchange.json(200, {
+					path: matchedPath,
+					content: reveal ? text(content, 512 * 1024) : maskFileContent(matched, text(content, 512 * 1024)),
+					masked: !reveal,
+				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/permissions`,
+			handle: async (exchange) => {
+				const settings = await deps.permissions();
+				exchange.json(200, {
+					ok: true,
+					level: settings.level,
+					directories: settings.directories,
+					levels: PERMISSION_LEVELS.map((level) => ({ id: level, ...LEVEL_TEXT[level] })),
+					// The page shows exactly what the gate enforces, so "why was this
+					// blocked" never has to be answered from memory.
+					blockedCommands: destructiveRules(),
+					cwd: cwd,
+				});
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/permissions/save`,
+			handle: async (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const level = asString(body.level);
+				if (!PERMISSION_LEVELS.includes(level as PermissionLevel)) {
+					fail(exchange, 400, `level must be one of ${PERMISSION_LEVELS.join(", ")}`);
+					return;
+				}
+				const rawDirectories = Array.isArray(body.directories) ? body.directories : [];
+				const directories: { path: string; enabled: boolean }[] = [];
+				for (const item of rawDirectories) {
+					const entry = typeof item === "string" ? { path: item, enabled: true } : asObject(item);
+					if (entry === undefined) continue;
+					const path = asString(entry.path);
+					if (path === "") continue;
+					directories.push({ path, enabled: entry.enabled !== false });
+				}
+				const settings: PermissionSettings = { level: level as PermissionLevel, directories };
+				try {
+					await deps.savePermissions(settings);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				const saved = await deps.permissions();
+				logger.info(`[admin] permission level ${saved.level}, ${saved.directories.length} director${saved.directories.length === 1 ? "y" : "ies"}`);
+				exchange.json(200, {
+					ok: true,
+					restartRequired: false,
+					level: saved.level,
+					directories: saved.directories,
+					// The absolute roots the policy will actually use: a relative entry
+					// means something different here than it does in the form.
+					roots: normalizeRoots(saved.directories.filter((entry) => entry.enabled).map((entry) => entry.path)),
+				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/mcp`,
+			handle: async (exchange) => {
+				if (deps.mcpState === undefined) {
+					exchange.json(200, { ok: true, unavailable: "this entry point does not manage MCP servers", servers: [], problems: [], file: "" });
+					return;
+				}
+				try {
+					const state = await deps.mcpState();
+					exchange.json(200, { ok: true, ...state });
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+				}
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/mcp/save`,
+			handle: async (exchange) => {
+				if (deps.saveMcpServers === undefined) {
+					fail(exchange, 503, "this entry point does not manage MCP servers");
+					return;
+				}
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const raw = Array.isArray(body.servers) ? body.servers : [];
+				const servers: { name: string; entry: unknown }[] = [];
+				for (const item of raw) {
+					const entry = asObject(item);
+					if (entry === undefined) {
+						fail(exchange, 400, "each server must be an object with name and entry");
+						return;
+					}
+					servers.push({ name: asString(entry.name), entry: entry.entry });
+				}
+				let result: { ok: true } | { ok: false; error: string };
+				try {
+					result = await deps.saveMcpServers(servers);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				if (!result.ok) {
+					fail(exchange, 400, result.error);
+					return;
+				}
+				const state = deps.mcpState === undefined ? undefined : await deps.mcpState();
+				logger.info(`[admin] mcp.json saved: ${servers.length} server(s), reloaded without a restart`);
+				exchange.json(200, { ok: true, restartRequired: false, ...(state ?? {}) });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/approvals`,
+			handle: (exchange) => {
+				exchange.json(200, { ok: true, pending: deps.pendingApprovals() });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/approvals/answer`,
+			handle: (exchange) => {
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const id = asString(body.id);
+				const choice = asString(body.choice);
+				if (choice !== "allow_once" && choice !== "allow_always" && choice !== "deny") {
+					fail(exchange, 400, "choice must be allow_once, allow_always or deny");
+					return;
+				}
+				// False means someone else answered first (another channel, or it timed
+				// out). That is a 404, not a failure: the page just drops the card.
+				if (!deps.answerApproval(id, choice)) {
+					fail(exchange, 404, "no such pending approval");
+					return;
+				}
+				logger.info(`[admin] approval ${id} answered: ${choice}`);
+				exchange.json(200, { ok: true, id, choice });
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/system/restart`,
+			handle: (exchange) => {
+				logger.warn("[admin] restart requested");
+				exchange.json(202, { ok: true, restarting: true });
+				deps.restart();
+			},
+		},
+	];
+}

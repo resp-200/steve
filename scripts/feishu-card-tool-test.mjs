@@ -14,7 +14,7 @@
 //
 //   npm run build && node scripts/feishu-card-tool-test.mjs
 import process from "node:process";
-import { createSendCardTool } from "../dist/features/feishu-card-tool.js";
+import { createSendCardTool } from "../dist/features/tools/feishu-card.js";
 
 const checks = [];
 const check = (name, passed, detail = "") => {

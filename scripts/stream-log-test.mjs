@@ -56,7 +56,7 @@ const sameSeqs = (events, expected) => JSON.stringify(seqs(events)) === JSON.str
 /* ------------------------- A. stream log basics ------------------------- */
 
 async function logChecks() {
-	const { createStreamLog } = await import("../dist/features/stream-log.js");
+	const { createStreamLog } = await import("../dist/features/session/stream-log.js");
 	const dir = join(scratch("steve-streams-"), "streams");
 	const log = createStreamLog({ dir, logger: () => {} });
 	const streamId = "stream-basic";
@@ -115,7 +115,7 @@ async function logChecks() {
 /* --------------------------- B. crash tolerance -------------------------- */
 
 async function crashChecks() {
-	const { createStreamLog } = await import("../dist/features/stream-log.js");
+	const { createStreamLog } = await import("../dist/features/session/stream-log.js");
 	const dir = join(scratch("steve-streams-"), "streams");
 	const log = createStreamLog({ dir, logger: () => {} });
 	const streamId = "stream-crash";
@@ -148,7 +148,7 @@ async function crashChecks() {
 /* ------------------------------ C. rotation ----------------------------- */
 
 async function rotationChecks() {
-	const { createStreamLog } = await import("../dist/features/stream-log.js");
+	const { createStreamLog } = await import("../dist/features/session/stream-log.js");
 	const dir = join(scratch("steve-streams-"), "streams");
 	const log = createStreamLog({ dir, rotateBytes: 512, logger: () => {} });
 	const streamId = "stream-rotate";
@@ -177,8 +177,8 @@ async function rotationChecks() {
 /* -------------------------------- D. fork ------------------------------- */
 
 async function forkChecks() {
-	const { createStreamLog } = await import("../dist/features/stream-log.js");
-	const { forkEvents } = await import("../dist/features/state-fold.js");
+	const { createStreamLog } = await import("../dist/features/session/stream-log.js");
+	const { forkEvents } = await import("../dist/features/session/state-fold.js");
 	const dir = join(scratch("steve-streams-"), "streams");
 	const log = createStreamLog({ dir, logger: () => {} });
 	const source = "stream-source";
@@ -206,8 +206,8 @@ async function forkChecks() {
 /* --------------------------- E. size strategy --------------------------- */
 
 async function sizeChecks() {
-	const { createStreamLog } = await import("../dist/features/stream-log.js");
-	const { foldTranscript } = await import("../dist/features/state-fold.js");
+	const { createStreamLog } = await import("../dist/features/session/stream-log.js");
+	const { foldTranscript } = await import("../dist/features/session/state-fold.js");
 	const dir = join(scratch("steve-streams-"), "streams");
 	const log = createStreamLog({ dir, maxEventBytes: 512, logger: () => {} });
 	const streamId = "stream-size";
@@ -253,9 +253,9 @@ async function sizeChecks() {
 /* ------------------------- G. blob storage ------------------------------ */
 
 async function blobChecks() {
-	const { createStreamLog } = await import("../dist/features/stream-log.js");
-	const { foldTranscript } = await import("../dist/features/state-fold.js");
-	const { createBlobStore, blobHash } = await import("../dist/features/blob-store.js");
+	const { createStreamLog } = await import("../dist/features/session/stream-log.js");
+	const { foldTranscript } = await import("../dist/features/session/state-fold.js");
+	const { createBlobStore, blobHash } = await import("../dist/features/session/blob-store.js");
 	const base = scratch("steve-blobs-");
 	const blobDir = join(base, "blobs");
 	const blobs = createBlobStore(blobDir);
@@ -306,9 +306,9 @@ async function blobChecks() {
 /* --------------------- F. session-store compatibility ------------------- */
 
 async function storeChecks() {
-	const { createSessionStore, sessionRecord } = await import("../dist/features/session-store.js");
-	const { createStreamLog } = await import("../dist/features/stream-log.js");
-	const { foldTranscript } = await import("../dist/features/state-fold.js");
+	const { createSessionStore, sessionRecord } = await import("../dist/features/session/session-store.js");
+	const { createStreamLog } = await import("../dist/features/session/stream-log.js");
+	const { foldTranscript } = await import("../dist/features/session/state-fold.js");
 
 	const base = scratch("steve-compat-");
 	const sessionsDir = join(base, "sessions");

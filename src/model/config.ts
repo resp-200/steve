@@ -215,7 +215,7 @@ function resolveAuthStyle(): AuthStyle {
  * Reads the model settings out of a plain map instead of `process.env`.
  *
  * Split from {@link loadConfig} for one reason: a turn that runs with a *fresh*
- * view of the environment (see `features/live-config.ts`) must not have to
+ * view of the environment (see `features/config/live.ts`) must not have to
  * mutate the global one — half-applied state is exactly the failure mode that
  * makes "reload config" scary. Missing values still throw, with the same
  * message the boot path has always used.

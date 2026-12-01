@@ -9,9 +9,9 @@
 | 1 | 给插件 API 补会话策略（`workspace.{roots,access,shell}`、`session.model.supportsImages`） | 判据 ①②：本地工具变体真实存在、两个入口各装配一遍 | ✅ 已做 |
 | 2 | 本地工具变成 Tier 1 内置插件，入口只发布策略 | 同上；也是唯一的 dogfooding 检验 | ✅ 已做（它当场暴露了一个真 bug：插件工具的声明在进运行时被丢掉） |
 | 3 | `registerTool({ override: true })`：显式替换宿主工具 | 同名冲突已规则化（前端优先 + 记日志），但"故意替换"还没有出口 | 待做 |
-| 4 | 拆超长文件：`runtime.ts` / `acp/session.ts` 已在 S0 拆分；`web-tools.ts` 1365 行拆成 4 个文件（503 / 366 / 153 / 429）；`features/local-tools.ts`（>500 行）按 fs/search/exec 拆仍待做；`entries/admin-page.ts` 2787 行待拆 | 命名与目录一节的规模口径 | 部分完成 |
+| 4 | 拆超长文件：`runtime.ts` / `acp/session.ts` 已在 S0 拆分；`web-tools.ts` 1365 行拆成 4 个文件（503 / 366 / 153 / 429）；`features/tools/local-tools.ts`（>500 行）按 fs/search/exec 拆仍待做；`entries/admin/page.ts` 待拆 | 命名与目录一节的规模口径 | 部分完成 |
 | 4b | 客户端工具也做成插件（需要 `ctx.client.{fs,terminal}`） | 判据 ①②：它俩现在仍写在协议层；但协议层是宿主，暂可接受 | 待定 |
-| 5b | ~~消除前端重复配置~~ | 已完成：`modelInfo`/`workspacePolicy` 收进 `features/session-policy.ts`，env 解析收进 `extensions/discovery.ts`，CLI 不再重复实现插件命令 | ✅ 已做 |
+| 5b | ~~消除前端重复配置~~ | 已完成：`modelInfo`/`workspacePolicy` 收进 `features/session/policy.ts`，env 解析收进 `extensions/discovery.ts`，CLI 不再重复实现插件命令 | ✅ 已做 |
 | 5c | ~~CLI 会话持久化 + 显式续期~~ | 已完成：每次运行新 id、退出打印 `steve --resume <id>`、`--resume` 恢复；与 ACP 共用 `sessionRecord()` 与同一份 store | ✅ 已做 |
 | 5 | 插件影响 system prompt 的契约（`contributePrompt`：限长、顺序、能否覆盖） | 先定契约再实现：这是提示词注入面 | 待定 |
 | 6 | 能力补齐：MCP `http` 传输、`session/fork`、`session/resume` | 功能缺口，不涉及分层 | 待定 |

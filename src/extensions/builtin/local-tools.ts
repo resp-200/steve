@@ -21,7 +21,7 @@
  * It is a Tier 1 plugin: shipped with the product, loaded by default, and its
  * failure is reported loudly rather than silently skipped.
  */
-import { createLocalTools } from "../../features/local-tools.js";
+import { createLocalTools } from "../../features/tools/local-tools.js";
 import type { ExtensionAPI, PluginTool, WorkspaceAccess } from "../api.js";
 
 /** Ladder order; `access` is compared by level, not by name. */

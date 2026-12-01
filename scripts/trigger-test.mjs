@@ -17,9 +17,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { createStreamLog } from "../dist/features/stream-log.js";
-import { createTriggerEngine, webhookSignature } from "../dist/features/trigger.js";
-import { createApprovalGate } from "../dist/features/approval.js";
+import { createStreamLog } from "../dist/features/session/stream-log.js";
+import { createTriggerEngine, webhookSignature } from "../dist/features/trigger/engine.js";
+import { createApprovalGate } from "../dist/features/policy/approval.js";
 import { loadExtensions } from "../dist/extensions/host.js";
 
 const checks = [];

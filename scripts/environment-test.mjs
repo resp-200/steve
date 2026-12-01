@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const { snapshotEnvironment } = await import(join(ROOT, "dist/features/environment.js"));
-const { workspacePolicy, modelInfo } = await import(join(ROOT, "dist/features/session-policy.js"));
+const { workspacePolicy, modelInfo } = await import(join(ROOT, "dist/features/session/policy.js"));
 
 const checks = [];
 const check = (name, passed, detail = "") => {

@@ -6,10 +6,10 @@
 
 | 文件 | 管什么 |
 | --- | --- |
-| `src/features/web-tools.ts` | 对本地机器必须正确的部分：URL 卫生、SSRF、超时与取消、大小上限、两个工具的装配 |
-| `src/features/search-providers.ts` | 厂商适配：tavily / exa / brave / DuckDuckGo / Wikipedia 与 `WEB_SEARCH_PROVIDER` 的解析 |
-| `src/features/search-config.ts` | 控制台「系统 → 联网搜索」用的配置读写（写 `~/.steve/.env`） |
-| `src/features/html-to-markdown.ts` | 手写的 HTML→markdown 转换器 |两个工具都**不需要审批**：查询不改动本机任何东西，而每次都弹窗只会让模型放弃查证——真正要守的边界在工具内部。
+| `src/features/web/web-tools.ts` | 对本地机器必须正确的部分：URL 卫生、SSRF、超时与取消、大小上限、两个工具的装配 |
+| `src/features/web/providers.ts` | 厂商适配：tavily / exa / brave / DuckDuckGo / Wikipedia 与 `WEB_SEARCH_PROVIDER` 的解析 |
+| `src/features/web/config.ts` | 控制台「系统 → 联网搜索」用的配置读写（写 `~/.steve/.env`） |
+| `src/features/web/html-to-markdown.ts` | 手写的 HTML→markdown 转换器 |两个工具都**不需要审批**：查询不改动本机任何东西，而每次都弹窗只会让模型放弃查证——真正要守的边界在工具内部。
 
 | 工具 | 说明 | 需要 key |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ npm run dev -- --read-only      # 只注册读工具，没有审批提示
 npm run dev -- --audience full  # 显示 thinking 与原始工具参数/输出（默认 user 只给摘要）
 ```
 
-终端默认用 `user` 受众投影（`features/projection.ts`）：模型思考、工具参数原文与工具输出原文都不上屏，只留 `tool › read_file` 这样的标题与一行结果摘要；`--audience full` 恢复成改造前的完整视图，`--audience audit` 另外把原始事件追加到 `~/.steve/audit.jsonl`。ACP 端固定 `full`，客户端行为逐条不变。
+终端默认用 `user` 受众投影（`features/session/projection.ts`）：模型思考、工具参数原文与工具输出原文都不上屏，只留 `tool › read_file` 这样的标题与一行结果摘要；`--audience full` 恢复成改造前的完整视图，`--audience audit` 另外把原始事件追加到 `~/.steve/audit.jsonl`。ACP 端固定 `full`，客户端行为逐条不变。
 
 ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `fs`/`terminal` 能力时，才可用 `--allow-local-tools` 让会话回退到本地工具（默认关闭，避免客户端环境里的 agent 绕过沙箱改本机文件）。同名工具不会重复注册：客户端提供了就用客户端的。
 
@@ -79,7 +79,7 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 - **隐藏项**：`glob`/`grep` 靠 `.` 前缀跳过隐藏文件，Windows 的"隐藏"属性不生效（安全边界仍由路径收敛保证）。
 - **测试脚本**：收尾在 Windows 上走 `taskkill /T`（`SIGTERM` 在 Windows 上没有可发送的对应物），`npm run verify` 里的 `npm` 会换成 `npm.cmd` 并套一层 shell，`HOME` 与 `STEVE_HOME` 都指向临时目录（Windows 上 `os.homedir()` 读 `USERPROFILE`）。
 - **重启**：不需要自己写 supervisor。`steve start` 起的服务自带一层看管（退出码 75 → 重新拉起），后台的重启按钮因此在三个平台都一样；没走 `steve start`（比如终端里直接 `steve-serve`）时，按钮会派生一个 `steve-reload restart` 先停后启。细节见 [后台服务](#后台服务steve-start--stop--steve-reload)。
-- **信号**：Windows 上 Ctrl+C 会映射成 `SIGINT`，`steve-serve` 的优雅退出正常；`SIGTERM` 在该平台上不存在，所以 `steve stop` 在 Windows 上走 `taskkill /PID <pid> /T /F`（`src/features/service-runtime.ts` 的 `stopProcess`），进程树一起收，不会留下 MCP server 之类的子进程。
+- **信号**：Windows 上 Ctrl+C 会映射成 `SIGINT`，`steve-serve` 的优雅退出正常；`SIGTERM` 在该平台上不存在，所以 `steve stop` 在 Windows 上走 `taskkill /PID <pid> /T /F`（`src/features/service/runtime.ts` 的 `stopProcess`），进程树一起收，不会留下 MCP server 之类的子进程。
 
 > 所有验证都在 macOS 上跑过（29 个测试脚本 + headless Chrome）；Windows 分支是按平台语义写的，**未在真机实测**——首次在 Windows 上跑请先 `npm run verify -- --fast`。
 
@@ -87,7 +87,7 @@ ACP 侧沿用客户端提供的授权弹窗；只有客户端**没有**声明 `f
 
 | 关注点 | 位置 |
 | --- | --- |
-| 抓取、URL 策略、SSRF、超时 | `src/features/web-tools.ts` |
-| 搜索厂商适配 | `src/features/search-providers.ts` |
-| 控制台「系统 → 联网搜索」配置 | `src/features/search-config.ts` |
-| HTML → markdown | `src/features/html-to-markdown.ts` |
+| 抓取、URL 策略、SSRF、超时 | `src/features/web/web-tools.ts` |
+| 搜索厂商适配 | `src/features/web/providers.ts` |
+| 控制台「系统 → 联网搜索」配置 | `src/features/web/config.ts` |
+| HTML → markdown | `src/features/web/html-to-markdown.ts` |

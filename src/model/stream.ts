@@ -73,7 +73,7 @@ export function createStreamFn(
 	/** Mutates provider request headers in place; must be synchronous (the stream fn cannot await). */
 	onHeaders?: (headers: Record<string, string>, model: Model<Api>) => void,
 	/**
-	 * Headers configured on the active provider (`features/request-headers.ts`).
+	 * Headers configured on the active provider (`features/config/headers.ts`).
 	 * Applied before `onHeaders`, only for requests to the provider's own host,
 	 * and never over headers that are already set (auth, caller overrides).
 	 */
