@@ -77,7 +77,7 @@ L5 model/       ← pi-ai 对接
 | `features/web/` | 联网 | `web-tools.ts`、`providers.ts`、`config.ts`、`html-to-markdown.ts` |
 | `features/trigger/` | 主动触发 | `engine.ts`、`schedule.ts` |
 | `features/channel/` | 聊天渠道的作法（协议细节在 `model/`） | `wechat.ts`、`qr.ts` |
-| `features/service/` | 后台服务的基础设施 | `runtime.ts`（pidfile 与跨平台停进程） |
+| `features/service/` | 后台服务的基础设施 | `pidfile.ts`（pidfile 与跨平台停进程） |
 
 模型层同理：`model/feishu/`、`model/wechat/` 收各自的协议细节，其余留在 `model/` 根部（`config.ts` / `prompt.ts` / `stream.ts` / `image.ts` / `request-headers.ts` / `version.ts`）。
 

@@ -70,7 +70,7 @@ import {
 	writeWechatSession,
 } from "../features/channel/wechat.js";
 import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat/client.js";
-import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service/runtime.js";
+import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service/pidfile.js";
 import { RESTART_EXIT_CODE, runSupervised } from "./supervisor.js";
 import type { McpServerStatus, WorkspaceAccess } from "../types.js";
 import type { SessionAccessors } from "../extensions/api.js";

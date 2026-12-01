@@ -107,7 +107,7 @@ features/trigger/               主动触发
 features/channel/               聊天渠道的作法（协议细节在 model/）
   wechat.ts                     微信 ClawBot 客户端与轮询：登录扫码、context_token 回复、typing、-14 到期
   qr.ts                         二维码编码器：byte 模式、纠错等级 L、版本 1–10、终端半块渲染（无依赖）
-features/service/runtime.ts     pidfile 协议（按端口、首行记录 + 次行 pid）与跨平台停进程
+features/service/pidfile.ts     pidfile 协议（按端口、首行记录 + 次行 pid）与跨平台停进程
 
 ── L3′ 拓展（extensions/）─────────────────────────────────────────────
 src/extensions/api.ts           插件契约：on / registerTool / registerCommand / registerMcpServer / registerTrigger / ctx
