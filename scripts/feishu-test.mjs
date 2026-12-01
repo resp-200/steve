@@ -118,8 +118,12 @@ function startFakeFeishu() {
 	const images = new Map();
 	const imageRequests = [];
 	const imageQueries = [];
-	// When on, a card 2.0 request is answered the way an old platform would.
+	// When set, a card 2.0 request is answered the way an old platform would —
+	// but only for its chat: a slow runner can still be finishing an *earlier*
+	// chat's card, and rejecting that one would confuse the test that is about to
+	// look for the retry.
 	let rejectCardV2 = false;
+	let rejectForMessage = undefined;
 	const rejectedCards = [];
 	const server = createServer((request, response) => {
 		const chunks = [];
@@ -157,7 +161,10 @@ function startFakeFeishu() {
 				// Tenants on an older platform reject card JSON 2.0 with 200621. The
 				// switch lets a test pretend to be one, so the 1.0 retry is exercised.
 				const isCardV2Request = parsed.msg_type === "interactive" && String(parsed.content ?? "").includes('"schema":"2.0"');
-				if (rejectCardV2 && isCardV2Request) {
+				// Replies are addressed by message id, not chat id, so that is what a
+				// scoped rejection has to match.
+				const repliedTo = /\/messages\/([^/]+)\/reply$/.exec(request.url ?? "")?.[1] ?? "";
+				if (rejectCardV2 && isCardV2Request && (rejectForMessage === undefined || decodeURIComponent(repliedTo) === rejectForMessage)) {
 					rejectedCards.push(parsed);
 					reply(200, { code: 200621, msg: "parse card json err" });
 					return;
@@ -217,8 +224,9 @@ function startFakeFeishu() {
 				imageRequests,
 				imageQueries,
 				rejectedCards,
-				rejectCardV2: (on) => {
+				rejectCardV2: (on, messageId) => {
 					rejectCardV2 = on;
+					rejectForMessage = messageId;
 				},
 			}),
 		);
@@ -514,7 +522,7 @@ try {
 		{ label: "code card run settled" },
 	).catch(() => false);
 	await sleepAsync(800);
-	fakeFeishu.rejectCardV2(true);
+	fakeFeishu.rejectCardV2(true, MESSAGE_ID);
 	const repliesBeforeFallback = fakeFeishu.replies.length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_feishu_card_code_fallback", text: codeCardRequest }));
 	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeFallback ? fakeFeishu.replies : false), { label: "card fallback reply" });
