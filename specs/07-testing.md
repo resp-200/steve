@@ -42,6 +42,7 @@
 | `npm run permission:test` | 8972（mock） | 8971、8973（两个 serve，分别测 workspace 与 full） |
 | `npm run mcp-hot:test` | — | 8974（serve；MCP fixture 是子进程，不占端口） |
 | `npm run skill:test` | 8976（mock） | 8975（serve）、8985（`--audience full` 的 serve，用来读工具原文） |
+| `npm run reminder:test` | 8978（mock） | 8977（serve） |
 | `npm run feishu:test` | 8943 | 8941（伪飞书 API）/ 8942、8944、8945、8947、8949（serve）/ 8946（假 WebSocket） |
 | `npm run admin:test` | 8951 | 8952（serve）、8953（伪 models API） |
 | `npm run projections:test` | — | — |

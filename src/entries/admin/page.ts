@@ -1086,22 +1086,27 @@ pre.code {
       <section class="view" id="view-schedules" hidden>
         <div class="page-head">
           <div>
-            <h1 class="page-title">定时任务</h1>
-            <p class="page-desc">定时任务 = cron 触发器 → 向目标流投递一条提示词 → 后台 run 执行；结果写入该流的事件日志，可在 <a href="/streams" target="_blank" rel="noopener">/streams</a> 查看或由网关转发。</p>
+            <h1 class="page-title">定时提醒</h1>
+            <p class="page-desc">和聊天里说「10 分钟后提醒我开会」是<b>同一份数据</b>：到点会跑一次，并把结果推回当初提要求的那个对话（飞书、微信，或这里的控制台）。在这里改动保存即生效，不用重启。</p>
           </div>
           <div class="page-actions">
-            <button type="button" class="btn primary" id="scheduleNewBtn">＋ 新增定时任务</button>
+            <button type="button" class="btn ghost" id="scheduleReloadBtn">刷新</button>
+            <button type="button" class="btn primary" id="scheduleNewBtn">＋ 新增提醒</button>
           </div>
+        </div>
+        <div class="banner warn" id="scheduleProblemBanner" hidden>
+          <div class="banner-title">配置文件有问题</div>
+          <ul class="plain-list" id="scheduleProblems"></ul>
         </div>
         <div class="table-wrap">
           <table class="data">
             <thead>
               <tr>
-                <th>名称</th>
-                <th>cron</th>
-                <th>时区</th>
-                <th>目标流</th>
-                <th>模式</th>
+                <th>提醒</th>
+                <th>时间</th>
+                <th>下次触发</th>
+                <th>推送目标</th>
+                <th>上次结果</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -1110,13 +1115,13 @@ pre.code {
             </tbody>
           </table>
         </div>
-        <div class="hint-line" id="scheduleFile">配置文件：.steve/watch.json</div>
+        <div class="hint-line" id="scheduleFile">配置文件：~/.steve/reminders.json</div>
 
         <div class="card card-pad mt" id="scheduleFormCard" hidden>
           <form id="scheduleForm" novalidate>
             <div class="card-head">
               <div>
-                <div class="card-title" id="scheduleFormTitle">新增定时任务</div>
+                <div class="card-title" id="scheduleFormTitle">新增提醒</div>
                 <div class="card-sub">cron 使用 5 段：分 时 日 月 周，例如 0 9 * * 1（每周一 09:00）。</div>
               </div>
               <button type="button" class="btn ghost small" id="scheduleCancelBtn">取消</button>
@@ -1135,26 +1140,16 @@ pre.code {
               <div class="field">
                 <label for="sc-timezone">时区（可选）</label>
                 <input id="sc-timezone" type="text" class="mono" placeholder="Asia/Shanghai" autocomplete="off">
-              </div>
-              <div class="field">
-                <label for="sc-target">目标流（必填）</label>
-                <input id="sc-target" type="text" class="mono" placeholder="12 位流 id 或自定义 token" autocomplete="off">
-              </div>
-              <div class="field">
-                <label for="sc-mode">模式</label>
-                <select id="sc-mode">
-                  <option value="background">background（后台，默认）</option>
-                  <option value="foreground">foreground（前台）</option>
-                </select>
+                <span class="hint">不填就用这台机器的时区。</span>
               </div>
               <div class="field full">
-                <label for="sc-prompt">提示词</label>
-                <textarea id="sc-prompt" placeholder="例如：总结今天的工作进展，并给出明天的建议。"></textarea>
+                <label for="sc-prompt">到点要做的事</label>
+                <textarea id="sc-prompt" placeholder="例如：整理今天的工作进展，并给出明天的建议。"></textarea>
               </div>
             </div>
             <div class="form-actions">
-              <button type="submit" class="btn primary" id="scheduleSaveBtn">保存定时任务</button>
-              <span class="muted small">保存后需重启服务生效。</span>
+              <button type="submit" class="btn primary" id="scheduleSaveBtn">保存提醒</button>
+              <span class="muted small">保存即生效；点完这一步就到的提醒，会在下一分钟触发。</span>
             </div>
           </form>
         </div>
@@ -1368,6 +1363,8 @@ pre.code {
     approvals: [],
     approvalsTimer: null,
     schedules: [],
+    reminderProblems: [],
+    reminderCounts: null,
     watchFile: "",
     editingScheduleName: "",
     system: null,
@@ -3174,8 +3171,12 @@ pre.code {
 
   function loadSchedules() {
     return api("/admin/api/schedules").then(function (data) {
-      state.schedules = data && Array.isArray(data.schedules) ? data.schedules : [];
-      state.watchFile = data && data.watchFile ? String(data.watchFile) : "";
+      // "reminders" is the current shape; "schedules" is the older watch.json one,
+      // still returned by an entry point that has no reminder store.
+      state.schedules = data && Array.isArray(data.reminders) ? data.reminders : data && Array.isArray(data.schedules) ? data.schedules : [];
+      state.watchFile = data && data.file ? String(data.file) : data && data.watchFile ? String(data.watchFile) : "";
+      state.reminderProblems = data && Array.isArray(data.problems) ? data.problems : [];
+      state.reminderCounts = data && data.counts ? data.counts : null;
       renderSchedules();
     }).catch(fail);
   }
@@ -3188,30 +3189,61 @@ pre.code {
     return null;
   }
 
+  function reminderWhen(item) {
+    if (item && item.kind === "cron") return "重复 " + display(item.cron) + "（" + display(item.timezone || "本机时区") + "）";
+    if (item && item.at) return formatClock(Number(item.at));
+    return display(item && item.cron);
+  }
+
+  /** A local "12-01 17:04" — short enough for a table cell. */
+  function formatClock(at) {
+    if (!at) return "—";
+    var date = new Date(Number(at));
+    if (isNaN(date.getTime())) return "—";
+    var pad = function (value) { return (value < 10 ? "0" : "") + value; };
+    return pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+  }
+
   function renderSchedules() {
     var fileLine = byId("scheduleFile");
-    if (fileLine) fileLine.textContent = "配置文件：" + (state.watchFile || ".steve/watch.json");
+    if (fileLine) fileLine.textContent = "配置文件：" + (state.watchFile || "~/.steve/reminders.json");
+    var counts = state.reminderCounts;
+    if (counts && fileLine) fileLine.textContent += "（待触发 " + counts.upcoming + " 条）";
+    var banner = byId("scheduleProblemBanner");
+    var problems = byId("scheduleProblems");
+    if (banner && problems) {
+      if (state.reminderProblems.length) {
+        banner.hidden = false;
+        problems.innerHTML = state.reminderProblems.map(function (item) {
+          return "<li>" + escapeHtml(String(item)) + "</li>";
+        }).join("");
+      } else {
+        banner.hidden = true;
+        problems.innerHTML = "";
+      }
+    }
     var rows = byId("scheduleRows");
     if (!rows) return;
     if (!state.schedules.length) {
-      rows.innerHTML = '<tr><td colspan="6"><div class="empty">还没有定时任务，点击右上角「新增定时任务」创建。</div></td></tr>';
+      rows.innerHTML = '<tr><td colspan="6"><div class="empty">还没有提醒。可以直接对 steve 说「10 分钟后提醒我开会」，或者点右上角「新增提醒」。</div></td></tr>';
       return;
     }
     var html = "";
     for (var index = 0; index < state.schedules.length; index++) {
       var schedule = state.schedules[index];
       var name = schedule.name === undefined || schedule.name === null ? "" : String(schedule.name);
-      var mode = schedule.mode === "foreground" ? "foreground" : "background";
       var actions = "";
-      actions += '<button type="button" class="btn primary small" data-act="run" data-name="' + escapeHtml(name) + '">立即运行</button>';
       actions += '<button type="button" class="btn secondary small" data-act="edit" data-name="' + escapeHtml(name) + '">编辑</button>';
       actions += '<button type="button" class="btn danger small" data-act="delete" data-name="' + escapeHtml(name) + '">删除</button>';
+      var channel = schedule.channel === "feishu" ? "飞书" : schedule.channel === "wechat" ? "微信" : "控制台";
+      var result = schedule.lastError ? badge("失败", "danger") : schedule.lastFiredAt ? badge("已送出", "ok") : '<span class="muted small">尚未触发</span>';
+      if (schedule.lastFiredAt) result += ' <span class="muted small">' + escapeHtml(formatClock(schedule.lastFiredAt)) + "</span>";
       html += "<tr>";
-      html += '<td class="cell-strong">' + escapeHtml(display(name)) + "</td>";
-      html += '<td class="cell-mono">' + escapeHtml(display(schedule.cron)) + "</td>";
-      html += '<td class="cell-mono">' + escapeHtml(display(schedule.timezone)) + "</td>";
-      html += '<td class="cell-mono">' + escapeHtml(display(schedule.targetStream)) + "</td>";
-      html += "<td>" + badge(mode, mode === "foreground" ? "warn" : "info") + "</td>";
+      html += '<td class="cell-strong">' + escapeHtml(display(schedule.prompt || name)) + '<div class="muted small cell-mono">' + escapeHtml(name) + "</div></td>";
+      html += '<td class="cell-mono">' + escapeHtml(reminderWhen(schedule)) + "</td>";
+      html += '<td class="cell-mono">' + escapeHtml(formatClock(schedule.nextAt)) + "</td>";
+      html += "<td>" + badge(channel, schedule.channel === "console" ? "info" : "ok") + "</td>";
+      html += "<td>" + result + (schedule.lastError ? '<div class="muted small">' + escapeHtml(String(schedule.lastError)) + "</div>" : "") + "</td>";
       html += '<td><div class="cell-actions">' + actions + "</div></td>";
       html += "</tr>";
     }
@@ -3239,7 +3271,7 @@ pre.code {
     if (!card) return;
     card.hidden = false;
     var title = byId("scheduleFormTitle");
-    if (title) title.textContent = state.editingScheduleName ? "编辑定时任务" : "新增定时任务";
+    if (title) title.textContent = state.editingScheduleName ? "编辑提醒" : "新增提醒";
     var nameInput = byId("sc-name");
     if (nameInput) {
       nameInput.value = schedule ? String(schedule.name || "") : "";
@@ -3251,10 +3283,6 @@ pre.code {
     if (cronInput) cronInput.value = schedule ? String(schedule.cron || "") : "";
     var timezoneInput = byId("sc-timezone");
     if (timezoneInput) timezoneInput.value = schedule ? String(schedule.timezone || "") : "";
-    var targetInput = byId("sc-target");
-    if (targetInput) targetInput.value = schedule ? String(schedule.targetStream || "") : "";
-    var modeInput = byId("sc-mode");
-    if (modeInput) modeInput.value = schedule && schedule.mode === "foreground" ? "foreground" : "background";
     var promptInput = byId("sc-prompt");
     if (promptInput) promptInput.value = schedule ? String(schedule.prompt || "") : "";
     try {
@@ -3282,37 +3310,24 @@ pre.code {
       toast("cron 需要 5 段：分 时 日 月 周", "error");
       return;
     }
-    var targetStream = valueOf("sc-target").trim();
-    if (!targetStream) {
-      toast("请填写目标流（12 位 id 或自定义 token）", "error");
-      return;
-    }
     var prompt = valueOf("sc-prompt").trim();
     if (!prompt) {
-      toast("请填写提示词", "error");
+      toast("请填写到点要做的事", "error");
       return;
     }
-    var mode = valueOf("sc-mode") || "background";
-    var body = {
-      name: name,
-      cron: cron,
-      prompt: prompt,
-      targetStream: targetStream,
-      mode: mode
-    };
+    var body = { name: name, cron: cron, prompt: prompt };
     var timezone = valueOf("sc-timezone").trim();
     if (timezone) body.timezone = timezone;
     var button = byId("scheduleSaveBtn");
     setBusy(button, true, "保存中…");
     api("/admin/api/schedules/save", { method: "POST", body: body }).then(function (data) {
       setBusy(button, false);
-      closeScheduleForm();
-      if (data && data.restartRequired === false) {
-        toast("定时任务已保存", "success");
-      } else {
-        toast("定时任务已保存，需重启服务生效", "success");
-        showRestartBanner();
+      if (data && data.ok === false) {
+        toast(String(data.error || "保存失败"), "error");
+        return undefined;
       }
+      closeScheduleForm();
+      toast("提醒已保存，下一分钟起生效", "success");
       return loadSchedules();
     }).catch(function (error) {
       setBusy(button, false);
@@ -3322,14 +3337,13 @@ pre.code {
 
   function deleteSchedule(name) {
     if (!name) return;
-    if (!window.confirm("确定删除定时任务「" + name + "」吗？")) return;
+    if (!window.confirm("确定删除提醒「" + name + "」吗？删掉之后到点就不会再通知了。")) return;
     api("/admin/api/schedules/delete", { method: "POST", body: { name: name } }).then(function (data) {
-      if (data && data.restartRequired === false) {
-        toast("定时任务已删除", "success");
-      } else {
-        toast("定时任务已删除，需重启服务生效", "success");
-        showRestartBanner();
+      if (data && data.ok === false) {
+        toast(String(data.error || "删除失败"), "error");
+        return undefined;
       }
+      toast("提醒已删除", "success");
       return loadSchedules();
     }).catch(fail);
   }
@@ -3762,6 +3776,10 @@ pre.code {
       else if (testId) testSearch(testId);
     });
 
+    var scheduleReloadBtn = byId("scheduleReloadBtn");
+    if (scheduleReloadBtn) scheduleReloadBtn.addEventListener("click", function () {
+      void loadSchedules();
+    });
     var scheduleNewBtn = byId("scheduleNewBtn");
     if (scheduleNewBtn) scheduleNewBtn.addEventListener("click", function () {
       openScheduleForm(null);

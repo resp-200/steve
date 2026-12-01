@@ -44,7 +44,24 @@ import type { AgentTool } from "../features/contract.js";
 import { createLogger, defaultLogDir, isLogLevel, type LogLevel } from "../features/logging.js";
 import { DEFAULT_POLICIES, project, type Audience, type ProjectionHooks } from "../features/session/projection.js";
 import { snapshotEnvironment } from "../features/environment.js";
-import { createTriggerEngine, type TriggerEngine } from "../features/trigger/engine.js";
+import {
+	REMINDERS_FILE,
+	describeReminder,
+	describeReminders,
+	noteReminderOutcome,
+	parseReminderInput,
+	readReminders,
+	reminderCounts,
+	readReminderSentence,
+	reminderTrigger,
+	removeReminder,
+	cronOf,
+	addReminder,
+	type Reminder,
+} from "../features/reminder/schedule.js";
+import { deliverReminder, type ReminderDeliverers } from "../features/reminder/delivery.js";
+import { createTriggerEngine, type TriggerEngine, type TriggerRegistration } from "../features/trigger/engine.js";
+import { nextCronTime, parseCron } from "../features/trigger/schedule.js";
 import type { StreamEvent } from "../features/events.js";
 import { createSendCardTool } from "../features/tools/feishu-card.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../features/agent/worker.js";
@@ -782,6 +799,64 @@ async function main(): Promise<void> {
 	};
 
 	/**
+	 * Where the conversation being answered right now lives.
+	 *
+	 * A reminder set from Feishu has to be delivered to that chat, and a tool has
+	 * no idea which chat it is running for. The channel handlers set this before
+	 * starting a run, and `schedule_reminder` reads it when it saves — which is
+	 * also why the tools can stay a built-in plugin with no knowledge of channels.
+	 */
+	let currentDelivery: { channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string } | undefined;
+	const deliveries = new Map<string, { channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string; at: number }>();
+	const DELIVERY_TTL_MS = 7 * 24 * 60 * 60_000;
+	/** The channel a reminder should answer on for a given conversation key. */
+	const setDelivery = (key: string, delivery: { channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string }): void => {
+		currentDelivery = delivery;
+		deliveries.set(key, { ...delivery, at: Date.now() });
+		if (deliveries.size > 200) {
+			const cutoff = Date.now() - DELIVERY_TTL_MS;
+			for (const [existing, entry] of deliveries) if (entry.at < cutoff) deliveries.delete(existing);
+		}
+	};
+
+	/**
+	 * Sets a reminder from a chat, without spending a model turn.
+	 *
+	 * "10 分钟后提醒我开会" is a sentence a person will type at a chat bot, and
+	 * routing it through the model costs a provider call for something a parser
+	 * can read. It is only an optimisation: anything this does not recognise goes
+	 * to the model, which has the same tool and will write the same reminder.
+	 *
+	 * Returns the reply when it handled the message, `undefined` when the caller
+	 * should start a run.
+	 */
+	const handleReminderRequest = async (
+		text: string,
+		route: { channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string },
+	): Promise<string | undefined> => {
+		const parsed = readReminderSentence(text);
+		if (parsed === undefined) return undefined;
+		if (parsed.list) {
+			const snapshot = await readReminders();
+			return describeReminders(snapshot.reminders);
+		}
+		if (parsed.cancel !== undefined) {
+			const removed = await removeReminder(parsed.cancel);
+			return removed ? `已取消提醒 ${parsed.cancel}。` : `没有叫「${parsed.cancel}」的提醒，可以发「看提醒」看现有的。`;
+		}
+		const built = parseReminderInput({
+			prompt: parsed.prompt ?? "",
+			...(parsed.in !== undefined ? { in: parsed.in } : {}),
+			...(parsed.at !== undefined ? { at: parsed.at } : {}),
+			...(parsed.cron !== undefined ? { cron: parsed.cron } : {}),
+			deliverTo: route,
+		});
+		if (built.reminder === undefined) return `这条提醒没定成：${built.problem ?? "说不清楚"}`;
+		const saved = await addReminder(built.reminder);
+		return `已经定好了：${describeReminder(saved)}\n到点会把结果发到这个对话。`;
+	};
+
+	/**
 	 * Runs a plugin command sent from a chat channel, e.g. `/mcp`.
 	 *
 	 * Chat is text-only, so a slash command is the only way to ask about the
@@ -816,6 +891,12 @@ async function main(): Promise<void> {
 			await feishuClient.replyText(message.messageId, commandReply);
 			return;
 		}
+		const reminderReply = await handleReminderRequest(message.text, { channel: "feishu", key: message.chatId });
+		if (reminderReply !== undefined) {
+			await feishuClient.replyText(message.messageId, reminderReply);
+			return;
+		}
+		setDelivery(`feishu:${message.chatId}`, { channel: "feishu", key: message.chatId });
 		const streamId = streamIdForChat(message.chatId);
 		const existing = await log2.read(streamId);
 		if (existing.length === 0) {
@@ -988,6 +1069,21 @@ async function main(): Promise<void> {
 	];
 	const channelNotifier = createChannelNotifier({ broker: approvals, logger: log, channels: approvalChannels, routes: approvalRoutes });
 
+	// A reminder answers in the chat that asked for it. The clients are captured
+	// here rather than declared up front because whether a channel is on is only
+	// known once its login has been read.
+	const reminderDeliverers: ReminderDeliverers = {
+		feishu: async (delivery, text) => {
+			if (feishuClient === undefined) throw new Error("feishu is not on");
+			await feishuClient.sendText(delivery.key, text);
+		},
+		wechat: async (delivery, text) => {
+			if (wechatClient === undefined) throw new Error("wechat is not on");
+			if (delivery.contextToken === undefined) throw new Error("no context token for that conversation (it has expired; message the bot once)");
+			await wechatClient.sendText({ to: delivery.key, contextToken: delivery.contextToken, text });
+		},
+	};
+
 	const replyToWechat = async (event: WechatEvent): Promise<void> => {
 		if (wechatClient === undefined) return;
 		if (event.kind === "ignored") {
@@ -1014,6 +1110,12 @@ async function main(): Promise<void> {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: commandReply });
 			return;
 		}
+		const reminderReply = await handleReminderRequest(event.text, { channel: "wechat", key: event.userId, contextToken: event.contextToken });
+		if (reminderReply !== undefined) {
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: reminderReply });
+			return;
+		}
+		setDelivery(`wechat:${event.userId}`, { channel: "wechat", key: event.userId, contextToken: event.contextToken });
 		const streamId = wechatStreamId(event.userId);
 		const existing = await log2.read(streamId);
 		if (existing.length === 0) {
@@ -1116,46 +1218,195 @@ async function main(): Promise<void> {
 	// Holds the listener; without it a failed poll would be an unhandled rejection.
 	void wechatLoop;
 
-	// Watch triggers fire `user.message` events; the worker is pulled in by them.
+
+	// ---- watch triggers and reminders -----------------------------------------
+	//
+	// A trigger (or a reminder, which is a cron trigger with a delivery target)
+	// fires by appending `[watch:<name>] …` to a stream. This is where that
+	// message becomes a run — and, for a reminder, where the run's answer finds
+	// its way back to the chat that asked for it.
+	//
+	// The engine used to exist only with `--watch`, which meant a personal agent
+	// that was started normally had no scheduler at all. Reminders need it
+	// always, so it is always created; the plugin triggers are still gated by the
+	// flag because they can come from anywhere the workspace names.
 	const claims = new Set<number>();
 	const triggerUnsubscribes: (() => void)[] = [];
-	let engine: TriggerEngine | undefined;
-	if (parsed.watch) {
-		const webhookNeedsSecret = !isLoopback(parsed.host);
-		engine = createTriggerEngine({ log: log2, cwd, roots: workspace.roots, logger: log });
-		for (const registration of extensions.triggers) {
-			if (webhookNeedsSecret && registration.spec.kind === "webhook" && registration.spec.secret === undefined) {
-				process.stderr.write(`steve-serve: trigger "${registration.name}" needs a secret when listening outside loopback\n`);
-				process.exit(2);
-			}
+	const subscribedTargets = new Set<string>();
+	// A reminder fires through whichever engine is here, so `--no-watch` no longer
+	// turns scheduling off wholesale; it keeps `/hooks/*` closed, which is the flag's
+	// documented meaning (nothing outside the workspace can start a run).
+	const engine: TriggerEngine = createTriggerEngine({ log: log2, cwd, roots: workspace.roots, logger: log });
+	const reminderByName = new Map<string, Reminder>();
+	const reminderArmed = new Set<string>();
+	const pluginArmed = new Set<string>();
+	/** The engine's own unregister handle, one per armed registration. */
+	const armedDisposers = new Map<string, () => void>();
+	const remindersFileForLog = join(steveHomeDir(), REMINDERS_FILE);
+	/** The next instant a reminder will fire, for the console's "when" column. */
+	const nextReminderAt = (reminder: Reminder): number | undefined => {
+		if (reminder.kind === "once") return reminder.at;
+		try {
+			const spec = parseCron(cronOf(reminder));
+			return nextCronTime(spec, Date.now(), reminder.timezone);
+		} catch {
+			return undefined;
+		}
+	};
+
+	/** `${mtime}:${size}` of the reminder file, recording it as the last seen stamp. */
+	const remindersStampOf = (): string => {
+		try {
+			const info = statSync(remindersFileForLog);
+			return `${info.mtimeMs}:${info.size}`;
+		} catch {
+			return "missing";
+		}
+	};
+	let remindersLoading: Promise<void> | undefined;
+	let remindersStamp = "";
+	/** Armed while the file watcher is set up; releases it on shutdown. */
+	let remindersRewatch: (() => void) | undefined;
+
+	/**
+	 * Starts the run a fired trigger asked for, and delivers its answer back where
+	 * the trigger came from. `delivery` is only set for reminders.
+	 */
+	const startWatchRun = async (registration: TriggerRegistration, event: StreamEvent): Promise<void> => {
+		const streamId = event.streamId;
+		const reminder = reminderByName.get(registration.name);
+		const text = event.type === "user.message" ? event.text : "";
+		const submitted = await worker.submit(streamId, { text, append: false }, registration.mode);
+		if (reminder === undefined) return;
+		if (!submitted.accepted) {
+			const detail = `could not start the run: ${submitted.reason ?? "busy"}`;
+			log(`[reminder ${reminder.name}] ${detail}`);
+			await noteReminderOutcome(reminder.name, { error: detail });
+			return;
+		}
+		const terminal = await worker.wait(submitted.runId);
+		const events = await log2.read(streamId, event.seq + 1);
+		const body = composeFeishuReply(events, terminal);
+		const outcome = await deliverReminder(reminder, body, reminderDeliverers);
+		log(`[reminder ${reminder.name}] ${terminal.status} · ${outcome.delivered ? "delivered" : "NOT delivered"} (${outcome.detail})`);
+		await noteReminderOutcome(reminder.name, outcome.delivered ? { firedAt: Date.now() } : { firedAt: Date.now(), error: outcome.detail });
+	};
+
+	/**
+	 * Watches a reminder's target stream for the message its own trigger wrote.
+	 *
+	 * Subscribing for the whole lifetime of the service (instead of only while a
+	 * trigger is registered) is what makes a reminder work the moment it is saved:
+	 * the stream exists as soon as the run starts, and the engine registers the
+	 * trigger a moment later.
+	 */
+	const subscribeTarget = (registration: TriggerRegistration): void => {
+		if (typeof registration.targetStream !== "string") return;
+		const streamId = registration.targetStream;
+		if (subscribedTargets.has(streamId)) return;
+		subscribedTargets.add(streamId);
+		void log2.read(streamId).then((events) => {
+			const from = (events.at(-1)?.seq ?? 0) + 1;
+			const unsubscribe = log2.subscribe(streamId, from, (event) => {
+				if (event.type !== "user.message") return;
+				if (!String(event.text).startsWith("[watch:")) return;
+				if (claims.has(event.seq)) return;
+				claims.add(event.seq);
+				const name = /^\[watch:([^\]]+)\]/.exec(String(event.text))?.[1] ?? "";
+				const reminder = reminderByName.get(name);
+				const owner: TriggerRegistration | undefined =
+					reminder !== undefined ? reminderTrigger(reminder) : extensions.triggers.find((entry) => entry.name === name);
+				if (owner === undefined) {
+					log(`[watch] ${name} fired but is no longer registered; ignoring`);
+					return;
+				}
+				void startWatchRun(owner, event).catch((error: unknown) => {
+					log(`[watch] ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+				});
+			});
+			triggerUnsubscribes.push(unsubscribe);
+		});
+	};
+
+	/** Arms every registered trigger; called once and again after a reminder save. */
+	const armRegistrations = (registrations: readonly TriggerRegistration[], kind: "reminder" | "plugin"): void => {
+		if (engine === undefined) return;
+		const armed = kind === "reminder" ? reminderArmed : pluginArmed;
+		for (const registration of registrations) {
+			if (armed.has(registration.name)) continue;
 			try {
-				engine.register(registration);
+				armedDisposers.set(registration.name, engine.register(registration));
 			} catch (error) {
 				log(`skipping trigger "${registration.name}": ${error instanceof Error ? error.message : String(error)}`);
+				continue;
+			}
+			armed.add(registration.name);
+			subscribeTarget(registration);
+		}
+	};
+
+	/** Drops a registration the engine no longer has a use for. */
+	const disarmRegistration = (name: string): void => {
+		if (!armedDisposers.has(name)) {
+			reminderArmed.delete(name);
+			pluginArmed.delete(name);
+			return;
+		}
+		const dispose = armedDisposers.get(name);
+		armedDisposers.delete(name);
+		reminderArmed.delete(name);
+		pluginArmed.delete(name);
+		try {
+			dispose?.();
+		} catch {
+			// Already gone, which is the same end state.
+		}
+	};
+
+	/**
+	 * Reads `~/.steve/reminders.json` and makes the engine match it.
+	 *
+	 * This is the single path both writers go through — the model's
+	 * `schedule_reminder` tool and the console's 「定时任务」 page — so either way
+	 * the change is live on the next minute, with no restart.
+	 */
+	const loadReminders = async (reason: string): Promise<void> => {
+		if (engine === undefined) return;
+		const snapshot = await readReminders();
+		for (const problem of snapshot.problems) log(`[reminder] ${problem}`);
+		const next = new Map<string, Reminder>();
+		for (const reminder of snapshot.reminders) {
+			try {
+				const registration = reminderTrigger(reminder);
+				next.set(reminder.name, reminder);
+				const before = reminderByName.get(reminder.name);
+				// A changed schedule has to replace the armed timer: keeping the old
+				// one would fire at the time the person just edited away.
+				if (before !== undefined && (before.cron !== reminder.cron || before.timezone !== reminder.timezone)) {
+					disarmRegistration(reminder.name);
+				}
+				armRegistrations([registration], "reminder");
+			} catch (error) {
+				log(`[reminder] skipping "${reminder.name}": ${error instanceof Error ? error.message : String(error)}`);
+				disarmRegistration(reminder.name);
 			}
 		}
-		const subscribeTarget = (streamId: string, mode: "foreground" | "background"): void => {
-			const last = log2.listStreams !== undefined ? undefined : undefined;
-			void last;
-			void log2.read(streamId).then((events) => {
-				const from = (events.at(-1)?.seq ?? 0) + 1;
-				const unsubscribe = log2.subscribe(streamId, from, (event) => {
-					if (event.type !== "user.message") return;
-					if (!String(event.text).startsWith("[watch:")) return;
-					if (claims.has(event.seq)) return;
-					claims.add(event.seq);
-					void worker.submit(streamId, { text: event.text, append: false }, mode);
-				});
-				triggerUnsubscribes.push(unsubscribe);
-			});
-		};
-		for (const registration of extensions.triggers) {
-			if (typeof registration.targetStream === "string") subscribeTarget(registration.targetStream, registration.mode);
+		for (const name of [...reminderArmed]) {
+			if (!next.has(name)) disarmRegistration(name);
 		}
-		// Give the subscriptions a tick to attach before the first fires can happen.
-		await new Promise((resolveTick) => setTimeout(resolveTick, 0));
-		await engine.start();
-	}
+		reminderByName.clear();
+		for (const [name, reminder] of next) reminderByName.set(name, reminder);
+		log(`[reminder] ${reason}: ${next.size} reminder(s) armed (${remindersFileForLog})`);
+	};
+
+	/** Serialises reloads: a file change and a console save can land together. */
+	const reloadReminders = (reason: string): Promise<void> => {
+		const next = (remindersLoading ?? Promise.resolve()).then(() => loadReminders(reason)).catch((error: unknown) => {
+			log(`[reminder] could not reload: ${error instanceof Error ? error.message : String(error)}`);
+		});
+		remindersLoading = next;
+		return next;
+	};
 
 	const routes: HttpRoute[] = [
 		{
@@ -1240,6 +1491,18 @@ async function main(): Promise<void> {
 					exchange.json(202, { runId: `command-${appended.first}`, command: true, reply: commandReply });
 					return;
 				}
+				setDelivery(`console:${streamId}`, { channel: "console", key: streamId });
+				// Same shortcut as the chats: "1 分钟后提醒我开会" is a sentence the
+				// API and the console also send, and it needs no model turn.
+				const reminderReply = await handleReminderRequest(body.text, { channel: "console", key: streamId });
+				if (reminderReply !== undefined) {
+					const appended = await log2.append(streamId, [
+						{ type: "user.message", text: body.text },
+						{ type: "run.turn.settled", runId: `command-${Date.now().toString(36)}`, message: { role: "assistant", content: [{ type: "text", text: reminderReply }] } },
+					]);
+					exchange.json(202, { runId: `command-${appended.first}`, command: true, reply: reminderReply });
+					return;
+				}
 				const submitted = await worker.submit(streamId, { text: body.text, ...(images !== undefined ? { images } : {}) }, "foreground");
 				if (!submitted.accepted) {
 					exchange.json(400, { error: submitted.reason ?? "not accepted" });
@@ -1294,7 +1557,7 @@ async function main(): Promise<void> {
 			method: "POST",
 			path: "/hooks/:name",
 			handle: async (exchange) => {
-				if (engine === undefined) {
+				if (!parsed.watch) {
 					exchange.json(404, { error: "watch disabled" });
 					return;
 				}
@@ -1363,6 +1626,61 @@ async function main(): Promise<void> {
 				},
 				pendingApprovals: () => approvals.pending(),
 				answerApproval: (id, choice) => approvals.answer({ id, choice: choice as ApprovalChoice }),
+				// Reminders: the console edits the same file the model's tools write,
+				// and every save goes through the same re-arm the file watcher uses —
+				// so a reminder typed here fires on the next minute, not the next boot.
+				remindersState: async () => {
+					const snapshot = await readReminders();
+					return {
+						file: snapshot.file,
+						problems: snapshot.problems,
+						counts: reminderCounts(snapshot.reminders),
+						reminders: snapshot.reminders.map((reminder) => ({
+							name: reminder.name,
+							kind: reminder.kind,
+							cron: reminder.cron,
+							timezone: reminder.timezone,
+							prompt: reminder.prompt,
+							...(reminder.at !== undefined ? { at: reminder.at } : {}),
+							targetStream: reminder.targetStream,
+							channel: reminder.deliverTo.channel,
+							key: reminder.deliverTo.key,
+							...(reminder.lastFiredAt !== undefined ? { lastFiredAt: reminder.lastFiredAt } : {}),
+							...(reminder.lastError !== undefined ? { lastError: reminder.lastError } : {}),
+							nextAt: nextReminderAt(reminder),
+							description: describeReminder(reminder),
+						})),
+					};
+				},
+				saveReminder: async (operation) => {
+					if (operation.action === "delete") {
+						const removed = await removeReminder(operation.name);
+						if (!removed) return { ok: false as const, error: `没有叫「${operation.name}」的提醒` };
+						remindersStamp = remindersStampOf();
+						await reloadReminders("console delete");
+						return { ok: true as const };
+					}
+					const built = parseReminderInput({
+						name: operation.name,
+						prompt: operation.prompt ?? "",
+						cron: operation.cron ?? "",
+						...(operation.timezone !== undefined ? { timezone: operation.timezone } : {}),
+						// The console shows one form for every reminder, so a new one starts
+						// on the console tab and can be pointed at a chat later.
+						deliverTo: { channel: "console", key: `reminder-${operation.name}` },
+					});
+					if (built.reminder === undefined) return { ok: false as const, error: built.problem ?? "这条提醒不成立" };
+					// Keep the delivery of an existing reminder: editing the text of a
+					// reminder set from Feishu must not silently move it to the console.
+					const existing = (await readReminders()).reminders.find((reminder) => reminder.name === operation.name);
+					await addReminder({
+						...built.reminder,
+						...(existing !== undefined ? { deliverTo: existing.deliverTo, targetStream: existing.targetStream, createdAt: existing.createdAt } : {}),
+					});
+					remindersStamp = remindersStampOf();
+					await reloadReminders("console save");
+					return { ok: true as const };
+				},
 				// MCP: the console lists what the file declares plus what the manager
 				// actually connected, and a save goes through the same reload the file
 				// watcher uses — so "saved" and "took effect" are the same moment.
@@ -1468,6 +1786,9 @@ async function main(): Promise<void> {
 		get mcp() {
 			return mcpStatuses;
 		},
+		get delivery() {
+			return currentDelivery;
+		},
 		stats: () => ({
 			turns: 0,
 			userMessages: 0,
@@ -1478,6 +1799,40 @@ async function main(): Promise<void> {
 		reset: () => {},
 	};
 	extensions.attachSession(sessionView);
+
+	// ---- reminders: arm what is on disk, then follow the file -----------------
+	//
+	// The engine is started unconditionally: a reminder set from a chat has to
+	// fire whether or not `--watch` was passed, because "remind me" is the most
+	// ordinary thing a personal agent is asked to do. Plugin triggers keep their
+	// own gate below.
+	await engine.start();
+	if (parsed.watch) {
+		const webhookNeedsSecret = !isLoopback(parsed.host);
+		const pluginRegistrations: TriggerRegistration[] = [];
+		for (const registration of extensions.triggers) {
+			if (webhookNeedsSecret && registration.spec.kind === "webhook" && registration.spec.secret === undefined) {
+				process.stderr.write(`steve-serve: trigger "${registration.name}" needs a secret when listening outside loopback\n`);
+				process.exit(2);
+			}
+			pluginRegistrations.push(registration);
+		}
+		armRegistrations(pluginRegistrations, "plugin");
+	}
+	await reloadReminders("boot");
+	{
+		const remindersPath = remindersFileForLog;
+		remindersStamp = remindersStampOf();
+		watchFile(remindersPath, { interval: 1_000, persistent: false }, () => {
+			// Saving from the console or from the tools updates the stamp itself, so
+			// the watcher stays quiet about a change this process just made.
+			const stamp = remindersStampOf();
+			if (stamp === remindersStamp) return;
+			remindersStamp = stamp;
+			void reloadReminders("file changed");
+		});
+		remindersRewatch = () => unwatchFile(remindersPath);
+	}
 
 	// Started only once the first load is done, so an edit that lands during boot
 	// waits rather than racing the initial connect.
@@ -1571,6 +1926,8 @@ async function main(): Promise<void> {
 		channelNotifier.stop();
 		disposeApprovals();
 		closeSkillsWatcher();
+		remindersRewatch?.();
+		remindersRewatch = undefined;
 		longConnection?.stop();
 		// The poll only checks this between requests, so it can lag by one long poll
 		// (up to 40s). It is not awaited: a shutdown must not wait on ClawBot.

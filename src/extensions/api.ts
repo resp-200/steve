@@ -71,6 +71,12 @@ export interface SessionAccessors {
 	readonly contextWindow: number;
 	/** MCP servers configured for this session, with their connection status. */
 	readonly mcp: McpServerStatus[];
+	/**
+	 * Where the conversation currently being answered lives, when the front end
+	 * knows: a reminder set in a chat has to answer in that chat, and a tool has
+	 * no other way to find out which chat it is running for.
+	 */
+	readonly delivery?: { channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string };
 	stats(): AgentStats;
 	/** Forgets the transcript (used by a `/new`-style command). */
 	reset(): void;

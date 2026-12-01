@@ -679,7 +679,7 @@ export function createTriggerEngine(options: {
 
 ```bash
 steve-serve                       # 常驻：总线 + worker + 触发器 + HTTP 订阅（默认 127.0.0.1:8892）
-steve-serve --no-watch            # 不启动触发器
+steve-serve --no-watch            # 不加载 watch.json 的触发器（提醒仍然到点）
 steve-serve --audience user       # 默认投影档位
 steve-serve --port 8892 --token … # 与 steve-acp 相同的 token 语义
 ```

@@ -105,8 +105,11 @@ features/web/                   联网
   config.ts                     联网配置的读写（控制台「联网搜索」用的那一份）
   html-to-markdown.ts           手写 HTML→markdown 转换（零依赖，认不出的页面降级为纯文本）
 features/trigger/               主动触发
-  engine.ts                     predicate / fs / cron / webhook -> trigger.fired + 带前缀的 user.message
+  engine.ts                     predicate / fs / cron / webhook -> trigger.fired + 带前缀的 user.message（cron 用分段等待，避开 32 位定时器上限）
   schedule.ts                   cron 5 段解析与下次时间、glob 匹配、路径收敛
+features/reminder/              定时提醒（到点说一句话，并推回说这句话的渠道）
+  schedule.ts                   `~/.steve/reminders.json`：输入解析、一次性时间转 cron、读任务书重新武装
+  delivery.ts                   投递抽象：飞书 / 微信 / 控制台，失败写进 lastError 而不抛错
 features/channel/               聊天渠道的作法（协议细节在 model/）
   wechat.ts                     微信 ClawBot 客户端与轮询：登录扫码、context_token 回复、typing、-14 到期
   qr.ts                         二维码编码器：byte 模式、纠错等级 L、版本 1–10、终端半块渲染（无依赖）

@@ -5,6 +5,7 @@
 - 事件日志（`~/.steve/streams/`，JSONL，真相）；
 - 运行执行器（worker：一次输入 -> 一次性 Agent -> run 生命周期事件）；
 - 触发器（`~/.steve/watch.json`：事件谓词 / 文件 / 定时 / webhook）；
+- 定时提醒（`~/.steve/reminders.json`：到点跑一轮，并把结果推回建提醒的那个渠道，热加载，见 [docs/reminders.md](../docs/reminders.md)）；
 - HTTP + SSE 接口（给任意前端用，不要求编辑器或 ACP 客户端）。
 
 前端拿到的是同一套事件词表（`features/events.ts`），只是**按受众投影**过：
@@ -16,7 +17,7 @@
 steve-serve                     # 127.0.0.1:8892，读 ~/.steve/streams 与 ~/.steve/watch.json
 steve-serve --port 8892 --token "$STEVE_TOKEN"
 steve-serve --audience full     # SSE 给完整事件（排查用；会对前端暴露工具参数）
-steve-serve --no-watch          # 不加载 watch.json（只做流 + 执行器）
+steve-serve --no-watch          # 不加载 watch.json 的触发器（只做流 + 执行器 + 定时提醒）
 ```
 
 开发时：`npm run serve:dev -- --port 8892`；构建后：`npm run serve`。
@@ -32,7 +33,7 @@ steve-serve --no-watch          # 不加载 watch.json（只做流 + 执行器�
 | `--audience <user\|full>` | `user` | SSE 的投影档位 |
 | `--access <none\|read\|write\|exec>` | `exec` | 工具可用的本地能力（路径收敛仍按 workspace roots） |
 | `--streams-dir <path>` | `~/.steve/streams` | 事件日志目录 |
-| `--no-watch` | 关 | 不启动触发器 |
+| `--no-watch` | 关 | 不加载 `~/.steve/watch.json` 里的触发器，`POST /hooks/*` 一并关掉（定时提醒不受影响，它是常驻的） |
 | `--no-feishu` | 关 | 不接飞书（默认在 `FEISHU_APP_ID`/`SECRET` 存在时启用） |
 | `--no-wechat` | 关 | 不接微信（默认在 `~/.steve/wechat.json` 存在时启用） |
 | `--supervised` | 关 | 自己套一层看管：子进程以退出码 75 退出时重新拉起（`steve start` 默认就是这样起的） |
@@ -262,7 +263,7 @@ agent 在本机有 shell 权限，所以默认**只回答扫码的那个号**：
   等前端调 `POST /streams/:id/approvals` 放行；默认 10 分钟无响应按拒绝处理（run 不会被静默放行）。
 - webhook 触发器在 `~/.steve/watch.json` 里配 `secret` 后按 `X-Signature: HMAC-SHA256(secret, body)` 校验；
   监听非回环地址时**没有 secret 的 webhook 触发器会被拒绝加载**。
-- `--no-watch` 时 `POST /hooks/*` 一律 `404 {"error":"watch disabled"}`。
+- `--no-watch` 时 `POST /hooks/*` 一律 `404 {"error":"watch disabled"}`；`~/.steve/reminders.json` 里的提醒仍然会到点触发——「提醒我」是个人助手最普通的需求，不该挂在 watch 开关上。
 
 `~/.steve/watch.json` 示例（与 `docs/personal-agent.md` §5.5 一致）：
 
