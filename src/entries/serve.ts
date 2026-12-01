@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { compactionEventFor } from "../features/compaction.js";
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, watchFile, unwatchFile, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
@@ -27,6 +27,8 @@ import {
 import { DEFAULT_PERMISSION_SETTINGS } from "../features/admin-config.js";
 import { describePolicy, policyFrom, type PermissionPolicy, type PermissionSettings } from "../features/access-policy.js";
 import { describeModel, placeholderConfig, publicState, resolveLiveModelConfig, type ModelConfigState, type PublicModelConfigState } from "../features/live-config.js";
+import { createMcpManager, type McpManager, type McpReloadResult } from "../features/mcp-manager.js";
+import { coerceMcpEntry, mcpConfigPath, readMcpConfig, specsFromConfig, writeMcpConfig, type McpConfigSnapshot, type McpFileEntry } from "../features/mcp-config.js";
 import { assembleAgent } from "../features/agent-assembly.js";
 import type { AgentTool } from "../features/contract.js";
 import { createLogger, defaultLogDir, isLogLevel, type LogLevel } from "../features/logging.js";
@@ -70,7 +72,8 @@ import {
 import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat.js";
 import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service-runtime.js";
 import { RESTART_EXIT_CODE, runSupervised } from "./supervisor.js";
-import type { WorkspaceAccess } from "../types.js";
+import type { McpServerStatus, WorkspaceAccess } from "../types.js";
+import type { SessionAccessors } from "../extensions/api.js";
 
 const HELP = `steve-serve ${VERSION} — 长驻进程：流 + 执行器 + Watch + HTTP/SSE
 
@@ -241,6 +244,14 @@ function parseArgv(argv: readonly string[]): ServeOptions | "help" | "version" {
 	}
 	return options;
 }
+
+/**
+ * How long `shutdown` waits for in-flight runs before exiting anyway.
+ *
+ * Long enough that an ordinary turn gets to finish writing its transcript; short
+ * enough to stay well inside the 15s `steve-reload` allows a process to stop.
+ */
+const SHUTDOWN_DRAIN_MS = 5_000;
 
 const readJson = (exchange: HttpExchange): Record<string, unknown> => {
 	if (exchange.request.body.trim() === "") return {};
@@ -532,13 +543,98 @@ async function main(): Promise<void> {
 		titleFor: (name, args) => assembly.registry.titleFor(name, args),
 	};
 
+	/**
+	 * The live MCP servers, and the one place that decides what happens when the
+	 * set changes.
+	 *
+	 * The CLI connects once and never looks again; a service cannot afford that.
+	 * A personal agent is asked to "add that server" and answers on the next
+	 * message, so the tools have to appear in the tool list and the statuses in
+	 * `/mcp` without a restart. `applyMcp` is that one place: boot, the file
+	 * watch and the console all end here, so they cannot disagree.
+	 */
+	const applyMcp = (result: McpReloadResult): void => {
+		// `assembly.tools` is the array the worker publishes, so appending is what
+		// makes a new server's tools callable on the next run. Tools that went away
+		// are *not* removed from it (a run may still hold one); the environment
+		// snapshot stops advertising them, which is what `selectTools` filters on.
+		for (const tool of result.tools) {
+			if (!assembly.tools.some((existing) => existing.name === tool.name)) assembly.tools.push(tool);
+			assembly.registry.add(tool);
+		}
+		mcpTools = new Set(result.tools.map((tool) => tool.name));
+		mcpStatuses = result.servers;
+	};
+	/** MCP tools currently advertised, so a departed server's tools stop being offered. */
+	let mcpTools = new Set<string>();
+	/** Current statuses, in declaration order. Same array identity is not required: `/mcp` reads it on demand. */
+	let mcpStatuses: McpServerStatus[] = [];
+
+	const mcp: McpManager = createMcpManager({
+		cwd,
+		logger: (message) => log(message),
+		onChange: applyMcp,
+	});
+
+	/**
+	 * Re-reads `mcp.json` and swaps the servers, without a restart.
+	 *
+	 * Two callers: the file watcher (a hand edit) and the console (a save). Both
+	 * want the same thing, so both come through here — and `mcp.reload` is what
+	 * keeps the unchanged servers connected, so a save that only adds one server
+	 * does not restart the others.
+	 */
+	const reloadMcpFromFile = async (reason: string): Promise<McpReloadResult> => {
+		const snapshot = readMcpConfig();
+		for (const problem of snapshot.problems) log(`[mcp] ${problem}`);
+		const result = await mcp.reload(specsFromConfig(snapshot));
+		log(`[mcp] reloaded from ${snapshot.file} (${reason}): ${result.servers.length} server(s), ${result.tools.length} tool(s)`);
+		return result;
+	};
+
+	// A hand edit of mcp.json is as much a config change as a console save, and it
+	// happens in an editor that saves in bursts (write, rename, chmod). Debounce on
+	// the file's mtime instead of debouncing the event, so a save that produces
+	// three events reloads once — and only when the content actually changed.
+	const mcpFile = mcpConfigPath();
+	let mcpStamp = "";
+	/** Re-reads the mtime stamp, so our own write does not look like someone's edit. */
+	const mcpStampOf = (): string => {
+		try {
+			const stat = statSync(mcpFile);
+			mcpStamp = `${stat.mtimeMs}:${stat.size}`;
+		} catch {
+			mcpStamp = "missing";
+		}
+		return mcpStamp;
+	};
+	mcpStamp = mcpStampOf();
+
+	/** What the console and `/mcp` show: declarations from the file, statuses from the manager. */
+	const mcpState = async (): Promise<{ file: string; servers: unknown[]; problems: string[] }> => {
+		const snapshot: McpConfigSnapshot = readMcpConfig();
+		const statusOf = new Map(snapshot.servers.map((server, index) => [server.name, mcpStatuses[index]]));
+		return {
+			file: snapshot.file,
+			problems: snapshot.problems,
+			servers: snapshot.servers.map((server) => ({
+				name: server.name,
+				entry: server.entry,
+				status: statusOf.get(server.name) ?? { name: server.name, source: "global", transport: server.entry.type ?? "stdio", status: "skipped", tools: [] },
+			})),
+		};
+	};
+
 	const environmentFor = (mode: "foreground" | "background") => {
 		const requires = new Set(assembly.registry.permissionRequired());
+		// An MCP server that went away must stop being advertised, or the next run
+		// selects a tool nobody can call.
+		const tools = assembly.tools.filter((tool) => !tool.name.startsWith("mcp__") || mcpTools.has(tool.name));
 		return snapshotEnvironment({
 			cwd,
 			workspace,
 			model: modelInfo(liveConfig ?? config),
-			tools: assembly.tools.map((tool) => ({
+			tools: tools.map((tool) => ({
 				name: tool.name,
 				permissionRequired: requires.has(tool.name),
 				...(assembly.registry.kindFor(tool.name) !== undefined ? { kind: assembly.registry.kindFor(tool.name) as string } : {}),
@@ -658,11 +754,39 @@ async function main(): Promise<void> {
 		return true;
 	};
 
+	/**
+	 * Runs a plugin command sent from a chat channel, e.g. `/mcp`.
+	 *
+	 * Chat is text-only, so a slash command is the only way to ask about the
+	 * session without spending a run on it — `/mcp` would otherwise cost a model
+	 * turn just to print a table. Returns the reply when the text was a command
+	 * (even an unknown one, which gets a list of what exists), `undefined` when it
+	 * was ordinary text and the caller should start a run.
+	 */
+	const runChatCommand = async (text: string): Promise<string | undefined> => {
+		const trimmed = text.trim();
+		if (!trimmed.startsWith("/")) return undefined;
+		const [head, ...rest] = trimmed.slice(1).split(/\s+/);
+		const name = head ?? "";
+		if (name === "" || !extensions.hasCommand(name)) {
+			const names = extensions.commands.map((command) => `/${command.name}`).sort();
+			const known = names.length === 0 ? "这个环境里没有注册命令。" : `可用命令：${names.join("、")}`;
+			return `没有 /${name} 这条命令。${known}`;
+		}
+		const output = await extensions.runCommand(name, rest.join(" "));
+		return output === undefined || output === "" ? `/${name} 没有输出。` : output;
+	};
+
 	const replyToFeishu = async (message: FeishuMessage): Promise<void> => {
 		if (feishuClient === undefined) return;
 		knownChats.set(message.chatId, { id: message.chatId, at: Date.now() });
 		if (await answerFromChat("feishu", message.chatId, message.text)) {
 			await feishuClient.replyText(message.messageId, "收到，已按你的选择处理。");
+			return;
+		}
+		const commandReply = await runChatCommand(message.text);
+		if (commandReply !== undefined) {
+			await feishuClient.replyText(message.messageId, commandReply);
 			return;
 		}
 		const streamId = streamIdForChat(message.chatId);
@@ -856,6 +980,11 @@ async function main(): Promise<void> {
 		knownWechat.set(event.userId, { userId: event.userId, contextToken: event.contextToken, at: Date.now() });
 		if (await answerFromChat("wechat", event.userId, event.text)) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已按你的选择处理。" });
+			return;
+		}
+		const commandReply = await runChatCommand(event.text);
+		if (commandReply !== undefined) {
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: commandReply });
 			return;
 		}
 		const streamId = wechatStreamId(event.userId);
@@ -1072,6 +1201,18 @@ async function main(): Promise<void> {
 					return;
 				}
 				const images = Array.isArray(body.images) ? (body.images as { mimeType: string; data: string }[]) : undefined;
+				// A slash command is answered here, not by a run: sending `/mcp` to the
+				// model would spend a turn on a table the plugin already knows, and on a
+				// machine with no provider it would fail outright.
+				const commandReply = await runChatCommand(body.text);
+				if (commandReply !== undefined) {
+					const appended = await log2.append(streamId, [
+						{ type: "user.message", text: body.text },
+						{ type: "run.turn.settled", runId: `command-${Date.now().toString(36)}`, message: { role: "assistant", content: [{ type: "text", text: commandReply }] } },
+					]);
+					exchange.json(202, { runId: `command-${appended.first}`, command: true, reply: commandReply });
+					return;
+				}
 				const submitted = await worker.submit(streamId, { text: body.text, ...(images !== undefined ? { images } : {}) }, "foreground");
 				if (!submitted.accepted) {
 					exchange.json(400, { error: submitted.reason ?? "not accepted" });
@@ -1195,6 +1336,27 @@ async function main(): Promise<void> {
 				},
 				pendingApprovals: () => approvals.pending(),
 				answerApproval: (id, choice) => approvals.answer({ id, choice: choice as ApprovalChoice }),
+				// MCP: the console lists what the file declares plus what the manager
+				// actually connected, and a save goes through the same reload the file
+				// watcher uses — so "saved" and "took effect" are the same moment.
+				mcpState,
+				saveMcpServers: async (servers) => {
+					const snapshot = readMcpConfig();
+					const next: { name: string; entry: Record<string, unknown> }[] = [];
+					for (const server of servers) {
+						const name = String(server.name ?? "").trim();
+						if (name === "") return { ok: false as const, error: "服务器名不能为空" };
+						const coerced = coerceMcpEntry(server.entry);
+						if ("problem" in coerced) return { ok: false as const, error: `${name}: ${coerced.problem}` };
+						next.push({ name, entry: coerced.entry as unknown as Record<string, unknown> });
+					}
+					await writeMcpConfig(next as { name: string; entry: McpFileEntry }[], snapshot.raw);
+					// Our own write must not look like an edit: stamp the file first so
+					// the watcher stays quiet and this reload happens exactly once.
+					mcpStampOf();
+					await reloadMcpFromFile("console save");
+					return { ok: true as const };
+				},
 				// The console's view of the model, read on demand: saving a provider has
 				// to show up immediately, and "nothing configured yet" is a state the
 				// page draws rather than a reason the service could not start.
@@ -1243,6 +1405,62 @@ async function main(): Promise<void> {
 		);
 	}
 
+	// A service has no `AgentRuntime`, so nothing would call `attachSession` and
+	// every plugin would keep the empty placeholder view — which is why `/mcp`
+	// answered "no servers" in the only place a person actually runs steve. This
+	// view is what plugins read; it is refreshed on every question rather than
+	// snapshotted, so `/mcp` after a hot reload tells the truth.
+	const sessionView: SessionAccessors = {
+		tools: assembly.tools.map((tool) => ({ name: tool.name, description: tool.description })),
+		commands: extensions.commands.map((command) => ({ name: command.name, description: command.description })),
+		get model() {
+			return modelInfo(liveConfig ?? config);
+		},
+		get contextWindow() {
+			return modelInfo(liveConfig ?? config).contextWindow ?? 0;
+		},
+		get mcp() {
+			return mcpStatuses;
+		},
+		stats: () => ({
+			turns: 0,
+			userMessages: 0,
+			toolCalls: 0,
+			inputTokens: 0,
+			outputTokens: 0,
+		}),
+		reset: () => {},
+	};
+	extensions.attachSession(sessionView);
+
+	// Started only once the first load is done, so an edit that lands during boot
+	// waits rather than racing the initial connect.
+	watchFile(mcpFile, { interval: 1_000, persistent: false }, () => {
+		// Compare before recording: `mcpStampOf` also refreshes the cache, so asking
+		// it for the stamp and then comparing to `mcpStamp` compares it with itself.
+		const previous = mcpStamp;
+		const stamp = mcpStampOf();
+		if (stamp === previous) return;
+		void reloadMcpFromFile("file changed").catch((error: unknown) => {
+			log(`[mcp] reload after an edit failed: ${error instanceof Error ? error.message : String(error)}`);
+		});
+	});
+
+	// MCP servers are connected alongside the other plugins, not after them: a
+	// server declared in `mcp.json` is exactly as much part of the tool list as a
+	// built-in tool, and connecting is what makes `/mcp` and the console show
+	// something other than an empty table.
+	void mcp
+		.reload(extensions.mcpServers)
+		.then((result) => {
+			if (result.servers.length === 0) return;
+			const failed = result.servers.filter((status) => status.status !== "connected");
+			log(`mcp: ${result.servers.length - failed.length}/${result.servers.length} server(s) connected, ${result.tools.length} tool(s)`);
+		})
+		.catch((error: unknown) => {
+			log(`mcp: could not connect the declared servers: ${error instanceof Error ? error.message : String(error)}`);
+		});
+
 	const publicPaths: string[] = [];
 	if (feishuMode === "http") publicPaths.push("/feishu/events");
 	if (parsed.admin) publicPaths.push(...ADMIN_PAGE_PATHS);
@@ -1280,7 +1498,16 @@ async function main(): Promise<void> {
 		wechatRunning = false;
 		await engine?.stop();
 		for (const unsubscribe of triggerUnsubscribes.splice(0)) unsubscribe();
-		await worker.drain();
+		await mcp.close();
+		// Bounded on purpose. The run that asked for this restart is *itself* in
+		// flight, so an unbounded drain waits for a run that can only finish after
+		// the process it is waiting on goes away — the restart then died at
+		// `steve-reload`'s 15s mark and the service never came back.
+		const abandoned = await worker.drain({ timeoutMs: SHUTDOWN_DRAIN_MS });
+		if (abandoned.length > 0) {
+			const list = abandoned.map((run) => `${run.runId}(${run.mode}, ${Date.now() - run.startedAt}ms)`).join(", ");
+			log(`shutting down with ${abandoned.length} run(s) still in flight after ${SHUTDOWN_DRAIN_MS}ms: ${list}`);
+		}
 		await server.close();
 		releaseService();
 		log2.close();

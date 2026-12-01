@@ -10,13 +10,14 @@
  *   3. 只有 kernel/agent.ts 能装配 pi 的 Agent
  *   4. 运行时依赖白名单（ws 只能 optional）
  *   5. 发布卫生：.env 不入库、公开文件里没有内网域名/凭据/真实模型 id/个人 home 路径
+ *   6. 文档结构：README / AGENTS.md 不膨胀，specs 与索引齐全，相对链接都能打开
  *
  *   node scripts/arch-test.mjs
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -498,6 +499,60 @@ check(
 	homeLeaks.size === 0,
 	[...homeLeaks].slice(0, 5).join("; "),
 );
+
+/* ------------------------------------------------------------------ */
+/* 6. 文档结构（渐进式加载：README 只做介绍，细节在 docs/ specs/）        */
+/* ------------------------------------------------------------------ */
+
+// README 一旦膨胀回「一股脑塞」，agent 每次读项目都要吞下全部内容 —— 这是被明确修掉的坑。
+const README_MAX_LINES = 200;
+const readmeLines = readFileSync(join(ROOT, "README.md"), "utf8").split("\n").length;
+check(
+	`README.md 只做项目介绍（≤ ${README_MAX_LINES} 行）`,
+	readmeLines <= README_MAX_LINES,
+	`现在 ${readmeLines} 行；模块细节请放 docs/，编码规范请放 specs/`,
+);
+
+const AGENTS_MAX_LINES = 200;
+const agentsLines = readFileSync(join(ROOT, "AGENTS.md"), "utf8").split("\n").length;
+check(
+	`AGENTS.md 只做索引与硬约束速查（≤ ${AGENTS_MAX_LINES} 行）`,
+	agentsLines <= AGENTS_MAX_LINES,
+	`现在 ${agentsLines} 行；细节请进 specs/`,
+);
+
+// 三个入口 + 两个索引必须都在：AGENTS.md 是 agent 的入口，docs/README.md 与 doc/README.md 是人工索引入口。
+const REQUIRED_DOCS = [
+	"AGENTS.md",
+	"README.md",
+	"specs/01-architecture-layers.md",
+	"specs/02-plugins.md",
+	"specs/03-naming-and-style.md",
+	"specs/04-error-handling.md",
+	"specs/05-permissions-and-tools.md",
+	"specs/06-security-and-hygiene.md",
+	"specs/07-testing.md",
+	"specs/08-git-and-release.md",
+	"specs/09-docs-and-release.md",
+	"docs/README.md",
+	"docs/decisions.md",
+	"doc/README.md",
+];
+const missingDocs = REQUIRED_DOCS.filter((rel) => !existsSync(join(ROOT, rel)));
+check("文档分层齐全（AGENTS.md + specs/01–09 + docs/ 与 doc/ 索引）", missingDocs.length === 0, missingDocs.join(", "));
+
+// 索引不能指向不存在的文件：链接坏了等于文档没了，而人不会去点。
+const DOC_FILES = tracked.filter((rel) => /^(AGENTS\.md|README\.md|(docs|doc|specs)\/[^/]+\.md)$/.test(rel));
+const brokenLinks = [];
+for (const rel of DOC_FILES) {
+	const text = readFileSync(join(ROOT, rel), "utf8");
+	for (const [, target] of text.matchAll(/\]\(([^)\s]+)\)/g)) {
+		const bare = target.split("#")[0];
+		if (!bare || /^(https?:|mailto:)/.test(bare)) continue;
+		if (!existsSync(resolve(ROOT, dirname(rel), bare))) brokenLinks.push(`${rel} -> ${bare}`);
+	}
+}
+check("文档里的相对链接都能打开", brokenLinks.length === 0, brokenLinks.slice(0, 5).join("; "));
 
 /* ------------------------------------------------------------------ */
 

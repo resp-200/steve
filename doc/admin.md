@@ -187,7 +187,21 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 - 生产建议：目标流固定、模式用 `background`；需要审批的工具在后台 run 中会挂起，
   可在控制台「🛡️ 权限与审批」里处理（也会推到飞书/微信），见第 5 节。
 
-### 7. 系统
+### 7. MCP 服务
+
+> 这一节是**热加载**的：保存后不需要重启，下一条消息就能用上新工具。
+
+- **已配置的服务**：列出 `~/.steve/mcp.json` 里的每个 server，显示连接状态、命令与环境变量
+  名（不显示值）、它提供的工具个数与工具名，失败时显示原因。
+- **添加 / 修改**：名字（工具前缀 `mcp__<名字>__<工具>`）、命令、参数（空格分隔，带空格的
+  值用双引号）、环境变量（每行 `KEY=VALUE`）。同名保存即覆盖。
+- **移除**：立即下架它的工具；正在跑的那一轮不受影响。
+- **文件里有坏条目**：页头会提示，坏的那条只跳过、不连线，其它照常工作。
+- **改文件等于改控制台**：手工编辑 `~/.steve/mcp.json` 同样一秒内生效，两条路径走的是同一个
+  重载函数，所以不会出现「页面显示的」和「实际连着的」不一样。
+- 细节（指纹去重、为什么不抖工具表、`/mcp` 怎么看）见 [mcp.md](./mcp.md#65-常驻服务里的热加载steve-serve)。
+
+### 8. 系统
 
 - 版本 / Node / PID / 工作目录 / streams 目录。
 - **日志**：级别 `debug|info|warn|error` 与**日志目录**（只接受文件夹路径，留空用默认的
@@ -243,6 +257,8 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | POST | `/admin/api/permissions/save` | `{level,directories:[{path,enabled}]}` → `{ok,restartRequired:false,level,directories,roots}`；**立即生效** |
 | GET | `/admin/api/approvals` | `{ok,pending:[{id,createdAt,toolName,summary,preview,args}]}` |
 | POST | `/admin/api/approvals/answer` | `{id,choice}`，`choice` 为 `allow_once`/`allow_always`/`deny`；已结算返回 404 |
+| GET | `/admin/api/mcp` | `{ok,file,problems,servers:[{name,entry,status}]}`：配置文件路径、读不动的条目、每个 server 的声明与连接状态（`status.status` 为 `connected`/`failed`/`unsupported`/`skipped`，带 `tools` 与 `error`） |
+| POST | `/admin/api/mcp/save` | `{servers:[{name,entry:{command,args?,env?,timeoutMs?}}]}` → `{ok,restartRequired:false,file,problems,servers}`；**立即生效**，缺 `command` / 空名字返回 400，坏条目里其余照常保存 |
 | POST | `/admin/api/system/save` | `{logLevel?,logDir?,persona?}`；`persona` 传空串即清除 |
 | GET | `/admin/api/files?path=...&reveal=0\|1` | 读取白名单配置文件 |
 | POST | `/admin/api/system/restart` | 重启：回 202 `{ok,restarting}`，随后由看管进程或 `steve-reload` 拉起新进程 |

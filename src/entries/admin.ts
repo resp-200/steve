@@ -97,6 +97,16 @@ export interface AdminDeps {
 	/** Answers one; false when it is already gone (answered elsewhere or expired). */
 	answerApproval: (id: string, choice: ApprovalChoice) => boolean;
 	/**
+	 * MCP servers as `~/.steve/mcp.json` declares them, joined with what the
+	 * manager actually connected. Absent when the entry did not wire MCP.
+	 */
+	mcpState?: () => Promise<{ file: string; servers: unknown[]; problems: string[] }>;
+	/**
+	 * Writes the whole set and reloads it. The same reload the file watcher uses,
+	 * so a save takes effect before the response says it did.
+	 */
+	saveMcpServers?: (servers: { name: string; entry: unknown }[]) => Promise<{ ok: true } | { ok: false; error: string }>;
+	/**
 	 * Web search settings, handed over by the plugin that owns the capability.
 	 * Absent when that plugin failed to load, in which case the console says so
 	 * instead of drawing a form that cannot save.
@@ -1376,6 +1386,63 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					// means something different here than it does in the form.
 					roots: normalizeRoots(saved.directories.filter((entry) => entry.enabled).map((entry) => entry.path)),
 				});
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/mcp`,
+			handle: async (exchange) => {
+				if (deps.mcpState === undefined) {
+					exchange.json(200, { ok: true, unavailable: "this entry point does not manage MCP servers", servers: [], problems: [], file: "" });
+					return;
+				}
+				try {
+					const state = await deps.mcpState();
+					exchange.json(200, { ok: true, ...state });
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+				}
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/mcp/save`,
+			handle: async (exchange) => {
+				if (deps.saveMcpServers === undefined) {
+					fail(exchange, 503, "this entry point does not manage MCP servers");
+					return;
+				}
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const raw = Array.isArray(body.servers) ? body.servers : [];
+				const servers: { name: string; entry: unknown }[] = [];
+				for (const item of raw) {
+					const entry = asObject(item);
+					if (entry === undefined) {
+						fail(exchange, 400, "each server must be an object with name and entry");
+						return;
+					}
+					servers.push({ name: asString(entry.name), entry: entry.entry });
+				}
+				let result: { ok: true } | { ok: false; error: string };
+				try {
+					result = await deps.saveMcpServers(servers);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				if (!result.ok) {
+					fail(exchange, 400, result.error);
+					return;
+				}
+				const state = deps.mcpState === undefined ? undefined : await deps.mcpState();
+				logger.info(`[admin] mcp.json saved: ${servers.length} server(s), reloaded without a restart`);
+				exchange.json(200, { ok: true, restartRequired: false, ...(state ?? {}) });
 			},
 		},
 		{

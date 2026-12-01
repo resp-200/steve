@@ -133,9 +133,37 @@ session/new ──▶ 立即返回（不 await MCP）
 
 ---
 
+## 6.5 常驻服务里的热加载（`steve serve`）
+
+ACP 和 CLI 是「一次连接、一次问答」，常驻服务不是：persona agent 会被要求「把那个 server 接上」，
+然后在下一条消息就用上。所以 `steve serve` 里 MCP 是可热替换的：
+
+```
+~/.steve/mcp.json ──(watchFile, 每秒 stat)──┐
+控制台保存 ───────(writeMcpConfig)──────────┤─▶ reloadMcpFromFile() ─▶ mcp.reload() ─▶ applyMcp()
+                                            │                                              │
+                                    同一套路径，不可能不一致                       工具表 + /mcp 状态
+```
+
+| 行为 | 说明 |
+| --- | --- |
+| 改文件即生效 | `mcp.json` 的 mtime/size 变了就重读，一秒内生效；编辑器连写三次只 reload 一次 |
+| 控制台保存即生效 | 走同一个 `reloadMcpFromFile()`，写完立刻把统计戳刷新掉，所以**只 reload 一次** |
+| 不抖动工具表 | 每条 server 有指纹（name/source/type/command/args/env/timeoutMs），指纹没变就**保留原连接**：不重启子进程、不重建工具。理由很实际——工具表是 prompt 的一部分，无谓抖动会丢 prompt cache |
+| 下一条消息可用 | 新工具并进 `assembly.tools` 与 registry，`environmentFor()` 只广告当前在册的 `mcp__*`，所以新一轮就能调 |
+| 走了的 server | 工具**不**从数组里删（还在跑的 run 可能握着它），但从环境快照里下架，`selectTools` 就不会再给模型 |
+| 坏条目 | 单个条目坏了只报、不连，其它照常；坏 JSON 也在控制台报出来，不会让服务起不来 |
+| 串行化 | 所有 reload 走一条 promise 队列，文件 watcher 与控制台同时触发也不会把同一个 server 起两份 |
+
+默认端口上跑着 `steve serve` 时，动手改 `~/.steve/mcp.json` 是**支持的做法**，不需要重启。
+
+---
+
 ## 7. `/mcp` 怎么看
 
-CLI 与 ACP 客户端里都有这个命令（内置插件 `session-commands` 提供）：
+CLI、ACP 客户端、**飞书、微信和 HTTP API** 里都有这个命令（内置插件 `session-commands` 提供）。
+聊天渠道与 `POST /streams/:id/messages` 里的 `/命令` 由插件直接回答，**不花一轮模型调用**；
+未知命令回「没有 /xxx 这条命令」并列出可用命令，而不是把它当成一句话发给模型。
 
 ```
 $ /mcp
@@ -180,7 +208,7 @@ amap-maps [plugin] stdio — npx -y @amap/amap-maps-mcp-server
 | `http` / `sse` / `acp` 传输 | `/mcp` 里报 `unsupported` |
 | server → client 的请求（sampling、roots、elicitation） | 一律忽略。实测 filesystem server 会打印 `Client does not support MCP Roots`，改用命令行参数限定目录 |
 | `resources` / `prompts` | 只当工具用，这两类能力没暴露 |
-| `notifications/tools/list_changed` | 工具表是**连接时的快照**，运行期不热更新 |
+| `notifications/tools/list_changed` | 单个 server 内部增删工具**不会**自动同步（要让它生效：改 `mcp.json` 触发 reload，或控制台重新保存）；但 server 本身的增删改在 `steve serve` 里是热加载的 |
 | `notifications/progress` | `tools/call` 期间没有中间反馈，长任务只能等 |
 | OAuth / HTTP 认证 | 没有；密钥靠 `env` 传 |
 
@@ -208,5 +236,10 @@ amap-maps [plugin] stdio — npx -y @amap/amap-maps-mcp-server
 | `src/extensions/builtin/session-commands.ts` | `/mcp` 命令（读 `ctx.session.mcp`） |
 | `src/types.ts` | `McpServerStatus`（跨层共享的状态形状） |
 | `src/protocols/acp/agent.ts` | 合并客户端 + 插件声明的 server，后台连接并逐个挂到会话 |
+| `src/features/mcp-manager.ts` | 可热替换的连接集合：指纹去重、串行 reload、状态重建、`onChange` |
+| `src/features/mcp-config.ts` | 读写 `~/.steve/mcp.json`（原子替换、坏条目逐条报错、控制台与插件共用一套校验） |
+| `src/entries/serve.ts` | 常驻服务的接线：文件 watcher、`applyMcp`、`/mcp` 的会话视图、`/admin/api/mcp*` |
+| `src/entries/admin-page.ts` | 控制台的「MCP 服务」页：列表、添加/编辑/移除、状态与工具展示 |
 | `scripts/mock-mcp-server.mjs` | 离线 MCP server fixture |
 | `scripts/mcp-test.mjs` | 42 项机检（`npm run mcp:test`） |
+| `scripts/mcp-hot-test.mjs` | 21 项机检：热加载、不重连、`/mcp`、坏条目（`npm run mcp-hot:test`） |

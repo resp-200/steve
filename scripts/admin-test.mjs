@@ -669,6 +669,39 @@ try {
 	check("清空后 admin.json 不再保留该字段", personaGone.persona === undefined, JSON.stringify(personaGone.persona));
 
 	/* ---------------------------------------------------------------- */
+	/* E2. MCP：控制台能看、能改、改完不用重启                            */
+	/* ---------------------------------------------------------------- */
+	// The console is the only place a person adds an MCP server, and a personal
+	// agent cannot afford a restart per server. What matters is that a save is
+	// *the same* change as editing the file, and that the page has the controls.
+	const mcpEmpty = await request("GET", "/admin/api/mcp");
+	check("MCP 面板能读到配置（空文件也不报错）", mcpEmpty.status === 200 && Array.isArray(mcpEmpty.body.servers), describe(mcpEmpty.body));
+	check("MCP 面板报出配置文件路径", String(mcpEmpty.body.file).endsWith("mcp.json"), String(mcpEmpty.body.file));
+
+	const mcpSaved = await request("POST", "/admin/api/mcp/save", {
+		body: { servers: [{ name: "demo", entry: { command: process.execPath, args: ["-e", "0"] } }] },
+	});
+	check("控制台保存 MCP 成功", mcpSaved.status === 200 && mcpSaved.body.ok === true, describe(mcpSaved.body));
+	check("保存 MCP 明确说不用重启", mcpSaved.body.restartRequired === false, JSON.stringify(mcpSaved.body.restartRequired));
+	const mcpFile = JSON.parse(readFileSync(join(steveHome, "mcp.json"), "utf8"));
+	check("保存写进了 mcp.json", mcpFile.mcpServers?.demo?.command === process.execPath, JSON.stringify(mcpFile));
+
+	const mcpBad = await request("POST", "/admin/api/mcp/save", { body: { servers: [{ name: "bad", entry: { args: ["-e", "0"] } }] } });
+	check("控制台拒绝没有命令的 MCP 条目", mcpBad.status === 400 && String(mcpBad.body.error ?? "").includes("command"), describe(mcpBad.body));
+	const mcpBadName = await request("POST", "/admin/api/mcp/save", { body: { servers: [{ name: "  ", entry: { command: "x" } }] } });
+	check("控制台拒绝空名字", mcpBadName.status === 400, describe(mcpBadName.body));
+
+	const mcpRemoved = await request("POST", "/admin/api/mcp/save", { body: { servers: [] } });
+	check("控制台能删掉 MCP 条目", mcpRemoved.status === 200 && mcpRemoved.body.servers.length === 0, describe(mcpRemoved.body));
+
+	// The page must actually offer this: a route nobody can reach is not a feature.
+	check("控制台有 MCP 页签", String(page.body).includes('id="view-mcp"') && String(page.body).includes('data-view="mcp"'));
+	check("MCP 页签有添加表单与列表", String(page.body).includes('id="mcpForm"') && String(page.body).includes('id="mcpList"'));
+	check("MCP 页签说明保存后不用重启", String(page.body).includes("不用重启"));
+	const mcpSource = inlineScripts.join("\n");
+	check("MCP 面板走同一套保存接口", mcpSource.includes("/admin/api/mcp/save"));
+
+	/* ---------------------------------------------------------------- */
 	/* F. 只靠控制台也能启动（没有 .env）                                  */
 	/* ---------------------------------------------------------------- */
 	// The console writes providers; an entry point must then start from that
