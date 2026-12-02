@@ -5,6 +5,10 @@
  *   ~/.steve/extensions/*.mjs       global (the one state directory)
  *   explicit paths                  `--extension <file>` / `STEVE_EXTENSIONS`
  *
+ * pi (`pi-coding-agent` style) extensions are a second kind of plugin: they are
+ * discovered, imported and hot-reloaded through `pi/`, then folded into the same
+ * host so a pi tool and a steve tool behave identically.
+ *
  * A plugin is an ES module whose default export is `(api) => void`. Everything it
  * does is recorded through {@link createExtensionAPI}. A plugin that throws while
  * loading — or later, while handling a hook — is reported and skipped, never
@@ -46,6 +50,8 @@ import { watchConfig } from "./builtin/watch-config.js";
 import { reminderTools } from "./builtin/reminder-tools.js";
 import { sessionCommands } from "./builtin/session-commands.js";
 import { discoverExtensionFiles, discoveryEnabled, pluginPaths } from "./discovery.js";
+import type { PiModelDescriptor } from "./pi/adapter.js";
+import { loadPiExtensionGroup, type LoadedPiExtension, type PiExtensionInfo } from "./pi/loader.js";
 import { ADMIN_SETTING_IDS, type AdminSettingId, type AdminSurfaceRegistry, type SearchSettingsApi } from "./settings.js";
 
 // Re-exported: discovery is part of the host's surface, the implementation lives next door.
@@ -68,6 +74,11 @@ export interface ExtensionHostOptions {
 	discover?: boolean;
 	/** Load the in-repo plugins (session commands, local tools, demo tools, mcp.json). Default: true. */
 	builtins?: boolean;
+	/**
+	 * Models pi extensions may call through `ctx.modelRegistry` — grounding-style
+	 * extensions need a vision model with an API key here.
+	 */
+	piModels?: PiModelDescriptor[];
 	/** Extra in-repo plugins, loaded before files. */
 	inline?: { name: string; factory: PluginFactory }[];
 	/**
@@ -78,6 +89,11 @@ export interface ExtensionHostOptions {
 	workspace?: WorkspacePolicy;
 	/** Which model this session uses; plugins may branch on `supportsImages`. */
 	model?: ModelInfo;
+	/**
+	 * Load pi (`pi-coding-agent` style) extensions from the managed directory and
+	 * `STEVE_PI_EXTENSIONS`. Default: true.
+	 */
+	piExtensions?: boolean;
 	log: (message: string) => void;
 }
 
@@ -119,6 +135,20 @@ export interface ExtensionHost {
 	metadataFor(toolName: string): ToolAnnotations["metadata"];
 	/** Hands the live session to every plugin (called by the runtime). */
 	attachSession(session: SessionAccessors): void;
+	/** pi extensions found on disk, with their load status (for the console). */
+	readonly pi: PiExtensionInfo[];
+	/**
+	 * Re-reads the pi extension directory and swaps the loaded set. Tools and
+	 * commands registered by pi extensions are replaced in place, so a caller that
+	 * keeps `host.tools` up to date only needs to re-apply the new ones.
+	 */
+	reloadPi(): Promise<PiReloadResult>;
+}
+
+export interface PiReloadResult {
+	/** Extensions that loaded after the reload. */
+	loaded: string[];
+	errors: ExtensionLoadError[];
 }
 
 /** Explicit paths first, then project-local, then global; duplicates removed. */
@@ -227,6 +257,31 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 		}
 	}
 
+	// pi extensions: a second source of plugins, loaded through the adapter and
+	// kept separate so `reloadPi` can swap them without touching steve plugins.
+	const piPlugins: LoadedPiExtension[] = [];
+	let piInfo: PiExtensionInfo[] = [];
+	let piErrors: ExtensionLoadError[] = [];
+	const loadPi = async (): Promise<void> => {
+		const group = await loadPiExtensionGroup({
+			cwd: options.cwd,
+			mode: options.mode,
+			...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+			workspace: workspacePolicy(options),
+			model: modelInfo(options),
+			log: options.log,
+		});
+		piPlugins.length = 0;
+		piPlugins.push(...group.plugins);
+		piInfo = group.info;
+		piErrors = group.errors;
+	};
+
+	if (options.piExtensions !== false) await loadPi();
+
+	/** Every plugin, steve and pi, in load order (hook loops use this). */
+	const allPlugins = (): LoadedPlugin[] => [...loaded, ...piPlugins];
+
 	const report = (file: string, error: unknown): void => {
 		const message = error instanceof Error ? error.message : String(error);
 		options.log(`[plugin ${basename(file)}] hook failed: ${message}`);
@@ -241,45 +296,70 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 		}
 	};
 
-	const tools = loaded.flatMap((plugin) => plugin.records.tools);
-	const commands = loaded.flatMap((plugin) => plugin.records.commands);
-	const mcpServers = loaded.flatMap((plugin) => plugin.records.mcpServers);
-	const triggers = loaded.flatMap((plugin) => plugin.records.triggers);
-	const counts = {
-		toolCall: loaded.reduce((total, plugin) => total + plugin.records.toolCallHandlers.length, 0),
-		toolResult: loaded.reduce((total, plugin) => total + plugin.records.toolResultHandlers.length, 0),
-		context: loaded.reduce((total, plugin) => total + plugin.records.contextHandlers.length, 0),
-		headers: loaded.reduce((total, plugin) => total + plugin.records.headerHandlers.length, 0),
-		events: loaded.reduce(
-			(total, plugin) => total + [...plugin.records.eventHandlers.values()].reduce((sum, list) => sum + list.length, 0),
-			0,
-		),
+	const toolsOf = (): PluginTool[] => allPlugins().flatMap((plugin) => plugin.records.tools);
+	const commandsOf = (): PluginCommand[] => allPlugins().flatMap((plugin) => plugin.records.commands);
+	const mcpServersOf = (): PluginMcpServer[] => allPlugins().flatMap((plugin) => plugin.records.mcpServers);
+	const triggersOf = (): TriggerRegistration[] => allPlugins().flatMap((plugin) => plugin.records.triggers);
+	const countsOf = (): ExtensionHost["counts"] => {
+		const plugins = allPlugins();
+		return {
+			toolCall: plugins.reduce((total, plugin) => total + plugin.records.toolCallHandlers.length, 0),
+			toolResult: plugins.reduce((total, plugin) => total + plugin.records.toolResultHandlers.length, 0),
+			context: plugins.reduce((total, plugin) => total + plugin.records.contextHandlers.length, 0),
+			headers: plugins.reduce((total, plugin) => total + plugin.records.headerHandlers.length, 0),
+			events: plugins.reduce(
+				(total, plugin) => total + [...plugin.records.eventHandlers.values()].reduce((sum, list) => sum + list.length, 0),
+				0,
+			),
+		};
 	};
 
 	return {
-		files: loaded.map((plugin) => plugin.file),
-		errors,
-		tools,
-		commands,
-		mcpServers,
-		triggers,
-		counts,
+		get files() {
+			return allPlugins().map((plugin) => plugin.file);
+		},
+		get errors() {
+			return [...errors, ...piErrors];
+		},
+		get tools() {
+			return toolsOf();
+		},
+		get commands() {
+			return commandsOf();
+		},
+		get mcpServers() {
+			return mcpServersOf();
+		},
+		get triggers() {
+			return triggersOf();
+		},
+		get counts() {
+			return countsOf();
+		},
+		get pi() {
+			return piInfo;
+		},
 		/** Admin console surfaces the plugins contributed (empty when none loaded). */
 		adminSettings: {
 			provide: (id, surface) => surfaces.set(id, surface),
 			get: (id: string) => surfaces.get(id as AdminSettingId),
 		} as AdminSurfaceRegistry,
 
-		permissionRequired: () => tools.filter((tool) => tool.permission === "ask").map((tool) => tool.name),
+		permissionRequired: () => toolsOf().filter((tool) => tool.permission === "ask").map((tool) => tool.name),
 
-		metadataFor: (toolName) => tools.find((tool) => tool.name === toolName)?.metadata,
+		metadataFor: (toolName) => toolsOf().find((tool) => tool.name === toolName)?.metadata,
 
 		attachSession: (session) => {
-			for (const plugin of loaded) plugin.ctx.session = session;
+			for (const plugin of allPlugins()) plugin.ctx.session = session;
+		},
+
+		async reloadPi() {
+			await loadPi();
+			return { loaded: piInfo.filter((entry) => entry.status === "loaded").map((entry) => entry.name), errors: piErrors };
 		},
 
 		async runToolCall(event) {
-			for (const plugin of loaded) {
+			for (const plugin of allPlugins()) {
 				for (const handler of plugin.records.toolCallHandlers as ToolCallHandler[]) {
 					const decision = await guard(plugin.file, () => handler(event, plugin.ctx));
 					if (decision?.block) return decision;
@@ -290,7 +370,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 
 		async runToolResult(event) {
 			let patch: ToolResultPatch | undefined;
-			for (const plugin of loaded) {
+			for (const plugin of allPlugins()) {
 				for (const handler of plugin.records.toolResultHandlers as ToolResultHandler[]) {
 					const result = await guard(plugin.file, () => handler(event, plugin.ctx));
 					if (result) patch = { ...patch, ...result };
@@ -301,7 +381,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 
 		async runContext(messages) {
 			let current = messages;
-			for (const plugin of loaded) {
+			for (const plugin of allPlugins()) {
 				for (const handler of plugin.records.contextHandlers as ContextHandler[]) {
 					const next = await guard(plugin.file, () => handler(current, plugin.ctx));
 					if (Array.isArray(next)) current = next;
@@ -311,7 +391,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 		},
 
 		runHeaders(headers, info) {
-			for (const plugin of loaded) {
+			for (const plugin of allPlugins()) {
 				for (const handler of plugin.records.headerHandlers as HeadersHandler[]) {
 					try {
 						handler(headers, info, plugin.ctx);
@@ -323,7 +403,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 		},
 
 		dispatch(event) {
-			for (const plugin of loaded) {
+			for (const plugin of allPlugins()) {
 				for (const handler of (plugin.records.eventHandlers.get(event.type) ?? []) as EventHandler[]) {
 					try {
 						const result = handler(event, plugin.ctx) as unknown;
@@ -337,10 +417,10 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 			}
 		},
 
-		hasCommand: (name) => commands.some((command) => command.name === name),
+		hasCommand: (name) => commandsOf().some((command) => command.name === name),
 
 		async runCommand(name, args) {
-			for (const plugin of loaded) {
+			for (const plugin of allPlugins()) {
 				for (const command of plugin.records.commands) {
 					if (command.name !== name) continue;
 					const output = await guard(plugin.file, () => command.run(args, plugin.ctx));

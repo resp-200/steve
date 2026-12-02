@@ -593,6 +593,7 @@ pre.code {
         <a class="nav-item" href="#permissions" data-view="permissions"><span class="nav-icon" aria-hidden="true">🛡️</span><span>权限与审批</span></a>
         <a class="nav-item" href="#mcp" data-view="mcp"><span class="nav-icon" aria-hidden="true">🔌</span><span>MCP 服务</span></a>
         <a class="nav-item" href="#skills" data-view="skills"><span class="nav-icon" aria-hidden="true">🧩</span><span>技能</span></a>
+        <a class="nav-item" href="#extensions" data-view="extensions"><span class="nav-icon" aria-hidden="true">🧱</span><span>扩展</span></a>
         <a class="nav-item" href="#traces" data-view="traces"><span class="nav-icon" aria-hidden="true">🧭</span><span>执行轨迹</span></a>
         <a class="nav-item" href="#schedules" data-view="schedules"><span class="nav-icon" aria-hidden="true">⏰</span><span>定时任务</span></a>
         <a class="nav-item" href="#system" data-view="system"><span class="nav-icon" aria-hidden="true">⚙️</span><span>系统</span></a>
@@ -1094,6 +1095,109 @@ pre.code {
         </div>
       </section>
 
+      <!-- 扩展 -->
+      <section class="view" id="view-extensions" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">扩展</h1>
+            <p class="page-desc">扩展是被史蒂夫加载进会话的代码：它们能注册工具、注册命令，也能在工具执行前后插一手。这里能看到已经配置的扩展、导入新的扩展，或者临时停用某个。导入或启停后立即重载，不用重启。</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn secondary small" id="piReloadBtn">刷新</button>
+            <button type="button" class="btn primary small" id="piImportFocusBtn">导入扩展</button>
+          </div>
+        </div>
+
+        <div class="banner warn" id="piProblemBanner" hidden>
+          <span aria-hidden="true">⚠️</span>
+          <span>有扩展加载失败：<span id="piProblems" class="mono small"></span></span>
+        </div>
+
+        <div class="stack">
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">已配置的扩展</div>
+                <div class="card-sub">
+                  管理目录 <span class="mono" id="piDir">~/.steve/pi-extensions</span>；另外会加载 <span class="mono">STEVE_PI_EXTENSIONS</span> 指向的路径，以及 <span class="mono">~/.pi/agent/extensions</span>（只展示，可以一键导入管理目录）。
+                </div>
+              </div>
+              <span id="piBadge" class="badge muted">加载中</span>
+            </div>
+            <div id="piList"><div class="empty">还没有扩展。把 .mjs / .js / .ts / .mts 文件放进管理目录，或者点右上角「导入扩展」粘贴源码。</div></div>
+          </div>
+
+          <div class="card card-pad" id="piDetailCard" hidden>
+            <div class="card-head">
+              <div>
+                <div class="card-title" id="piDetailName">扩展源码</div>
+                <div class="card-sub mono small" id="piDetailMeta"></div>
+              </div>
+              <div class="page-actions">
+                <button type="button" class="btn ghost small" id="piDetailAdoptBtn" hidden>导入并管理</button>
+                <button type="button" class="btn ghost small" id="piDetailToggleBtn">停用</button>
+                <button type="button" class="btn ghost small" id="piDetailDeleteBtn">删除</button>
+              </div>
+            </div>
+            <div class="hint" id="piDetailSummary">加载中</div>
+            <pre class="mono small pre-block" id="piDetailBody"></pre>
+          </div>
+
+          <div class="card card-pad" id="piInstallCard">
+            <div class="card-head">
+              <div>
+                <div class="card-title">从 npm 安装</div>
+                <div class="card-sub">安装声明了 <span class="mono">pi.extensions</span> 的包（例如 <span class="mono">pi-computer-use</span>），装进管理目录的 <span class="mono">node_modules</span>，装完立即加载；卸载时连包目录一起删。需要联网，npm 慢的时候要等几十秒。</div>
+              </div>
+            </div>
+            <form id="piInstallForm" novalidate>
+              <div class="field">
+                <label for="piSpec">包名</label>
+                <input id="piSpec" type="text" class="mono" placeholder="pi-computer-use 或 pkg@1.2.3" autocomplete="off">
+                <span class="hint">只接受 npm 仓库里的名字；<span class="mono">git:</span>、<span class="mono">file:</span> 和 URL 安装不开放。包里的 typebox / pi-ai 会用史蒂夫自己的版本顶替。</span>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="piInstallBtn">安装并加载</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card card-pad" id="piImportCard">
+            <div class="card-head">
+              <div>
+                <div class="card-title">导入扩展</div>
+                <div class="card-sub">源码写进管理目录，导入后立即加载。只认 .mjs / .js / .ts / .mts，必须 export default 一个函数；写法和 pi 扩展一致。</div>
+              </div>
+            </div>
+            <form id="piImportForm" novalidate>
+              <div class="field">
+                <label for="piFileName">文件名</label>
+                <input id="piFileName" type="text" class="mono" placeholder="my-extension.mjs" autocomplete="off">
+                <span class="hint">带后缀，字母、数字、点、下划线、短横线；同名会覆盖已导入的版本。</span>
+              </div>
+              <div class="field">
+                <div class="label-row">
+                  <label for="piFileSource">源码</label>
+                  <span class="hint">export default function (pi) { pi.registerTool(...) }</span>
+                </div>
+                <textarea id="piFileSource" class="mono" rows="12" placeholder="export default function (pi) {
+  pi.registerTool({
+    name: &quot;say_hi&quot;,
+    description: &quot;打个招呼&quot;,
+    parameters: pi.Type.Object({}),
+    execute: async () => ({ content: [{ type: &quot;text&quot;, text: &quot;hi&quot; }] }),
+  });
+}"></textarea>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="piImportBtn">导入并加载</button>
+                <button type="button" class="btn ghost" id="piImportResetBtn">清空</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <!-- 执行轨迹 -->
       <section class="view" id="view-traces" hidden>
         <div class="page-head">
@@ -1399,7 +1503,7 @@ pre.code {
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "traces", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "extensions", "traces", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -1427,6 +1531,9 @@ pre.code {
     skills: null,
     skillDetail: null,
     editingSkill: "",
+    pi: null,
+    piDetail: null,
+    piDetailData: null,
     approvals: [],
     approvalsTimer: null,
     schedules: [],
@@ -1788,6 +1895,7 @@ pre.code {
     else if (state.current === "permissions") loadPermissions();
     else if (state.current === "mcp") loadMcp();
     else if (state.current === "skills") loadSkills();
+    else if (state.current === "extensions") loadPi();
     else if (state.current === "traces") loadTraces();
     else if (state.current === "schedules") loadSchedules();
     else if (state.current === "system") loadSystem();
@@ -3003,6 +3111,317 @@ pre.code {
     if (row) showSkill(row.getAttribute("data-skill"));
   }
 
+  /* ---------- 扩展 ---------- */
+
+  var PI_STATUS = {
+    loaded: { label: "已加载", kind: "ok" },
+    failed: { label: "加载失败", kind: "danger" },
+    disabled: { label: "已停用", kind: "muted" },
+    external: { label: "未托管", kind: "info" }
+  };
+
+  var PI_SOURCE = { steve: "管理目录", path: "附加路径", pi: "~/.pi" };
+
+  function piStatusOf(entry) {
+    if (entry.source === "pi") return PI_STATUS.external;
+    return PI_STATUS[entry.status] || { label: String(entry.status || "未知"), kind: "muted" };
+  }
+
+  function summarizePi(entry) {
+    var parts = [];
+    if (entry.tools && entry.tools.length) parts.push("工具 " + entry.tools.join(", "));
+    if (entry.commands && entry.commands.length) parts.push("命令 " + entry.commands.join(", "));
+    if (entry.hooks && entry.hooks.length) parts.push("钩子 " + entry.hooks.join(", "));
+    if (entry.unsupported && entry.unsupported.length) parts.push("未生效 " + entry.unsupported.join(", "));
+    if (entry.bytes) parts.push(formatBytes(entry.bytes));
+    if (entry.status === "failed" && entry.error) parts.push("错误：" + entry.error);
+    return parts.join(" · ") || "没有注册任何工具或命令";
+  }
+
+  function loadPi() {
+    return api("/admin/api/extensions").then(function (data) {
+      state.pi = data || {};
+      renderPi();
+      if (state.piDetail) showPi(state.piDetail);
+    }).catch(fail);
+  }
+
+  function renderPi() {
+    var data = state.pi || {};
+    var dirNode = byId("piDir");
+    if (dirNode && data.dir) dirNode.textContent = data.dir;
+    var entries = Array.isArray(data.extensions) ? data.extensions : [];
+    var problems = [];
+    var loaded = 0;
+    var failed = 0;
+    for (var index = 0; index < entries.length; index++) {
+      if (entries[index].status === "loaded") loaded++;
+      if (entries[index].status === "failed") {
+        failed++;
+        if (entries[index].error) problems.push(entries[index].name + "：" + entries[index].error);
+      }
+    }
+    var banner = byId("piProblemBanner");
+    if (banner) banner.hidden = problems.length === 0;
+    var problemsNode = byId("piProblems");
+    if (problemsNode) problemsNode.textContent = problems.join("　");
+
+    var badgeNode = byId("piBadge");
+    if (badgeNode) {
+      if (data.unavailable) {
+        badgeNode.textContent = "当前入口不管理扩展";
+        badgeNode.className = "badge muted";
+      } else {
+        badgeNode.textContent = entries.length === 0 ? "还没有扩展" : loaded + " 个已加载" + (failed ? " · " + failed + " 个失败" : "");
+        badgeNode.className = "badge " + (failed ? "warn" : (entries.length === 0 ? "muted" : "ok"));
+      }
+    }
+
+    var list = byId("piList");
+    if (!list) return;
+    if (data.unavailable) {
+      list.innerHTML = '<div class="empty">' + escapeHtml(String(data.unavailable)) + "</div>";
+      return;
+    }
+    if (entries.length === 0) {
+      list.innerHTML = '<div class="empty">还没有扩展。把 .mjs / .js / .ts / .mts 文件放进管理目录，或者点右上角「导入扩展」粘贴源码。</div>';
+      return;
+    }
+    list.innerHTML = entries.map(function (entry) {
+      var status = piStatusOf(entry);
+      var counts = [];
+      if (entry.tools && entry.tools.length) counts.push(entry.tools.length + " 个工具");
+      if (entry.commands && entry.commands.length) counts.push(entry.commands.length + " 个命令");
+      if (entry.hooks && entry.hooks.length) counts.push(entry.hooks.join(" / "));
+      var actions = '<button type="button" class="btn ghost small" data-pi-view="' + escapeAttr(entry.name) + '">查看</button>';
+      if (entry.source === "steve" || entry.source === "npm") {
+        actions += '<button type="button" class="btn ghost small" data-pi-toggle="' + escapeAttr(entry.name) + '" data-pi-enabled="' + (entry.enabled ? "1" : "0") + '">' + (entry.enabled ? "停用" : "启用") + "</button>";
+      }
+      var detail = entry.error ? entry.error : entry.file + (entry.bytes ? " · " + formatBytes(entry.bytes) : "");
+      return '<div class="mcp-row skill-row" data-pi="' + escapeAttr(entry.name) + '">' +
+        '<div class="mcp-main">' +
+        '<div class="row"><span class="skill-name mono">' + escapeHtml(entry.name) + "</span>" +
+        '<span class="badge ' + status.kind + '">' + escapeHtml(status.label) + "</span>" +
+        '<span class="badge muted">' + escapeHtml(PI_SOURCE[entry.source] || entry.source) + "</span>" +
+        (entry.version ? '<span class="badge muted">v' + escapeHtml(entry.version) + "</span>" : "") +
+        (counts.length ? '<span class="badge muted">' + escapeHtml(counts.join(" · ")) + "</span>" : "") +
+        "</div>" +
+        '<div class="skill-desc small">' + escapeHtml(detail) + "</div>" +
+        "</div>" +
+        '<div class="mcp-actions">' + actions + "</div>" +
+        "</div>";
+    }).join("");
+  }
+
+  function showPi(name) {
+    var data = state.pi || {};
+    var entries = Array.isArray(data.extensions) ? data.extensions : [];
+    var entry = null;
+    for (var index = 0; index < entries.length; index++) {
+      if (entries[index].name === name) entry = entries[index];
+    }
+    if (!entry) return;
+    state.piDetail = name;
+    state.piDetailData = entry;
+    var card = byId("piDetailCard");
+    if (card) card.hidden = false;
+    var nameNode = byId("piDetailName");
+    if (nameNode) nameNode.textContent = name;
+    var metaNode = byId("piDetailMeta");
+    if (metaNode) metaNode.textContent = entry.file + (entry.version ? " · v" + entry.version : "");
+    var summaryNode = byId("piDetailSummary");
+    if (summaryNode) summaryNode.textContent = summarizePi(entry);
+    var managed = entry.source === "steve" || entry.source === "npm";
+    var toggleBtn = byId("piDetailToggleBtn");
+    if (toggleBtn) {
+      toggleBtn.hidden = !managed;
+      toggleBtn.textContent = entry.enabled ? "停用" : "启用";
+    }
+    var deleteBtn = byId("piDetailDeleteBtn");
+    if (deleteBtn) {
+      deleteBtn.hidden = !managed;
+      deleteBtn.textContent = entry.source === "npm" ? "卸载包" : "删除";
+    }
+    var adoptBtn = byId("piDetailAdoptBtn");
+    if (adoptBtn) adoptBtn.hidden = entry.source !== "pi";
+    var body = byId("piDetailBody");
+    if (body) body.textContent = "加载中…";
+    return api("/admin/api/extensions/source?name=" + encodeURIComponent(name)).then(function (detail) {
+      if (state.piDetail !== name) return;
+      if (!detail || detail.ok === false) {
+        if (body) body.textContent = (detail && detail.error) || "读不到源码";
+        return;
+      }
+      if (body) body.textContent = detail.content || "";
+      if (summaryNode) {
+        if (entry.source === "pi") summaryNode.textContent = summarizePi(entry) + " · 只读：可以「导入并管理」复制到管理目录";
+        else if (entry.source === "path") summaryNode.textContent = summarizePi(entry) + " · 来自附加路径，只读，启停不改文件";
+        else if (entry.source === "npm") summaryNode.textContent = summarizePi(entry) + " · npm 包，可停用或卸载";
+        else summaryNode.textContent = summarizePi(entry) + " · 导入同名文件会覆盖它";
+      }
+    }).catch(function (error) {
+      if (body) body.textContent = error && error.message ? error.message : String(error);
+    });
+  }
+
+  function setPiEnabled(name, enabled) {
+    api("/admin/api/extensions/save", { method: "POST", body: { action: "toggle", name: name, enabled: enabled } })
+      .then(function (data) {
+        if (!data || data.ok === false) {
+          toast((data && data.error) || "操作失败", "warn");
+          return;
+        }
+        toast(enabled ? "已启用 " + name : "已停用 " + name, "ok");
+        state.pi = data;
+        renderPi();
+        if (state.piDetail) showPi(state.piDetail);
+      }).catch(fail);
+  }
+
+  function removePi(name) {
+    var entry = state.piDetailData;
+    var question = entry && entry.source === "npm" ? "卸载 npm 包 " + name + "？包目录会从管理目录删除，立即卸载。" : "删除扩展 " + name + "？文件会从管理目录移除，立即卸载。";
+    if (typeof window !== "undefined" && window.confirm(question) === false) return;
+    api("/admin/api/extensions/save", { method: "POST", body: { action: "delete", name: name } }).then(function (data) {
+      if (!data || data.ok === false) {
+        toast((data && data.error) || "删除失败", "warn");
+        return;
+      }
+      toast("已删除 " + name, "ok");
+      if (state.piDetail === name) {
+        state.piDetail = null;
+        state.piDetailData = null;
+        var card = byId("piDetailCard");
+        if (card) card.hidden = true;
+      }
+      state.pi = data;
+      renderPi();
+    }).catch(fail);
+  }
+
+  function resetPiImportForm() {
+    var fileNode = byId("piFileName");
+    if (fileNode) fileNode.value = "";
+    var sourceNode = byId("piFileSource");
+    if (sourceNode) sourceNode.value = "";
+  }
+
+  function focusPiImport() {
+    var card = byId("piImportCard");
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "start" });
+    var fileNode = byId("piFileName");
+    if (fileNode) fileNode.focus();
+  }
+
+  function adoptPi() {
+    var body = byId("piDetailBody");
+    var content = body ? body.textContent : "";
+    if (!state.piDetail || !content || content === "加载中…") {
+      toast("源码还没读到，稍等一下再试", "warn");
+      return;
+    }
+    var fileNode = byId("piFileName");
+    if (fileNode) fileNode.value = state.piDetail;
+    var sourceNode = byId("piFileSource");
+    if (sourceNode) sourceNode.value = content;
+    focusPiImport();
+    toast("已填入导入表单，确认后点「导入并加载」", "ok");
+  }
+
+  function importPi(event) {
+    if (event && event.preventDefault) event.preventDefault();
+    var fileNode = byId("piFileName");
+    var sourceNode = byId("piFileSource");
+    var button = byId("piImportBtn");
+    var filename = fileNode ? String(fileNode.value || "").trim() : "";
+    var source = sourceNode ? String(sourceNode.value || "") : "";
+    if (!filename) {
+      toast("先给扩展起个文件名", "warn");
+      return;
+    }
+    if (!source.trim()) {
+      toast("源码还是空的", "warn");
+      return;
+    }
+    if (button) button.disabled = true;
+    api("/admin/api/extensions/save", { method: "POST", body: { action: "import", filename: filename, source: source } })
+      .then(function (data) {
+        if (!data || data.ok === false) {
+          toast((data && data.error) || "导入失败", "warn");
+          return;
+        }
+        toast("已导入 " + filename + "，立即生效", "ok");
+        state.pi = data;
+        renderPi();
+        resetPiImportForm();
+        showPi(filename);
+      }).catch(fail).then(function () {
+        if (button) button.disabled = false;
+      });
+  }
+
+  function installPi(event) {
+    if (event && event.preventDefault) event.preventDefault();
+    var specNode = byId("piSpec");
+    var button = byId("piInstallBtn");
+    var spec = specNode ? String(specNode.value || "").trim() : "";
+    if (!spec) {
+      toast("先填要安装的 npm 包名", "warn");
+      return;
+    }
+    if (button) button.disabled = true;
+    toast("正在安装 " + spec + "，装完会自动加载…", "info");
+    api("/admin/api/extensions/save", { method: "POST", body: { action: "install", spec: spec } })
+      .then(function (data) {
+        if (!data || data.ok === false) {
+          toast((data && data.error) || "安装失败", "warn");
+          return;
+        }
+        var base = spec;
+        if (spec.charAt(0) === "@") {
+          var parts = spec.split("@");
+          base = "@" + parts[1];
+        } else {
+          base = spec.split("@")[0];
+        }
+        var entries = data.extensions && Array.isArray(data.extensions) ? data.extensions : [];
+        var installed = null;
+        for (var index = 0; index < entries.length; index++) {
+          if (entries[index].name === base || entries[index].packageName === base) installed = entries[index];
+        }
+        state.pi = data;
+        renderPi();
+        if (specNode) specNode.value = "";
+        if (installed) {
+          toast("已安装并加载 " + installed.name, "ok");
+          showPi(installed.name);
+        } else {
+          toast("已安装 " + base, "ok");
+        }
+      }).catch(fail).then(function () {
+        if (button) button.disabled = false;
+      });
+  }
+
+  function onPiListClick(event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    var toggle = target.closest("[data-pi-toggle]");
+    if (toggle) {
+      var name = toggle.getAttribute("data-pi-toggle");
+      var currentlyEnabled = toggle.getAttribute("data-pi-enabled") === "1";
+      setPiEnabled(name, !currentlyEnabled);
+      return;
+    }
+    var view = target.closest("[data-pi-view]");
+    if (view) {
+      showPi(view.getAttribute("data-pi-view"));
+      return;
+    }
+    var row = target.closest("[data-pi]");
+    if (row) showPi(row.getAttribute("data-pi"));
+  }
+
   function loadMcp() {
     return api("/admin/api/mcp").then(function (data) {
       state.mcp = data || {};
@@ -4159,6 +4578,29 @@ pre.code {
     if (skillForm) skillForm.addEventListener("submit", saveSkillForm);
     var skillList = byId("skillList");
     if (skillList) skillList.addEventListener("click", onSkillListClick);
+    var piReloadBtn = byId("piReloadBtn");
+    if (piReloadBtn) piReloadBtn.addEventListener("click", function () { loadPi(); });
+    var piImportFocusBtn = byId("piImportFocusBtn");
+    if (piImportFocusBtn) piImportFocusBtn.addEventListener("click", focusPiImport);
+    var piList = byId("piList");
+    if (piList) piList.addEventListener("click", onPiListClick);
+    var piImportForm = byId("piImportForm");
+    if (piImportForm) piImportForm.addEventListener("submit", importPi);
+    var piInstallForm = byId("piInstallForm");
+    if (piInstallForm) piInstallForm.addEventListener("submit", installPi);
+    var piImportResetBtn = byId("piImportResetBtn");
+    if (piImportResetBtn) piImportResetBtn.addEventListener("click", resetPiImportForm);
+    var piDetailToggleBtn = byId("piDetailToggleBtn");
+    if (piDetailToggleBtn) piDetailToggleBtn.addEventListener("click", function () {
+      if (!state.piDetailData) return;
+      setPiEnabled(state.piDetailData.name, !state.piDetailData.enabled);
+    });
+    var piDetailDeleteBtn = byId("piDetailDeleteBtn");
+    if (piDetailDeleteBtn) piDetailDeleteBtn.addEventListener("click", function () {
+      if (state.piDetailData) removePi(state.piDetailData.name);
+    });
+    var piDetailAdoptBtn = byId("piDetailAdoptBtn");
+    if (piDetailAdoptBtn) piDetailAdoptBtn.addEventListener("click", adoptPi);
     var skillReloadBtn = byId("skillReloadBtn");
     if (skillReloadBtn) skillReloadBtn.addEventListener("click", function () { loadSkills(); });
     var skillNewBtn = byId("skillNewBtn");

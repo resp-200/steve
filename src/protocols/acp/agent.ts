@@ -130,6 +130,7 @@ export function createAcpAgentApp(options: AcpAgentOptions): AgentApp {
 						access: options.allowLocalTools ? "exec" : "none",
 					}),
 					model: modelInfo(options.config),
+					piModels: [{ provider: String(options.config.model.provider), id: options.config.model.id, input: options.config.model.input, apiKey: options.config.apiKey, raw: options.config.model }],
 					log: options.logger,
 				});
 				const clientServers = (ctx.params.mcpServers ?? []).map((server) => ({ ...server, source: "client" as const }));
@@ -179,6 +180,7 @@ export function createAcpAgentApp(options: AcpAgentOptions): AgentApp {
 						access: options.allowLocalTools ? "exec" : "none",
 					}),
 					model: modelInfo(options.config),
+					piModels: [{ provider: String(options.config.model.provider), id: options.config.model.id, input: options.config.model.input, apiKey: options.config.apiKey, raw: options.config.model }],
 					log: options.logger,
 				});
 				const clientServers = (ctx.params.mcpServers ?? []).map((server) => ({ ...server, source: "client" as const }));

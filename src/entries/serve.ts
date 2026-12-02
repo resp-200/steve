@@ -68,10 +68,19 @@ import { createRunWorker, type RunTerminal, type RunWorker } from "../features/a
 import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
 import { modelInfo, workspacePolicy } from "../features/session/policy.js";
 import { loadExtensions, type ExtensionHost } from "../extensions/host.js";
+import {
+	deletePiExtension,
+	findPiExtensionFile,
+	importPiExtension,
+	installPiPackage,
+	piExtensionDir,
+	piExtensionPaths,
+	setPiExtensionEnabled,
+} from "../extensions/pi/store.js";
 import { envFileCandidates, loadEnvFiles, steveHomeDir, type AppConfig } from "../model/config.js";
 import { VERSION } from "../model/version.js";
 import { ADMIN_PAGE } from "./admin/page.js";
-import { ADMIN_PAGE_PATHS, createAdminRoutes } from "./admin/routes.js";
+import { ADMIN_PAGE_PATHS, createAdminRoutes, type PiExtensionSaveRequest, type PiExtensionView } from "./admin/routes.js";
 import { startHttpServer, type HttpExchange, type HttpRoute } from "../protocols/http/events.js";
 import {
 	classifyFeishuPayload,
@@ -573,7 +582,10 @@ async function main(): Promise<void> {
 	};
 	const skillsPrompt = (): string => skillCatalogPrompt(skillCatalog);
 
-	const extensions = await loadExtensions({ cwd, mode: "cli", workspace, model: describeModel(liveModel), log });
+	const piModels = liveConfig === undefined
+		? undefined
+		: [{ provider: String(liveConfig.model.provider), id: liveConfig.model.id, input: liveConfig.model.input, apiKey: liveConfig.apiKey, raw: liveConfig.model }];
+	const extensions = await loadExtensions({ cwd, mode: "cli", workspace, model: describeModel(liveModel), ...(piModels === undefined ? {} : { piModels }), log });
 	const assembly = assembleAgent({
 		config,
 		liveConfig: () => liveConfig,
@@ -621,6 +633,86 @@ async function main(): Promise<void> {
 	let mcpTools = new Set<string>();
 	/** Current statuses, in declaration order. Same array identity is not required: `/mcp` reads it on demand. */
 	let mcpStatuses: McpServerStatus[] = [];
+
+	/**
+	 * pi extensions: the same "apply in place" rule as MCP tools.
+	 *
+	 * `applyPiExtensions` runs after boot and after every console reload: a tool a
+	 * pi extension registered becomes callable on the next run, and one whose file
+	 * was disabled or deleted stops being advertised (`piKnown` remembers what came
+	 * from pi, so a live run's copy is never confused with a steve plugin's tool).
+	 */
+	const piKnown = new Set<string>();
+	let piTools = new Set<string>();
+	const applyPiExtensions = (): void => {
+		piTools = new Set(extensions.pi.filter((entry) => entry.status === "loaded").flatMap((entry) => entry.tools));
+		for (const name of piTools) {
+			piKnown.add(name);
+			const tool = extensions.tools.find((candidate) => candidate.name === name);
+			if (tool === undefined) continue;
+			// Same shape `assembleAgent` gives plugin tools: keep the annotations, fill
+			// the label pi may omit, and let the registry index it for previews.
+			const agentTool: AgentTool<any> = {
+				...tool,
+				label: tool.label ?? tool.name,
+				parameters: tool.parameters as AgentTool<any>["parameters"],
+				execute: tool.execute,
+			};
+			if (!assembly.tools.some((existing) => existing.name === agentTool.name)) assembly.tools.push(agentTool);
+			assembly.registry.add(agentTool);
+		}
+	};
+	applyPiExtensions();
+
+	/** What the console's 扩展 section lists. */
+	const piExtensionState = async (): Promise<PiExtensionView> => ({
+		dir: piExtensionDir(),
+		extraPaths: piExtensionPaths(),
+		extensions: extensions.pi,
+	});
+
+	/**
+	 * Imports / toggles / deletes a pi extension, then hot-reloads the set.
+	 *
+	 * The file work is the store's (path-confined, size-limited); the reload is the
+	 * host's. A failed import changes nothing, so the console can show the message
+	 * and keep the previous extension running.
+	 */
+	const piExtensionSave = async (request: PiExtensionSaveRequest): Promise<{ ok: true; view: PiExtensionView } | { ok: false; error: string }> => {
+		try {
+			if (request.action === "import") {
+				if (typeof request.filename !== "string" || request.filename.trim() === "") return { ok: false, error: "导入需要文件名" };
+				if (typeof request.source !== "string" || request.source.trim() === "") return { ok: false, error: "导入需要扩展源码" };
+				importPiExtension({ filename: request.filename.trim(), source: request.source });
+			} else if (request.action === "install") {
+				if (typeof request.spec !== "string" || request.spec.trim() === "") return { ok: false, error: "安装需要 npm 包名" };
+				const installed = await installPiPackage(request.spec);
+				log(`[pi] installed ${installed.name}${installed.version === undefined ? "" : `@${installed.version}`} from npm`);
+			} else if (request.action === "toggle") {
+				if (typeof request.name !== "string" || request.name.trim() === "") return { ok: false, error: "启停需要扩展名" };
+				const entry = findPiExtensionFile(request.name);
+				if (entry === undefined) return { ok: false, error: `没有找到扩展 ${request.name}` };
+				if (entry.source !== "steve" && entry.source !== "npm") return { ok: false, error: "只有导入的扩展和安装的 npm 包能在后台启停" };
+				setPiExtensionEnabled(request.name, request.enabled !== false);
+			} else if (request.action === "delete") {
+				if (typeof request.name !== "string" || request.name.trim() === "") return { ok: false, error: "删除需要扩展名" };
+				const entry = findPiExtensionFile(request.name);
+				if (entry === undefined) return { ok: false, error: `没有找到扩展 ${request.name}` };
+				if (entry.source !== "steve" && entry.source !== "npm") return { ok: false, error: "只能删除导入的扩展和安装的 npm 包" };
+				deletePiExtension(request.name);
+			} else {
+				return { ok: false, error: `unknown action "${String(request.action)}"` };
+			}
+		} catch (error) {
+			return { ok: false, error: error instanceof Error ? error.message : String(error) };
+		}
+
+		const reloaded = await extensions.reloadPi();
+		for (const failure of reloaded.errors) log(`[pi] ${failure.file}: ${failure.message}`);
+		applyPiExtensions();
+		log(`[pi] reloaded after console ${request.action}: ${extensions.pi.filter((entry) => entry.status === "loaded").length} loaded`);
+		return { ok: true, view: await piExtensionState() };
+	};
 
 	const mcp: McpManager = createMcpManager({
 		cwd,
@@ -681,7 +773,9 @@ async function main(): Promise<void> {
 		const requires = new Set(assembly.registry.permissionRequired());
 		// An MCP server that went away must stop being advertised, or the next run
 		// selects a tool nobody can call.
-		const tools = assembly.tools.filter((tool) => !tool.name.startsWith("mcp__") || mcpTools.has(tool.name));
+		const tools = assembly.tools.filter(
+			(tool) => (!tool.name.startsWith("mcp__") || mcpTools.has(tool.name)) && (!piKnown.has(tool.name) || piTools.has(tool.name)),
+		);
 		return snapshotEnvironment({
 			cwd,
 			workspace,
@@ -1766,6 +1860,10 @@ async function main(): Promise<void> {
 				// actually connected, and a save goes through the same reload the file
 				// watcher uses — so "saved" and "took effect" are the same moment.
 				mcpState,
+				// pi extensions: the console imports/reads/toggles them, and every change
+				// goes through the same reload the boot path used.
+				piState: piExtensionState,
+				piSave: piExtensionSave,
 				// The trace page needs two things only this process knows: which stream
 				// a chat talks into, and what each tool calls itself in the console.
 				channels: channelsForTrace,

@@ -5,9 +5,10 @@
  * plugin says "block this tool call" or "add this request header", never "emit
  * this ACP notification" — so one plugin works in every front end.
  *
- * This is steve's own host. It is *not* a compatibility layer for pi extensions:
- * those are loaded by `pi-coding-agent`'s extension runner, which this project
- * deliberately does not depend on.
+ * This is steve's own host; it has no dependency on `pi-coding-agent`. Extensions
+ * written for pi are loaded through `pi/` and adapted to this contract (see
+ * `docs/pi-extensions.md`), so one file can register tools here without another
+ * agent runtime.
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";

@@ -19,6 +19,7 @@
 - **执行轨迹**：后台「🧭 执行轨迹」页能按会话（或直接从飞书/微信对话）打开一条请求的完整链路——请求 → 运行 → 每轮 → 每次工具调用，含参数、返回、耗时和失败原因；参数默认遮住密钥，勾「显示原文」才给全。
 - **MCP 热加载**：`~/.steve/mcp.json` 里加/改/删 server 立即生效，控制台「MCP 服务」页也能直接配；不重启、不抖工具表，`/mcp` 在控制台、飞书、微信、HTTP 里都能问。
 - **插件化**：一切能力走插件（`registerTool` / `registerCommand` / `registerMcpServer` / `registerTrigger`），CLI 与 ACP 两端同时生效。
+- **pi 扩展也能跑**：为 pi 写的扩展（`export default (pi) => {}`）放进 `~/.steve/pi-extensions`，或从后台「🧱 扩展」页粘贴源码导入；可看源码、启停、删除，改完立即生效。不引入 `pi-coding-agent`。
 - **零运行时依赖**（pi 两个包 + ACP SDK），另带离线 mock server 与 ACP 客户端脚本方便本地验证。
 - **工程约定可机检**：`npm run arch:test` 查架构契约与发布卫生，`npm run verify` 一键跑全套回归。
 

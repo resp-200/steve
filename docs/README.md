@@ -18,6 +18,7 @@
 | [reminders.md](./reminders.md) | 定时提醒 | `~/.steve/reminders.json`、聊天里说「10 分钟后提醒我」、到点投递回原渠道、热部署与控制台 |
 | [web-tools.md](./web-tools.md) | 联网能力 | `web_search` / `web_fetch`、搜索厂商、SSRF 与限制 |
 | [plugins-and-mcp.md](./plugins-and-mcp.md) | 插件与 MCP | 插件发现、四类钩子、三类贡献；MCP server 接入与工具映射 |
+| [pi-extensions.md](./pi-extensions.md) | pi 扩展 | 为 pi 写的扩展怎么被加载、支持面与未实现名单；后台导入、从 npm 安装、源码查看、启停与热重载 |
 | [acp.md](./acp.md) | ACP 服务端 | 启动、传输、协议 ↔ pi 映射、会话持久化、打包分发、测试与抓包 |
 | [serve.md](./serve.md) | 常驻服务 | `steve-serve` HTTP/SSE、watch 触发器、后台审批；`steve start/stop`、退出码 75 |
 | [channels.md](./channels.md) | 消息渠道 | 飞书机器人（回调 / 长连接 / 卡片）与微信 ClawBot |

@@ -10,6 +10,9 @@
 插件是一个独立的 ES module，导出 `default (pi) => {}`。它能**加工具、加斜杠命令、加 MCP server、挂四类钩子、观察事件**，
 但**只能加约束、不能放宽安全边界**（路径收敛、权限闸门、截断都在核心）。
 
+> 想直接跑**为 pi 写的扩展**（`registerTool` / `registerCommand` / `on("tool_call")` 那套）？steve 也支持：
+> 文件放进 `~/.steve/pi-extensions` 或从后台「扩展」板块导入即可，见 [docs/pi-extensions.md](../docs/pi-extensions.md)。
+
 ```js
 export default function myPlugin(pi) {
   pi.registerTool({
@@ -224,6 +227,7 @@ cp examples/extensions/git-status.mjs ~/.steve/extensions/
 | 文件 | 职责 |
 | --- | --- |
 | `src/extensions/api.ts` | 插件契约：`ExtensionAPI`、`ExtensionContext`、`PluginTool` / `PluginCommand` / `PluginMcpServer`、各类 handler 类型 |
+| `src/extensions/pi/` | pi 扩展的存放、导入、启停、模块 shim、API 适配与加载 |
 | `src/extensions/host.ts` | 宿主：加载、隔离、钩子链、命令执行、工具/命令/MCP 收集、`attachSession` |
 | `src/extensions/discovery.ts` | 发现与 `STEVE_EXTENSIONS` / `STEVE_DISCOVERY` 解析 |
 | `src/extensions/builtin/*` | 四个内置插件（Tier 1） |

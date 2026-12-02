@@ -141,4 +141,4 @@ export default function (pi) {
 
 - **插件只说功能层的词汇**，不吐协议专属事件，所以同一个插件在两端行为一致：`/git-status` 在终端是斜杠命令，在 ACP 客户端里由 `available_commands_update` 播报、由 ACP 本地执行。
 - **隔离**：加载期抛错的插件被记录并跳过；钩子抛错只写日志，不会中断 agent 循环（`npm run plugins:test` 有专门断言）。
-- **不是 pi 扩展的兼容层**：pi 的扩展由 `pi-coding-agent` 的 extension runner 加载，本仓库刻意不依赖它；这里的 API 只是「pi 风格」（同名 `on(...)`、`ctx.hasUI`），因此不保证能直接跑 pi 的扩展文件。
+- **pi 扩展走独立适配层**：steve 不依赖 `pi-coding-agent`，所以 pi 的扩展不是由它的 runner 加载，而是由 `src/extensions/pi/` 发现、适配到本层契约后并入宿主（`registerTool` / `registerCommand` / `tool_call` 等常用 API；未实现的调用记进 `unsupported` 并降级为 no-op）。存放、导入与后台管理见 [pi-extensions.md](./pi-extensions.md)。

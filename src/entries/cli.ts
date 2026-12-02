@@ -529,6 +529,7 @@ async function main(): Promise<void> {
 		discover: discoveryEnabled(),
 		workspace,
 		model,
+		piModels: [{ provider: String(config.model.provider), id: config.model.id, input: config.model.input, apiKey: config.apiKey, raw: config.model }],
 		log: (message) => process.stderr.write(`${color.dim(message)}\n`),
 	});
 

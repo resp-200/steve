@@ -7,7 +7,11 @@
 | 决策 | 原因 | 代价 |
 | --- | --- | --- |
 | 不依赖 `pi-coding-agent` | 依赖树 10.5M → 434M，且内置工具 / 扩展宿主都在里面 | 本地工具、插件宿主都得自己写 |
-| 自己写插件宿主（pi 风格，**不是** pi 扩展兼容层） | pi 的扩展由 `pi-coding-agent` 的 runner 加载；`pi-agent-core` 只暴露 `transformContext` / `beforeToolCall` / `afterToolCall` / `streamFn` 等接缝 | 现成的 pi 扩展文件不能直接用 |
+| 自己写插件宿主（pi 风格），再为 pi 扩展单独做适配层 | pi 的扩展由 `pi-coding-agent` 的 runner 加载；`pi-agent-core` 只暴露 `transformContext` / `beforeToolCall` / `afterToolCall` / `streamFn` 等接缝，这几条足够我们把 `registerTool` / `registerCommand` / `on(tool_call…)` 这批高频 API 重新实现一遍 | 宿主 API 与 pi 只是「长得像」，需要适配层；pi 扩展里没用到的细节（`ui.*`、`sessionManager`）在我们的宿主里是 no-op |
+| 为 pi 扩展提供导入与后台管理（`~/.steve/pi-extensions` + 控制台） | 用户手里已经有 pi 扩展文件；「放进目录就能跑」比「重写成 steve 插件」现实得多，控制台要能看到它们配置了什么 | 只覆盖 pi API 的一个子集，未实现的调用记进 `unsupported`；扩展仍是可信代码，导入等于允许执行 |
+| 用 `node_modules` shim 兜住 `typebox` 等裸导入，而不是新增依赖或打包 | 扩展常见写法是 `import { Type } from "typebox"`；`typebox` 是 `pi-ai` 的传递依赖，直接 import 会违反「不新增运行时依赖」 | 管理目录下多一个生成的 `node_modules`；`typebox` 不可解析时 shim 跳过并给出明确警告 |
+| npm 安装走 `npm install --prefix`，用自己的缓存 `~/.steve/.npm-cache` | pi 生态的扩展普遍只发布源码（`pi.extensions` 指向 `src/index.ts`），拷贝单个文件不够；而用用户的 `~/.npm` 会被 root 属主、代理配置、`npm ci` 锁文件等外部状态影响 | 后台安装是同步等 npm 的（最长 3 分钟）；只接受仓库包名，`git:` / `file:` / URL 不开放 |
+| 用 `module.registerHooks` 同时做 `.js`→`.ts` 解析与 `node_modules` 下的类型擦除 | pi 包用 TS 风格 `./runtime.js` 互相引用；Node 22/24 原生拒绝擦除 `node_modules` 下的 `.ts`，只靠原生能力跑不了 npm 装的 pi 包 | 多一个加载钩子，只对管理目录生效；`stripTypeScriptTypes` 仍是实验 API，升级 Node 时要回归 |
 | 插件优先，而非插件唯一 | 一切**能力**走插件；引导、边界、协议三件事留在核心 | 需要不断用 dogfooding 检验 API 是否够用 |
 | MCP 实现留在核心、由插件声明 | 子进程生命周期必须被保证（会话结束要关干净） | 插件只能声明，不能自己实现传输 |
 | 会话持久化留在核心 | 「存哪里 / 存不存」是引导决策，丢历史不可接受 | 插件无法替换存储实现 |

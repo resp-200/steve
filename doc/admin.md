@@ -28,7 +28,7 @@ steve-serve --port 8892 --token <你的-token>
   （仅回环地址允许）时接口直接开放。
 - 不想启用后台时加 `--no-admin`。
 
-## 七个板块
+## 板块
 
 ### 1. 概览
 
@@ -219,7 +219,26 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 - **删除**：立即从可用列表里消失；正在跑的那一轮不受影响。
 - 细节（渐进式披露的三层、热部署怎么监听、`/skills` 指令）见 [docs/skills.md](../docs/skills.md)。
 
-### 9. 执行轨迹
+### 9. 扩展
+
+> 跑的是**为 pi 写的扩展**（`export default (pi) => {}`）：能注册工具、注册命令、挂钩子。
+> 导入、启停、删除都是**立即重载**，不用重启。
+
+- **已配置的扩展**：文件名、来源（管理目录 `~/.steve/pi-extensions` / `STEVE_PI_EXTENSIONS` / `~/.pi/agent/extensions`）、
+  状态（已加载 / 加载失败 / 已停用）、注册出来的工具与命令、体积。加载失败的扩展在页头单独提示，
+  其余扩展照常跑。
+- **看源码**：点一行显示磁盘上正在生效的那份源码；`~/.pi` 里的扩展只读，但可以点「导入并管理」
+  把源码填进导入表单。
+- **导入**：粘贴源码 + 文件名，写进管理目录并立即加载；同名覆盖。只认 `.mjs` / `.js` / `.ts` / `.mts`，
+  源码里必须有 `export default`。
+- **从 npm 安装**：填包名（如 `pi-computer-use`，可带 `@版本`），装进管理目录的 `node_modules` 并立即加载；
+  卸载时连包目录一起删。只接受 npm 仓库里的名字，`git:` / `file:` / URL 不开放；安装走 steve 自己的 npm 缓存
+  `~/.steve/.npm-cache`，不依赖、也不改你的 `~/.npm`。
+- **启停 / 删除**：只对管理目录里的扩展和 npm 包生效（外部文件不动）；停用状态记在
+  `~/.steve/pi-extensions.json`。
+- 支持哪些 pi API、`.ts` 怎么写、哪些 API 是 no-op，见 [docs/pi-extensions.md](../docs/pi-extensions.md)。
+
+### 10. 执行轨迹
 
 > 这是**复盘**用的页面，不是监控大盘：读的是会话日志本身，不额外采集。
 
@@ -232,7 +251,7 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
   这类键的值换成 `***`）。要读原文就勾「显示原文」，页面会带 `reveal=1` 重新请求一次。
 - 细节（四层形状、因果边约定、为什么耗时是算出来的）见 [docs/traces.md](../docs/traces.md)。
 
-### 10. 系统
+### 11. 系统
 
 - 版本 / Node / PID / 工作目录 / streams 目录。
 - **日志**：级别 `debug|info|warn|error` 与**日志目录**（只接受文件夹路径，留空用默认的
@@ -293,6 +312,9 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | GET | `/admin/api/skills` | `{ok,dir,skills:[{name,description,dir,bodyBytes,files,problem?}],problems}` |
 | GET | `/admin/api/skills/body?name=<名字>` | `{ok,name,description,body,files}`：正文与附件清单；找不到返回 404 `{ok:false,error}` |
 | POST | `/admin/api/skills/save` | `{action:"save",name,description,body}` 或 `{action:"delete",name}` → `{ok,restartRequired:false,dir,skills,problems}`；**立即生效**，名字非法 / 缺描述 / 缺正文返回 400 |
+| GET | `/admin/api/extensions` | pi 扩展：`{ok,dir,extraPaths,extensions:[{name,file,source,enabled,status,error?,bytes,mtimeMs,tools,commands,hooks,unsupported}]}` |
+| GET | `/admin/api/extensions/source?name=<文件名>` | `{ok,name,source,file,bytes,editable,content}`：磁盘上的源码；找不到返回 404 |
+| POST | `/admin/api/extensions/save` | `{action:"import",filename,source}` / `{action:"install",spec}` / `{action:"toggle",name,enabled}` / `{action:"delete",name}` → `{ok,restartRequired:false,…列表}`；**立即重载**，路径穿越 / 非法文件名 / 非 npm 包名 400，外部目录的扩展不能启停或删除 |
 | GET | `/admin/api/traces?streamId=<id>&from=<seq>&reveal=0\|1` | 一条请求的完整链路 `{ok,streamId,requests,runs…,summary,summaryLine,masked,events}`；不带 `streamId` 时返回 `{ok,streams,channels}` 供页面挑会话；**默认脱敏**，`reveal=1` 才给参数原文；非法 id 400、会话不存在 404 |
 | POST | `/admin/api/system/save` | `{logLevel?,logDir?,persona?}`；`persona` 传空串即清除 |
 | GET | `/admin/api/files?path=...&reveal=0\|1` | 读取白名单配置文件 |

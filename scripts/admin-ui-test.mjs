@@ -361,6 +361,33 @@ try {
 		{ label: "登录表单提交", timeoutMs: 10_000 },
 	);
 	check("用页面登录表单登录成功", loggedIn === true);
+
+	// The 扩展 view is the one place a person installs pi extensions from npm, so
+	// it has to render and keep its install control reachable without a reload.
+	await goto(`http://127.0.0.1:${SERVE_PORT}/admin#extensions`);
+	const extensionsPane = await waitFor(
+		() =>
+			page.evaluate(
+				undefined,
+				`(() => {
+					const form = document.getElementById("piInstallForm");
+					const pane = form && form.closest(".view");
+					return !!(form && pane && !pane.hidden && document.getElementById("piList") && document.getElementById("piImportForm"));
+				})()`,
+			),
+		{ label: "扩展开面板渲染", timeoutMs: 15_000 },
+	);
+	check("浏览器里打开「扩展」面板", extensionsPane === true);
+	const installEntry = await page.evaluate(
+		undefined,
+		`(() => {
+			const input = document.getElementById("piSpec");
+			const button = document.getElementById("piInstallBtn");
+			return input ? (input.getAttribute("placeholder") || "") + "|" + (button ? button.textContent.trim() : "") : "";
+		})()`,
+	);
+	check("扩展面板有 npm 安装入口", installEntry.includes("pi-computer-use") && installEntry.includes("安装并加载"), String(installEntry));
+
 	await goto(`http://127.0.0.1:${SERVE_PORT}/admin#search`);
 
 	const searchPane = await waitFor(

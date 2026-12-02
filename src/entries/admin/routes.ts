@@ -54,6 +54,8 @@ import type { StreamLog } from "../../features/session/stream-log.js";
 import { isValidTimezone, parseCron } from "../../features/trigger/schedule.js";
 import type { RunWorker } from "../../features/agent/worker.js";
 import type { SearchSettingsApi } from "../../extensions/settings.js";
+import type { PiExtensionInfo } from "../../extensions/pi/loader.js";
+import { readPiExtensionSource } from "../../extensions/pi/store.js";
 import {
 	PERMISSION_LEVELS,
 	destructiveRules,
@@ -68,6 +70,30 @@ import { applyHeaders, hostOf, providerHeaders } from "../../model/request-heade
 import { VERSION } from "../../model/version.js";
 import { readSkillDocument, type SkillCatalog } from "../../features/skill/catalog.js";
 import type { HttpExchange, HttpRoute } from "../../protocols/http/events.js";
+
+/** What the console shows for pi extensions (one section, one source of truth). */
+export interface PiExtensionView {
+	/** The managed directory the console imports into. */
+	dir: string;
+	/** Files or directories added through `STEVE_PI_EXTENSIONS`. */
+	extraPaths: string[];
+	extensions: PiExtensionInfo[];
+}
+
+/** What the console asks the host to do with a pi extension. */
+export interface PiExtensionSaveRequest {
+	action: "import" | "install" | "toggle" | "delete";
+	/** File or package name for toggle/delete (`hello.ts`, `pi-computer-use`). */
+	name?: string;
+	/** Toggle target when `action` is "toggle". */
+	enabled?: boolean;
+	/** Import: file name to write into the managed directory. */
+	filename?: string;
+	/** Import: the module source. */
+	source?: string;
+	/** Install: npm spec (`pi-computer-use`, `pkg@1.2.3`, `@scope/pkg`). */
+	spec?: string;
+}
 
 /** What the console asks for: write a skill, or remove one. */
 export type SkillSaveRequest =
@@ -135,6 +161,16 @@ export interface AdminDeps {
 	skillsState?: () => Promise<SkillCatalog>;
 	/** Saves or deletes one skill; returns the fresh catalog so the page redraws once. */
 	saveSkills?: (operation: SkillSaveRequest) => Promise<{ ok: true; catalog: SkillCatalog } | { ok: false; error: string }>;
+	/**
+	 * pi extensions and their load status. Absent when the entry does not host
+	 * them; the console then shows why instead of an empty list that looks broken.
+	 */
+	piState?: () => Promise<PiExtensionView>;
+	/**
+	 * Imports, enables/disables or deletes one pi extension and reloads the set,
+	 * so the page's next GET shows what the next message will run.
+	 */
+	piSave?: (request: PiExtensionSaveRequest) => Promise<{ ok: true; view: PiExtensionView } | { ok: false; error: string }>;
 	/**
 	 * Web search settings, handed over by the plugin that owns the capability.
 	 * Absent when that plugin failed to load, in which case the console says so
@@ -256,6 +292,29 @@ function parseBody(exchange: HttpExchange): Record<string, unknown> {
 	}
 	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("body must be a JSON object");
 	return parsed as Record<string, unknown>;
+}
+
+/** Parses the console's extension action; problems are 400s, not exceptions. */
+function readPiExtensionRequest(body: Record<string, unknown>): PiExtensionSaveRequest | { error: string } {
+	const action = body.action;
+	if (action !== "import" && action !== "install" && action !== "toggle" && action !== "delete") {
+		return { error: "action 必须是 import、install、toggle 或 delete" };
+	}
+	const request: PiExtensionSaveRequest = { action };
+	if (typeof body.name === "string" && body.name.trim() !== "") request.name = body.name.trim();
+	if (typeof body.filename === "string" && body.filename.trim() !== "") request.filename = body.filename.trim();
+	if (typeof body.source === "string" && body.source !== "") request.source = body.source;
+	if (typeof body.spec === "string" && body.spec.trim() !== "") request.spec = body.spec.trim();
+	if (typeof body.enabled === "boolean") request.enabled = body.enabled;
+	if (action === "import" && request.filename === undefined) return { error: "导入需要 filename" };
+	if (action === "import" && request.source === undefined) return { error: "导入需要 source" };
+	if (action === "install" && request.spec === undefined) return { error: "安装需要 spec（npm 包名，可带版本）" };
+	if (action === "toggle") {
+		if (request.name === undefined) return { error: "启停需要 name" };
+		if (request.enabled === undefined) request.enabled = true;
+	}
+	if (action === "delete" && request.name === undefined) return { error: "删除需要 name" };
+	return request;
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
@@ -1647,6 +1706,87 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 						: `[admin] skill ${operation.request.name} saved, the next message sees ${result.catalog.skills.length} skill(s)`,
 				);
 				exchange.json(200, { ok: true, restartRequired: false, ...result.catalog });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/extensions`,
+			handle: async (exchange) => {
+				if (deps.piState === undefined) {
+					exchange.json(200, { ok: true, unavailable: "this entry point does not host pi extensions", dir: "", extraPaths: [], extensions: [] });
+					return;
+				}
+				try {
+					exchange.json(200, { ok: true, ...(await deps.piState()) });
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+				}
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/extensions/source`,
+			handle: async (exchange) => {
+				if (deps.piState === undefined) {
+					fail(exchange, 503, "this entry point does not host pi extensions");
+					return;
+				}
+				const name = exchange.request.query.get("name")?.trim() ?? "";
+				if (name === "") {
+					fail(exchange, 400, "name 不能为空");
+					return;
+				}
+				// Reading is confined by the store: only files discovery already found,
+				// so `?name=../../.ssh/id_rsa` cannot walk out of the extension dirs.
+				const read = readPiExtensionSource(name);
+				if (!read.ok) {
+					fail(exchange, read.reason.includes("no pi extension") ? 404 : 400, read.reason);
+					return;
+				}
+				exchange.json(200, {
+					ok: true,
+					name: read.entry.name,
+					source: read.entry.source,
+					file: read.entry.file,
+					bytes: read.entry.bytes,
+					editable: read.entry.source === "steve",
+					content: read.content,
+				});
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/extensions/save`,
+			handle: async (exchange) => {
+				if (deps.piSave === undefined) {
+					fail(exchange, 503, "this entry point does not host pi extensions");
+					return;
+				}
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const request = readPiExtensionRequest(body);
+				if ("error" in request) {
+					fail(exchange, 400, request.error);
+					return;
+				}
+				let result: { ok: true; view: PiExtensionView } | { ok: false; error: string };
+				try {
+					result = await deps.piSave(request);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				if (!result.ok) {
+					fail(exchange, 400, result.error);
+					return;
+				}
+				logger.info(`[admin] pi extension ${request.action} ${request.filename ?? request.name ?? ""}, ${result.view.extensions.filter((entry) => entry.status === "loaded").length} loaded`);
+				exchange.json(200, { ok: true, restartRequired: false, ...result.view });
 			},
 		},
 		{

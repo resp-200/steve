@@ -121,6 +121,7 @@ src/extensions/api.ts           插件契约：on / registerTool / registerComma
 src/extensions/host.ts          插件宿主：发现、加载、钩子链、错误隔离
 src/extensions/discovery.ts     插件发现与 STEVE_EXTENSIONS / STEVE_DISCOVERY 的解析
 src/extensions/settings.ts      设置面契约：插件把「控制台要渲染的设置」交出来，入口不 import 能力
+src/extensions/pi/              pi 扩展：目录、导入/启停、npm 安装、API 适配、加载与热重载（不依赖 pi-coding-agent）
 src/extensions/builtin/         内置插件：会话命令（含 /mcp）、本地工具、演示工具、联网工具、mcp.json、watch.json
 
 ── L4 内核 / L5 模型 ─────────────────────────────────────────────────
