@@ -98,7 +98,14 @@ jobs:
         if: steps.check.outputs.publish == 'true'
         run: |
           VERSION="${{ steps.check.outputs.version }}"
-          FOUND=$(npm view "@zhyoung/steve@$VERSION" version 2>/dev/null || true)
+          # npm 的读接口有复制延迟：刚 publish 完可能短暂查不到，重试一会儿再判死。
+          FOUND=""
+          for attempt in $(seq 1 12); do
+            FOUND=$(npm view "@zhyoung/steve@$VERSION" version 2>/dev/null || true)
+            [ "$FOUND" = "$VERSION" ] && break
+            echo "registry 还没看到 $VERSION（第 $attempt 次），15s 后重试"
+            sleep 15
+          done
           echo "registry 上的 $VERSION: ${FOUND:-<missing>}"
           if [ "$FOUND" != "$VERSION" ]; then
             echo "::error::npm 上查不到 @zhyoung/steve@$VERSION，发布没有真正生效"
