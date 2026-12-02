@@ -77,7 +77,18 @@ jobs:
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if npm view "@zhyoung/steve@$VERSION" version >/dev/null 2>&1; then
+          # 直接问 registry 的 HTTP 状态：200=已发布，404=新版本。
+          # npm view 出错时也会非 0 退出，不能拿来区分「没有」和「查不到」。
+          PUBLISHED=no
+          for attempt in $(seq 1 6); do
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/@zhyoung%2Fsteve/$VERSION" || true)
+            case "$CODE" in
+              200) PUBLISHED=yes; break ;;
+              404) PUBLISHED=no; break ;;
+              *) echo "registry 查询返回 $CODE（第 $attempt 次），10s 后重试"; sleep 10 ;;
+            esac
+          done
+          if [ "$PUBLISHED" = "yes" ]; then
             echo "::notice::$VERSION 已存在于 npm，本次只验证不发布"
             echo "publish=false" >> "$GITHUB_OUTPUT"
           else
@@ -89,8 +100,19 @@ jobs:
       - name: 发布到 npm
         if: steps.check.outputs.publish == 'true'
         run: |
+          VERSION="${{ steps.check.outputs.version }}"
           set -o pipefail
-          npm publish 2>&1 | tee /tmp/publish.log
+          if npm publish 2>&1 | tee /tmp/publish.log; then
+            exit 0
+          fi
+          # 检查步骤与 registry 的读复制存在竞态：刚发过的版本会被判成「新」，
+          # 再发一次必然报「不能覆盖已发布版本」。确认已存在就当作成功。
+          FOUND=$(npm view "@zhyoung/steve@$VERSION" version 2>/dev/null || true)
+          if [ "$FOUND" = "$VERSION" ]; then
+            echo "::notice::$VERSION 已经在 npm 上，跳过重复发布"
+            exit 0
+          fi
+          exit 1
 
       # publish 退出码为 0 不等于 registry 上真的有了：曾经出现过「步骤全绿、
       # npm 上查不到这个版本」的情况。发布后必须回查一次，缺了就红。
