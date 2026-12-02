@@ -44,6 +44,32 @@ jobs:
           set -o pipefail
           npm run verify:ci 2>&1 | tee /tmp/verify.log
 
+      # 失败时把失败套件与错误尾部写成 commit status：不需要登录就能在提交页看到。
+      - name: 失败摘要（公开可读）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+          path = "/tmp/verify.log"
+          log = open(path, encoding="utf-8", errors="ignore").read() if os.path.exists(path) else ""
+          labels = re.findall(r"^✗ (.+?)\s{2,}\d+ms", log, re.M) or ["pipeline"]
+          def post(context, description):
+              body = json.dumps({"state": "failure", "context": context, "description": description[:140]}).encode()
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/statuses/{os.environ['GITHUB_SHA']}",
+                  data=body, method="POST",
+                  headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json"})
+              urllib.request.urlopen(req, timeout=20)
+          for label in labels[:4]:
+              m = re.search(r"── " + re.escape(label) + r" ─+\n(.*?)(?=\n── |\Z)", log, re.S)
+              lines = [l.strip() for l in (m.group(1) if m else "").splitlines() if l.strip()]
+              post(f"verify/{label}", " | ".join(lines[-2:]) if lines else "no output")
+          PY
+
       # 回归失败时把「失败：…」和日志尾部写成 check run 的 summary。
       # job 日志要登录才能看，check run 的 output 是公开可读的，排障少绕一圈。
       - name: 失败摘要

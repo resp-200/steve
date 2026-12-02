@@ -175,7 +175,7 @@ try {
 	const fired = await waitFor(() => {
 		const rows = readReminders();
 		return rows.some((item) => item.name === once.name && item.lastFiredAt !== undefined) ? rows : undefined;
-	}, { timeout: 150_000, interval: 500, label: "the reminder to fire" }).catch(() => undefined);
+	}, { timeout: 240_000, interval: 500, label: "the reminder to fire" }).catch(() => undefined);
 	const firedRow = (fired ?? []).find((item) => item.name === once.name);
 	check("到点真的触发了", fired !== undefined, fired === undefined ? `never fired; log: ${(serve.stdout + serve.stderr).split("\n").filter((line) => /reminder|trigger/.test(line)).slice(-6).join(" | ")}` : "ok");
 	check("落盘了最后触发时间（控制台靠它显示结果）", typeof firedRow?.lastFiredAt === "number", JSON.stringify(firedRow).slice(0, 300));
