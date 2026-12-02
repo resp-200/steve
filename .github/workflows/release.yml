@@ -80,7 +80,7 @@ jobs:
           let log = "";
           try { log = fs.readFileSync("/tmp/verify.log", "utf8"); } catch {}
           const lines = log.split("\n");
-          const failed = lines.filter((line) => /^(失败：|✗)/.test(line)).slice(-20).join("\n");
+          const failed = lines.filter((line) => /^(失败：|✗|\s+✗ )/.test(line)).slice(-40).join("\n");
           const summary = (failed + "\n\n" + lines.slice(-80).join("\n")).slice(-60000);
           fs.writeFileSync("/tmp/check.json", JSON.stringify({
             name: "verify-diagnostic",
