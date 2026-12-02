@@ -1,23 +1,27 @@
 #!/usr/bin/env node
 // Verifies the WeChat (ClawBot / iLink) channel end to end:
 //
-//   A. the wire format: request headers, base_info, the send body, and the update
-//      parser (own messages, media, missing context tokens, the cursor)
+//   A. the wire format: request headers, base_info, the send body, the image body,
+//      the media helpers (sizes, keys, upload request), and the update parser (own
+//      messages, media, missing context tokens, the cursor)
 //   B. who may drive the bot: the scanning account, STEVE_WECHAT_ALLOW, and an
 //      owner-less session refusing everyone
 //   C. a fake iLink server: QR login (including an expired code), long polling that
-//      only advances the cursor when the server hands one back, session expiry, and
-//      a real sendmessage reaching the server with the text the model produced
+//      only advances the cursor when the server hands one back, session expiry, a
+//      real sendmessage reaching the server with the text the model produced, and a
+//      picture going through getuploadurl -> encrypted CDN upload -> sendmessage
 //   D. the terminal QR: our encoder against the shapes a login URL takes, and the
 //      refusal to silently truncate something that does not fit
 //
 //   npm run build && node scripts/wechat-test.mjs
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createDecipheriv, createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, sessionWithBotId, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat/client.js";
+import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, sessionWithBotId, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, buildSendImageBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat/client.js";
+import { aesKeyForItem, buildUploadUrlRequest, mediaCipherSize, UPLOAD_MEDIA_IMAGE } from "../dist/model/wechat/media.js";
 import { clearWechatSession, createWechatClient, loginWechat, pollWechat, readWechatSession, WechatSessionExpired, writeWechatSession } from "../dist/features/channel/wechat.js";
 import { encodeQr, qrPainter, renderQr, renderQrPng } from "../dist/features/channel/qr.js";
 
@@ -40,6 +44,19 @@ function wire() {
 	check("send body keeps text in a type-1 item", JSON.stringify(body.item_list) === JSON.stringify([{ type: 1, text_item: { text: "你好" } }]), JSON.stringify(body.item_list));
 	check("send body carries the idempotency key", body.client_id === "steve-1");
 	check("send body leaves the sender blank (the bot is implied)", body.from_user_id === "");
+
+	/* pictures: the half that never needs a network */
+	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+	check("padding adds a block when the file is already aligned", mediaCipherSize(16) === 32 && mediaCipherSize(15) === 16, `${mediaCipherSize(16)} ${mediaCipherSize(15)}`);
+	check("an empty file still encrypts to one block", mediaCipherSize(0) === 16, String(mediaCipherSize(0)));
+	const uploadRequest = buildUploadUrlRequest({ filekey: "f".repeat(32), to: "wxid_a", raw: png, keyHex: "a".repeat(32) });
+	check("the upload request never carries the plaintext", uploadRequest.rawsize === png.length && uploadRequest.filesize === mediaCipherSize(png.length) && !("raw" in uploadRequest), JSON.stringify(uploadRequest));
+	const imageBody = buildSendImageBody({ to: "wxid_a", contextToken: "ctx-1", clientId: "steve-2", media: { encryptQueryParam: "q", aesKey: aesKeyForItem("a".repeat(32)), cipherSize: 80 } });
+	const imageItems = imageBody.msg.item_list;
+	check("the image reply reuses the reply envelope", imageBody.msg.message_type === 2 && imageBody.msg.context_token === "ctx-1" && imageBody.msg.client_id === "steve-2", JSON.stringify(imageBody.msg));
+	check("the image reply has exactly one type-2 item", Array.isArray(imageItems) && imageItems.length === 1 && imageItems[0].type === 2, JSON.stringify(imageItems));
+	check("the image item carries the opaque query param", imageItems[0].image_item.media.encrypt_query_param === "q" && imageItems[0].image_item.media.encrypt_type === 1, JSON.stringify(imageItems[0]));
+	check("the image item wraps the hex key as base64 text", imageItems[0].image_item.media.aes_key === Buffer.from("a".repeat(32), "utf8").toString("base64"), imageItems[0].image_item.media.aes_key);
 
 	const parsed = readUpdates({
 		get_updates_buf: "buf-2",
@@ -150,10 +167,12 @@ async function withFakeIlink(run, { confirmed = { bot_token: "bot-token-1", bot_
 		const chunks = [];
 		request.on("data", (chunk) => chunks.push(chunk));
 		request.on("end", () => {
-			const raw = Buffer.concat(chunks).toString("utf8");
+			const bodyBytes = Buffer.concat(chunks);
+			const raw = bodyBytes.toString("utf8");
 			const url = new URL(request.url, "http://127.0.0.1");
-			const body = raw === "" ? undefined : JSON.parse(raw);
-			requests.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), headers: request.headers, body });
+			const isJson = String(request.headers["content-type"] ?? "").includes("application/json");
+			const body = isJson && raw !== "" ? JSON.parse(raw) : undefined;
+			requests.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), headers: request.headers, body, bodyBytes });
 			const json = (payload) => {
 				response.writeHead(200, { "content-type": "application/json" });
 				response.end(JSON.stringify({ ret: 0, ...payload }));
@@ -178,6 +197,18 @@ async function withFakeIlink(run, { confirmed = { bot_token: "bot-token-1", bot_
 				case "/ilink/bot/sendtyping":
 				case "/ilink/bot/sendmessage":
 					json({});
+					return;
+				case "/ilink/bot/getuploadurl":
+					json({ upload_param: "up-param-1" });
+					return;
+				case "/c2c/upload":
+					response.writeHead(200, { "x-encrypted-param": "enc-param-1" });
+					response.end();
+					return;
+				case "/c2c/noheader/upload":
+					// A 2xx that forgot the header: the reply cannot be turned into an item.
+					response.writeHead(200);
+					response.end();
 					return;
 				case "/ilink/bot/getupdates": {
 					const cursor = body?.get_updates_buf ?? "";
@@ -378,6 +409,56 @@ async function againstFakeServer() {
 		const second = requests.filter((item) => item.path === "/ilink/bot/sendmessage").at(-1);
 		check("each reply gets its own client id", second?.body?.msg?.client_id !== sendCall?.body?.msg?.client_id, `${sendCall?.body?.msg?.client_id} vs ${second?.body?.msg?.client_id}`);
 
+		/* pictures: getuploadurl -> encrypted CDN upload -> type-2 item */
+		const dir = mkdtempSync(join(tmpdir(), "steve-wechat-image-"));
+		try {
+			const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+			const file = join(dir, "one.png");
+			writeFileSync(file, png);
+			const pictures = createWechatClient(session, undefined, { cdnBase: `${baseUrl}/c2c` });
+			await pictures.sendImage({ to: "wxid_owner", contextToken: "ctx-9", filePath: file });
+
+			const uploadCall = requests.filter((item) => item.path === "/ilink/bot/getuploadurl").at(-1);
+			check("a picture first asks for a CDN slot", uploadCall !== undefined);
+			check("the upload request names a picture and a recipient", uploadCall?.body?.media_type === UPLOAD_MEDIA_IMAGE && uploadCall?.body?.to_user_id === "wxid_owner", JSON.stringify(uploadCall?.body));
+			check("the upload request carries the plaintext md5 and size", uploadCall?.body?.rawsize === png.length && uploadCall?.body?.rawfilemd5 === createHash("md5").update(png).digest("hex"), JSON.stringify(uploadCall?.body));
+			const expectedCipher = mediaCipherSize(png.length);
+			check("the upload request declares the padded size", uploadCall?.body?.filesize === expectedCipher, `${uploadCall?.body?.filesize} vs ${expectedCipher}`);
+			check("the upload request carries a 16-byte hex key", /^[0-9a-f]{32}$/.test(uploadCall?.body?.aeskey ?? ""), String(uploadCall?.body?.aeskey));
+			check("the upload request carries a hex filekey", /^[0-9a-f]{32}$/.test(uploadCall?.body?.filekey ?? ""), String(uploadCall?.body?.filekey));
+			check("the upload request skips the thumbnail", uploadCall?.body?.no_need_thumb === true, JSON.stringify(uploadCall?.body));
+
+			const cdnCall = requests.filter((item) => item.path === "/c2c/upload").at(-1);
+			check("the ciphertext goes to the CDN slot it was given", cdnCall?.query.encrypted_query_param === "up-param-1" && cdnCall?.query.filekey === uploadCall?.body?.filekey, JSON.stringify(cdnCall?.query));
+			check("the CDN body is the padded ciphertext", cdnCall?.bodyBytes?.length === expectedCipher, String(cdnCall?.bodyBytes?.length));
+			const decipher = createDecipheriv("aes-128-ecb", Buffer.from(uploadCall?.body?.aeskey ?? "", "hex"), null);
+			const decrypted = Buffer.concat([decipher.update(cdnCall?.bodyBytes ?? Buffer.alloc(0)), decipher.final()]);
+			check("the CDN body decrypts back to the file", decrypted.equals(png), `${decrypted.length} bytes`);
+
+			const imageSend = requests.filter((item) => item.path === "/ilink/bot/sendmessage").at(-1);
+			const imageItem = imageSend?.body?.msg?.item_list?.[0];
+			check("the picture is sent as a type-2 item", imageItem?.type === 2 && imageSend?.body?.msg?.context_token === "ctx-9", JSON.stringify(imageItem));
+			check("the image item references the CDN blob", imageItem?.image_item?.media?.encrypt_query_param === "enc-param-1" && imageItem?.image_item?.media?.encrypt_type === 1, JSON.stringify(imageItem));
+			check("the image item wraps the hex key in base64", imageItem?.image_item?.media?.aes_key === aesKeyForItem(uploadCall?.body?.aeskey ?? ""), String(imageItem?.image_item?.media?.aes_key));
+			check("the image item declares the ciphertext size", imageItem?.image_item?.mid_size === expectedCipher, String(imageItem?.image_item?.mid_size));
+
+			// Three ways this step fails, and each has to say which one it was.
+			const failure = async (path, cdnBase) => {
+				try {
+					await createWechatClient(session, undefined, { cdnBase }).sendImage({ to: "wxid_owner", contextToken: "ctx-9", filePath: path });
+					return "";
+				} catch (error) {
+					return error instanceof Error ? error.message : String(error);
+				}
+			};
+			check("a missing file names the path", (await failure(join(dir, "missing.png"), `${baseUrl}/c2c`)).includes("missing.png"), "no error");
+			writeFileSync(join(dir, "empty.png"), Buffer.alloc(0));
+			check("an empty file says so", (await failure(join(dir, "empty.png"), `${baseUrl}/c2c`)).includes("is empty"), "no error");
+			check("a CDN reply without the header is an error, not a blank image", (await failure(file, `${baseUrl}/c2c/noheader`)).includes("x-encrypted-param"), "no error");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+
 		/* typing: best effort, one config fetch then a cached ticket */
 		const typing = createWechatClient(session);
 		await typing.setTyping({ userId: "wxid_owner", contextToken: "ctx-9", on: true });
@@ -387,7 +468,7 @@ async function againstFakeServer() {
 		check("the typing ticket is fetched once per user", configs.length === 1, String(configs.length));
 		check("typing toggles on and off with the cached ticket", typings.length === 2 && typings[0].body.status === 1 && typings[1].body.status === 2 && typings[0].body.typing_ticket === "ticket-1", JSON.stringify(typings.map((item) => item.body)));
 
-		check("the poll did not run away after the first batch", requests.length < 40, String(requests.length));
+		check("the poll did not run away after the first batch", requests.filter((item) => item.path === "/ilink/bot/getupdates").length <= 6, String(requests.filter((item) => item.path === "/ilink/bot/getupdates").length));
 	});
 }
 

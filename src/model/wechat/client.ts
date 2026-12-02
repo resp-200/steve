@@ -6,12 +6,14 @@
  * WebSocket, no SDK, no reverse-engineered client: the login is a QR code the
  * account owner scans, and after that we are an ordinary API client.
  *
- * The whole channel is four calls:
+ * The whole channel is four calls, plus two more for a picture:
  *
  *   GET  ilink/bot/get_bot_qrcode?bot_type=3   -> QR to scan
  *   GET  ilink/bot/get_qrcode_status?qrcode=…  -> bot_token once confirmed
  *   POST ilink/bot/getupdates                  -> long poll (35s) for messages
  *   POST ilink/bot/sendmessage                 -> reply
+ *   POST ilink/bot/getuploadurl                -> CDN slot for image bytes (images only)
+ *   POST novac2c.cdn.weixin.qq.com/c2c/upload  -> encrypted bytes (images only)
  *
  * Two constraints shape everything here:
  *
@@ -28,6 +30,8 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
+
+import { buildImageItem } from "./media.js";
 
 /** The iLink endpoint. Overridable for tests; production always uses this. */
 export const ILINK_BASE = "https://ilinkai.weixin.qq.com";
@@ -348,14 +352,14 @@ export function wechatStreamId(userId: string): string {
 }
 
 /**
- * The body of one text reply.
+ * Fields every reply shares.
  *
  * `message_type: 2` marks it as a bot message (mirrors come back and are skipped),
  * `message_state: 2` marks it finished — long replies are sent as chunks, and the
  * first version of this channel sends each chunk finished rather than streaming
  * partial states.
  */
-export function buildSendTextBody(input: { to: string; contextToken: string; text: string; clientId: string }): Record<string, unknown> {
+function replyEnvelope(input: { to: string; contextToken: string; clientId: string }, itemList: Record<string, unknown>[]): Record<string, unknown> {
 	return {
 		msg: {
 			from_user_id: "",
@@ -364,9 +368,30 @@ export function buildSendTextBody(input: { to: string; contextToken: string; tex
 			message_type: 2,
 			message_state: 2,
 			context_token: input.contextToken,
-			item_list: [{ type: 1, text_item: { text: input.text } }],
+			item_list: itemList,
 		},
 	};
+}
+
+/** The body of one text reply. */
+export function buildSendTextBody(input: { to: string; contextToken: string; text: string; clientId: string }): Record<string, unknown> {
+	return replyEnvelope(input, [{ type: 1, text_item: { text: input.text } }]);
+}
+
+/**
+ * The body of one image reply.
+ *
+ * The item points at ciphertext already uploaded by `media.ts`; the message itself
+ * carries no pixels. A caption is not part of this item: the channel sends the text
+ * and the picture as two messages, in that order.
+ */
+export function buildSendImageBody(input: {
+	to: string;
+	contextToken: string;
+	clientId: string;
+	media: { encryptQueryParam: string; aesKey: string; cipherSize: number };
+}): Record<string, unknown> {
+	return replyEnvelope(input, [buildImageItem(input.media)]);
 }
 
 /**

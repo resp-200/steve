@@ -8,10 +8,23 @@
  * happens when the login gets revoked.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { steveHomeDir } from "../../model/config.js";
+import { MAX_IMAGE_BYTES } from "../../model/image.js";
 import {
+	buildUploadUrlRequest,
+	buildUploadUrl,
+	createMediaKey,
+	aesKeyForItem,
+	encryptMedia,
+	mediaFileKey,
+	readUploadParam,
+	uploadMediaToCdn,
+	UPLOAD_URL_ENDPOINT,
+} from "../../model/wechat/media.js";
+import {
+	buildSendImageBody,
 	buildSendTextBody,
 	callIlink,
 	parseWechatSession,
@@ -68,9 +81,19 @@ export function clearWechatSession(file: string = wechatSessionPath()): void {
 export interface WechatClient {
 	/** Sends a text reply. `contextToken` comes from the message being answered. */
 	sendText(input: { to: string; contextToken: string; text: string }): Promise<void>;
+	/** Sends a picture: reads the file, uploads the encrypted bytes, then references them. */
+	sendImage(input: { to: string; contextToken: string; filePath: string }): Promise<void>;
 	/** Shows "正在输入" while a run works. Best effort: failures are logged, not thrown. */
 	setTyping(input: { userId: string; contextToken: string; on: boolean }): Promise<void>;
 }
+
+/**
+ * Upload budget for one picture.
+ *
+ * The API calls keep the 15s default; pushing several megabytes to the CDN is a
+ * different kind of request and routinely exceeds it on a phone hotspot.
+ */
+const UPLOAD_TIMEOUT_MS = 60_000;
 
 /**
  * Builds the client for one logged-in session.
@@ -78,8 +101,11 @@ export interface WechatClient {
  * `typing_ticket`s are cached per user for the life of the process. ClawBot hands
  * one out per conversation and they are stable, so re-fetching per message would
  * double the request count for a cosmetic indicator.
+ *
+ * `options.cdnBase` exists only so tests can point the upload at a local server;
+ * production always uses the real CDN.
  */
-export function createWechatClient(session: WechatSession, logger?: Logger): WechatClient {
+export function createWechatClient(session: WechatSession, logger?: Logger, options: { cdnBase?: string } = {}): WechatClient {
 	const tickets = new Map<string, string>();
 	const base = session.baseUrl;
 	const token = session.botToken;
@@ -100,6 +126,37 @@ export function createWechatClient(session: WechatSession, logger?: Logger): Wec
 			// would be a duplicate message, so each send gets a fresh one.
 			const body = buildSendTextBody({ to: input.to, contextToken: input.contextToken, text: input.text, clientId: `steve-${Date.now()}-${clientCounter}` });
 			await post(SEND_MESSAGE_ENDPOINT, body);
+		},
+		async sendImage(input) {
+			clientCounter += 1;
+			const clientId = `steve-${Date.now()}-${clientCounter}`;
+			// Check the size before reading: a stray 2 GB file should fail as a
+			// sentence, not as an out-of-memory kill.
+			const { size } = statSync(input.filePath);
+			if (size === 0) throw new Error(`${input.filePath} is empty`);
+			if (size > MAX_IMAGE_BYTES) throw new Error(`${input.filePath} is ${size} bytes, above the ${MAX_IMAGE_BYTES}-byte limit`);
+			const raw = readFileSync(input.filePath);
+
+			const key = createMediaKey();
+			const filekey = mediaFileKey();
+			const upload = await post(UPLOAD_URL_ENDPOINT, buildUploadUrlRequest({ filekey, to: input.to, raw, keyHex: key.hex }));
+			const uploadParam = readUploadParam(upload);
+			if (uploadParam === undefined) throw new Error("getuploadurl returned no upload_param (protocol changed?)");
+			const ciphertext = encryptMedia(raw, key.key);
+			const encryptQueryParam = await uploadMediaToCdn({
+				url: buildUploadUrl({ uploadParam, filekey, ...(options.cdnBase !== undefined ? { cdnBase: options.cdnBase } : {}) }),
+				body: ciphertext,
+				timeoutMs: UPLOAD_TIMEOUT_MS,
+			});
+			await post(
+				SEND_MESSAGE_ENDPOINT,
+				buildSendImageBody({
+					to: input.to,
+					contextToken: input.contextToken,
+					clientId,
+					media: { encryptQueryParam, aesKey: aesKeyForItem(key.hex), cipherSize: ciphertext.length },
+				}),
+			);
 		},
 		async setTyping(input) {
 			const key = `${input.userId}`;
