@@ -64,6 +64,7 @@ import { createTriggerEngine, type TriggerEngine, type TriggerRegistration } fro
 import { nextCronTime, parseCron } from "../features/trigger/schedule.js";
 import type { StreamEvent } from "../features/events.js";
 import { createSendCardTool } from "../features/tools/feishu-card.js";
+import { createSendWechatImageTool } from "../features/tools/wechat-image.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../features/agent/worker.js";
 import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
 import { modelInfo, workspacePolicy } from "../features/session/policy.js";
@@ -1192,7 +1193,26 @@ async function main(): Promise<void> {
 			await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: "WeChat" }]);
 		}
 		const from = (await log2.read(streamId)).at(-1)?.seq ?? 0;
-		const submitted = await worker.submit(streamId, { text: routed.text, scene: "wechat", onBusy: "steer" }, "foreground");
+		// A run started by a WeChat message can answer with a picture. The tool closes
+		// over this conversation's context token, so it has no way to post elsewhere.
+		let imageSent = false;
+		const imageTool = createSendWechatImageTool({
+			cwd,
+			roots: workspace.roots,
+			send: async (image) => {
+				const client = wechatClient;
+				if (client === undefined) throw new Error("wechat is not on");
+				if (image.caption !== undefined && image.caption.trim() !== "") {
+					// Text first, then the picture: two message bubbles, in reading order.
+					await client.sendText({ to: event.userId, contextToken: event.contextToken, text: image.caption });
+				}
+				await client.sendImage({ to: event.userId, contextToken: event.contextToken, filePath: image.path });
+			},
+			onSent: () => {
+				imageSent = true;
+			},
+		});
+		const submitted = await worker.submit(streamId, { text: routed.text, scene: "wechat", onBusy: "steer", extraTools: [imageTool] }, "foreground");
 		if (!submitted.accepted) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `现在不能开始执行：${submitted.reason ?? "busy"}` });
 			return;
@@ -1201,6 +1221,14 @@ async function main(): Promise<void> {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已经补进正在处理的这轮里了。" });
 		}
 		const terminal = await worker.wait(submitted.runId);
+		if (imageSent) {
+			// The picture was the answer; a text copy of it would be a second message
+			// saying the same thing. A failed run still owes an explanation.
+			if (terminal.status === "failed") {
+				await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `⚠️ ${terminal.error ?? "执行失败"}` });
+			}
+			return;
+		}
 		const events = await log2.read(streamId, from + 1);
 		await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: composeFeishuReply(events, terminal) });
 	};

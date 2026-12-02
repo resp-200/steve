@@ -27,8 +27,10 @@
 
 | 关注点 | 位置 |
 | --- | --- |
-| iLink 协议：请求头 / `base_info`、消息解析、发送体、会话读写、谁能用机器人 | `src/model/wechat.ts` |
-| 轮询、扫码登录、`context_token` 回复、typing、`-14` 到期、游标 | `src/features/channel/wechat.ts` |
+| iLink 协议：请求头 / `base_info`、消息解析、发送体、会话读写、谁能用机器人 | `src/model/wechat/client.ts` |
+| 发图：`getuploadurl` 请求体、AES-128-ECB、CDN 上传、图片 item | `src/model/wechat/media.ts` |
+| 轮询、扫码登录、`context_token` 回复、typing、`-14` 到期、游标、发图编排 | `src/features/channel/wechat.ts` |
+| `send_wechat_image` 工具（只能回给启动这次 run 的那条消息） | `src/features/tools/wechat-image.ts` |
 | 二维码编码器（byte 模式、纠错 L、版本 1–10、终端半块渲染，零依赖） | `src/features/channel/qr.ts` |
 | 扫码登录入口 `steve-wechat`（`--status` / `--logout`） | `src/entries/wechat-login.ts` |
 
@@ -37,6 +39,8 @@
 **游标不丢消息**：只在服务端给了新 `buf` 时才推进；消息没有 id 时不退化成空串（否则会把后续消息全吞掉，这是修过的真 bug）。
 
 **过期与失败**：`-14` 抛 `WechatSessionExpired` 并提示重新登录；网络失败重试而不是退出。
+
+**发图**：三步，最后一步才是 `sendmessage`——先向 `getuploadurl` 要一个一次性 CDN 槽位（带上明文的 md5、大小和 16 字节 hex key），本地 AES-128-ECB + PKCS7 加密后 POST 到 CDN，再用响应头 `x-encrypted-param` 拼出 type-2 图片 item。入口在微信消息触发的 run 里挂一个 `send_wechat_image` 工具（和 `send_feishu_card` 一样按次注册，只能回给这条消息的会话），发成功之后不再补发文本回复；有 `caption` 时先发文字再发图，因为协议里一条消息放一个 item。图片校验复用 `src/model/image.ts` 的白名单和 10 MB 上限，另外要求落在工作区内。
 
 ## 共同的约定
 
