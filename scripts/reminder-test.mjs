@@ -79,15 +79,31 @@ function start(label, args, options) {
 async function stop(state) {
 	if (state === undefined || state.exited) return;
 	state.child.kill("SIGTERM");
-	await waitFor(() => state.exited, { timeout: 8000, label: `${state.label} to exit` }).catch(() => state.child.kill("SIGKILL"));
+	const stopped = await waitFor(() => state.exited, { timeout: 8000, label: `${state.label} to exit` }).catch(() => undefined);
+	if (stopped) return;
+	// SIGKILL frees the port only once the process is actually gone; restarting
+	// before that loses the bind and every later request fails with ECONNREFUSED.
+	state.child.kill("SIGKILL");
+	await waitFor(() => state.exited, { timeout: 5000, label: `${state.label} to exit after SIGKILL` }).catch(() => undefined);
 }
 
 async function request(method, path, { body, port = SERVE_PORT } = {}) {
-	const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-		method,
-		headers: body === undefined ? {} : { "content-type": "application/json" },
-		body: body === undefined ? undefined : JSON.stringify(body),
-	});
+	// A just-restarted server refuses the first connection for a few hundred ms;
+	// that is a startup race, not a failed check.
+	let response;
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			response = await fetch(`http://127.0.0.1:${port}${path}`, {
+				method,
+				headers: body === undefined ? {} : { "content-type": "application/json" },
+				body: body === undefined ? undefined : JSON.stringify(body),
+			});
+			break;
+		} catch (error) {
+			if (attempt >= 6) throw error;
+			await sleep(250);
+		}
+	}
 	const text = await response.text();
 	let parsed;
 	try {
@@ -130,7 +146,8 @@ async function boot(label) {
 		env: { ...env, LLM_API_KEY: "sk-test", LLM_MODEL_ID: "mock-model", LLM_BASE_URL: `http://127.0.0.1:${MOCK_PORT}/v1` },
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	await waitFor(() => (/listening on/.test(state.stdout + state.stderr) ? true : undefined), { timeout: 25_000, label: `${label} to listen` }).catch(() => undefined);
+	const up = await waitFor(() => (/listening on/.test(state.stdout + state.stderr) ? true : undefined), { timeout: 25_000, label: `${label} to listen` }).catch(() => undefined);
+	if (!up) throw new Error(`${label} never listened on ${SERVE_PORT}: ${(state.stderr || state.stdout).slice(-400)}`);
 	return state;
 }
 
