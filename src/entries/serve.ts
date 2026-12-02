@@ -66,6 +66,7 @@ import type { StreamEvent } from "../features/events.js";
 import { createSendCardTool } from "../features/tools/feishu-card.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../features/agent/worker.js";
 import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
+import { openSessionBindings, parseSurface, surfaceFor, type BindingChannel } from "../features/session/binding.js";
 import { modelInfo, workspacePolicy } from "../features/session/policy.js";
 import { loadExtensions, type ExtensionHost } from "../extensions/host.js";
 import {
@@ -80,7 +81,7 @@ import {
 import { envFileCandidates, loadEnvFiles, steveHomeDir, type AppConfig } from "../model/config.js";
 import { VERSION } from "../model/version.js";
 import { ADMIN_PAGE } from "./admin/page.js";
-import { ADMIN_PAGE_PATHS, createAdminRoutes, type PiExtensionSaveRequest, type PiExtensionView } from "./admin/routes.js";
+import { ADMIN_PAGE_PATHS, createAdminRoutes, type PiExtensionSaveRequest, type PiExtensionView, type SessionAdminView, type SessionSaveRequest } from "./admin/routes.js";
 import { startHttpServer, type HttpExchange, type HttpRoute } from "../protocols/http/events.js";
 import {
 	classifyFeishuPayload,
@@ -793,6 +794,9 @@ async function main(): Promise<void> {
 	};
 
 	const log2 = createStreamLog({ dir: streamsDir, logger: log });
+	// Which conversation each chat surface talks into, persisted across restarts:
+	// `/new` and the console both edit this, and the run path reads it.
+	const bindings = await openSessionBindings();
 	const worker: RunWorker = createRunWorker({
 		// Re-read before every run: saving or switching a provider in the console
 		// applies to the next message. `undefined` means "nothing usable yet", and
@@ -986,24 +990,147 @@ async function main(): Promise<void> {
 	};
 
 	/**
-	 * A chat keeps one stream for its whole life: a person's next sentence is the
-	 * next turn of the same conversation, not a new one. The escape hatch is
-	 * explicit — starting a message with `/new` means "forget the earlier thread",
-	 * which is a different stream from then on.
+	 * The stream a chat currently talks into.
+	 *
+	 * A chat address is a surface, not a session: the binding decides, so `/new`
+	 * can leave the old stream behind and the console can point two channels at
+	 * one conversation. A chat that has never been bound keeps the deterministic
+	 * id older versions hashed, and that fallback is written down immediately —
+	 * otherwise the console would have no row to move.
 	 */
-	const streamForChat = (channel: "feishu" | "wechat", key: string, text: string): { streamId: string; text: string; fresh: boolean } => {
-		const base = channel === "feishu" ? streamIdForChat(key) : wechatStreamId(key);
-		const fresh = /^\/new(?:\s+|$)/i.test(text.trim());
-		if (!fresh) return { streamId: base, text, fresh: false };
-		const rest = text.trim().replace(/^\/new(?:\s+|$)/i, "").trim();
-		// Same chat, new thread: the id carries the moment so an old one is never
-		// reused, and the earlier history stays readable in the console.
-		return { streamId: `${base}-${Date.now().toString(36)}`, text: rest === "" ? "我们换个话题。" : rest, fresh: true };
+	const baseStreamFor = (channel: BindingChannel, key: string): string => (channel === "feishu" ? streamIdForChat(key) : wechatStreamId(key));
+
+	const resolveChatStream = async (channel: BindingChannel, key: string): Promise<string> => {
+		const surface = surfaceFor(channel, key);
+		if (surface === undefined) throw new Error(`not a chat key: ${key}`);
+		const bound = bindings.streamFor(surface);
+		if (bound !== undefined) return bound;
+		const base = baseStreamFor(channel, key);
+		await bindings.bind(surface, base);
+		return base;
+	};
+
+	/** A fresh stream for `/new` or the console's "new conversation" button. */
+	const newChatStream = async (channel: BindingChannel, key: string, title?: string): Promise<string> => {
+		const base = baseStreamFor(channel, key);
+		const known = new Set((await log2.listStreams()).map((stream) => stream.streamId));
+		let streamId = `${base}-${Date.now().toString(36)}`;
+		for (let suffix = 2; known.has(streamId); suffix += 1) streamId = `${base}-${Date.now().toString(36)}-${suffix}`;
+		const label = title !== undefined && title.trim() !== "" ? title.trim() : channel === "feishu" ? "飞书新会话" : "微信新会话";
+		await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: label }]);
+		return streamId;
+	};
+
+	/** How many streams `/sessions` shows and `/resume <n>` can address. */
+	const RECENT_STREAMS = 10;
+
+	const recentStreams = async () => (await log2.listStreams()).sort((left, right) => right.updatedAt - left.updatedAt).slice(0, RECENT_STREAMS);
+
+	/**
+	 * `/new`, `/sessions`, `/resume` in a chat.
+	 *
+	 * These live here rather than as plugin commands because a command does not
+	 * know which conversation it came from: the same `/new` must rebind *this*
+	 * chat, and `/resume` must list what this person can actually switch to.
+	 * Returns `undefined` for ordinary text so the caller starts a run.
+	 */
+	const handleChatSessionCommand = async (channel: BindingChannel, key: string, text: string): Promise<string | undefined> => {
+		const trimmed = text.trim();
+		if (!/^\/(?:new|sessions|resume)(?:\s|$)/i.test(trimmed)) return undefined;
+		const surface = surfaceFor(channel, key);
+		if (surface === undefined) return undefined;
+		if (/^\/new(?:\s|$)/i.test(trimmed)) {
+			const streamId = await newChatStream(channel, key);
+			await bindings.bind(surface, streamId);
+			return `已新开会话 ${streamId}。旧会话仍保留：发 /sessions 查看，/resume <序号或 ID> 切回。`;
+		}
+		if (/^\/sessions(?:\s|$)/i.test(trimmed)) {
+			const streams = await recentStreams();
+			if (streams.length === 0) return "还没有会话。发一句话就会开一个。";
+			const current = bindings.streamFor(surface) ?? baseStreamFor(channel, key);
+			const lines = streams.map((stream, index) => {
+				const when = new Date(stream.updatedAt).toLocaleString("zh-CN", { hour12: false });
+				return `${index + 1}. ${stream.streamId}${stream.streamId === current ? "（当前）" : ""} · ${stream.title ?? "未命名"} · ${when}`;
+			});
+			return `最近的会话：\n${lines.join("\n")}\n切回：/resume <序号或 ID>`;
+		}
+		const match = /^\/resume(?:\s+(.+))?$/i.exec(trimmed);
+		if (match === null) return undefined;
+		const argument = (match[1] ?? "").trim();
+		if (argument === "") return "用法：/resume <序号或 ID>，序号来自 /sessions。";
+		const streams = await recentStreams();
+		let streamId: string | undefined;
+		if (/^\d+$/.test(argument)) {
+			streamId = streams[Number(argument) - 1]?.streamId;
+		} else if (isStreamId(argument)) {
+			streamId = streams.find((stream) => stream.streamId === argument || stream.streamId.endsWith(`-${argument}`))?.streamId;
+			if (streamId === undefined && (await log2.read(argument, 1, 1)).length > 0) streamId = argument;
+		}
+		if (streamId === undefined) return `没有找到会话 ${argument}。发 /sessions 看看最近的。`;
+		await bindings.bind(surface, streamId);
+		const title = (await log2.listStreams()).find((stream) => stream.streamId === streamId)?.title;
+		return `已切回会话 ${streamId}${title === undefined ? "" : `（${title}）`}。`;
+	};
+
+	/** The console's view of the bindings: who points where, and what to point at. */
+	const bindingView = async (): Promise<SessionAdminView> => {
+		const streams = await log2.listStreams();
+		const byId = new Map(streams.map((stream) => [stream.streamId, stream]));
+		return {
+			file: bindings.file,
+			bindings: bindings.list().map((binding) => ({
+				surface: binding.surface,
+				channel: binding.channel,
+				key: binding.key,
+				streamId: binding.streamId,
+				updatedAt: binding.updatedAt,
+				stream: byId.get(binding.streamId) ?? null,
+			})),
+			streams,
+		};
+	};
+
+	/**
+	 * Rebinds, unbinds, or starts a conversation on the console's behalf.
+	 *
+	 * The same `bindings` instance the chats read, so a save applies to the very
+	 * next message — and two surfaces pointed at one stream are one conversation,
+	 * which is the whole reason this is data instead of a hash.
+	 */
+	const sessionAdminSave = async (request: SessionSaveRequest): Promise<{ ok: true; view: SessionAdminView } | { ok: false; error: string }> => {
+		try {
+			const surface =
+				request.surface ?? (request.channel !== undefined && request.key !== undefined ? surfaceFor(request.channel, request.key) : undefined);
+			if (surface === undefined) return { ok: false, error: "surface 不合法（应形如 feishu:oc_xxx 或 wechat:wxid_xxx）" };
+			if (request.action === "unbind") {
+				const removed = await bindings.unbind(surface);
+				if (!removed) return { ok: false, error: `没有 ${surface} 的绑定` };
+			} else if (request.action === "bind") {
+				if (request.streamId === undefined || !isStreamId(request.streamId)) return { ok: false, error: "streamId 不合法" };
+				if ((await log2.read(request.streamId, 1, 1)).length === 0) return { ok: false, error: `没有叫 ${request.streamId} 的会话` };
+				await bindings.bind(surface, request.streamId);
+			} else {
+				const parts = parseSurface(surface);
+				if (parts === undefined) return { ok: false, error: "surface 不合法" };
+				const streamId = await newChatStream(parts.channel, parts.key, request.title);
+				await bindings.bind(surface, streamId);
+			}
+			return { ok: true, view: await bindingView() };
+		} catch (error) {
+			return { ok: false, error: error instanceof Error ? error.message : String(error) };
+		}
 	};
 
 	const replyToFeishu = async (message: FeishuMessage): Promise<void> => {
 		if (feishuClient === undefined) return;
 		knownChats.set(message.chatId, { id: message.chatId, at: Date.now() });
+		// `/new` and friends come first: they must work even while an approval or
+		// a "pick a number" prompt is waiting for an answer.
+		const sessionReply = await handleChatSessionCommand("feishu", message.chatId, message.text);
+		if (sessionReply !== undefined) {
+			await feishuClient.replyText(message.messageId, sessionReply);
+			return;
+		}
 		if (await answerFromChat("feishu", message.chatId, message.text)) {
 			await feishuClient.replyText(message.messageId, "收到，已按你的选择处理。");
 			return;
@@ -1019,8 +1146,7 @@ async function main(): Promise<void> {
 			return;
 		}
 		setDelivery(`feishu:${message.chatId}`, { channel: "feishu", key: message.chatId });
-		const routed = streamForChat("feishu", message.chatId, message.text);
-		const streamId = routed.streamId;
+		const streamId = await resolveChatStream("feishu", message.chatId);
 		const existing = await log2.read(streamId);
 		if (existing.length === 0) {
 			await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: `Feishu ${message.chatType}` }]);
@@ -1046,8 +1172,8 @@ async function main(): Promise<void> {
 		const submitted = await worker.submit(
 			streamId,
 			{
-				// `/new` already opened this stream, so the input is what followed it.
-				text: routed.fresh ? routed.text : text,
+				// `/new` is handled before this point, so the input is the message.
+				text,
 				...(pictures.images.length > 0 ? { images: pictures.images } : {}),
 				scene: "feishu",
 				extraTools: [cardTool],
@@ -1177,22 +1303,43 @@ async function main(): Promise<void> {
 	 * "this Feishu chat" by asking here instead of making a person compute a hash
 	 * they cannot see — the same mapping the run path is built on, read once.
 	 */
-	const channelsForTrace = (): { channel: "feishu" | "wechat"; key: string; label: string; streamId: string; at: number }[] => [
-		...freshChats().map((chat) => ({
-			channel: "feishu" as const,
-			key: chat.id,
-			label: `飞书 ${chat.id.slice(0, 8)}`,
-			streamId: streamIdForChat(chat.id),
-			at: knownChats.get(chat.id)?.at ?? 0,
-		})),
-		...freshWechat().map((chat) => ({
-			channel: "wechat" as const,
-			key: chat.userId,
-			label: `微信 ${chat.userId.slice(0, 8)}`,
-			streamId: wechatStreamId(chat.userId),
-			at: knownWechat.get(chat.userId)?.at ?? 0,
-		})),
-	];
+	const channelsForTrace = (): { channel: BindingChannel; key: string; label: string; streamId: string; at: number }[] => {
+		// Bindings are the source of truth and survive restarts; chats seen this
+		// boot but not bound yet (older state) get their fallback stream.
+		const seen = new Map<string, { channel: BindingChannel; key: string; label: string; streamId: string; at: number }>();
+		for (const binding of bindings.list()) {
+			seen.set(binding.surface, {
+				channel: binding.channel,
+				key: binding.key,
+				label: `${binding.channel === "feishu" ? "飞书" : "微信"} ${binding.key.slice(0, 8)}`,
+				streamId: binding.streamId,
+				at: binding.updatedAt,
+			});
+		}
+		for (const chat of freshChats()) {
+			const surface = surfaceFor("feishu", chat.id);
+			if (surface === undefined || seen.has(surface)) continue;
+			seen.set(surface, {
+				channel: "feishu" as const,
+				key: chat.id,
+				label: `飞书 ${chat.id.slice(0, 8)}`,
+				streamId: streamIdForChat(chat.id),
+				at: knownChats.get(chat.id)?.at ?? 0,
+			});
+		}
+		for (const chat of freshWechat()) {
+			const surface = surfaceFor("wechat", chat.userId);
+			if (surface === undefined || seen.has(surface)) continue;
+			seen.set(surface, {
+				channel: "wechat" as const,
+				key: chat.userId,
+				label: `微信 ${chat.userId.slice(0, 8)}`,
+				streamId: wechatStreamId(chat.userId),
+				at: knownWechat.get(chat.userId)?.at ?? 0,
+			});
+		}
+		return [...seen.values()].sort((left, right) => right.at - left.at);
+	};
 
 	const approvalChannels: ApprovalChannel[] = [
 		{
@@ -1264,6 +1411,11 @@ async function main(): Promise<void> {
 		// ClawBot can only be replied to with the context token of a message that
 		// arrived, so remembering it is what makes an unprompted message possible.
 		knownWechat.set(event.userId, { userId: event.userId, contextToken: event.contextToken, at: Date.now() });
+		const sessionReply = await handleChatSessionCommand("wechat", event.userId, event.text);
+		if (sessionReply !== undefined) {
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: sessionReply });
+			return;
+		}
 		if (await answerFromChat("wechat", event.userId, event.text)) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已按你的选择处理。" });
 			return;
@@ -1279,14 +1431,13 @@ async function main(): Promise<void> {
 			return;
 		}
 		setDelivery(`wechat:${event.userId}`, { channel: "wechat", key: event.userId, contextToken: event.contextToken });
-		const routed = streamForChat("wechat", event.userId, event.text);
-		const streamId = routed.streamId;
+		const streamId = await resolveChatStream("wechat", event.userId);
 		const existing = await log2.read(streamId);
 		if (existing.length === 0) {
 			await log2.append(streamId, [{ type: "stream.created", streamId, cwd, title: "WeChat" }]);
 		}
 		const from = (await log2.read(streamId)).at(-1)?.seq ?? 0;
-		const submitted = await worker.submit(streamId, { text: routed.text, scene: "wechat", onBusy: "steer" }, "foreground");
+		const submitted = await worker.submit(streamId, { text: event.text, scene: "wechat", onBusy: "steer" }, "foreground");
 		if (!submitted.accepted) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `现在不能开始执行：${submitted.reason ?? "busy"}` });
 			return;
@@ -1649,7 +1800,13 @@ async function main(): Promise<void> {
 				// A slash command is answered here, not by a run: sending `/mcp` to the
 				// model would spend a turn on a table the plugin already knows, and on a
 				// machine with no provider it would fail outright.
-				const commandReply = await runChatCommand(body.text);
+				// Conversation switching is a chat concept: a console message already
+				// names its stream, so `/new` explains where the controls are instead of
+				// silently doing something to a different stream.
+				const consoleHint = /^\/(?:new|sessions|resume)(?:\s|$)/i.test(body.text.trim())
+					? "控制台里每条流就是一个会话：发 /new 不会换流。开新会话、把两个渠道接到同一条流，请到「会话」页操作；聊天里发 /new 才会给那个聊天换会话。"
+					: undefined;
+				const commandReply = consoleHint ?? (await runChatCommand(body.text));
 				if (commandReply !== undefined) {
 					const appended = await log2.append(streamId, [
 						{ type: "user.message", text: body.text },
@@ -1864,6 +2021,9 @@ async function main(): Promise<void> {
 				// goes through the same reload the boot path used.
 				piState: piExtensionState,
 				piSave: piExtensionSave,
+				// Chat bindings: `/new` in a chat and this panel edit the same file.
+				sessionState: bindingView,
+				sessionSave: sessionAdminSave,
 				// The trace page needs two things only this process knows: which stream
 				// a chat talks into, and what each tool calls itself in the console.
 				channels: channelsForTrace,

@@ -52,6 +52,9 @@ async function hostChecks() {
 	const { loadExtensions, discoverExtensionFiles } = await import("../dist/extensions/host.js");
 
 	const temp = mkdtempSync(join(tmpdir(), "steve-plugins-"));
+	// Pin HOME for the whole in-process section: the host also reads `~/.pi` for
+	// pi extensions, and the developer's own ones must not join these checks.
+	process.env.HOME = temp;
 	mkdirSync(join(temp, ".steve", "extensions"), { recursive: true });
 	writeFileSync(join(temp, ".steve", "extensions", "local.mjs"), "export default () => {};\n");
 	writeFileSync(join(temp, "broken-factory.mjs"), 'export default () => { throw new Error("boom in factory"); };\n');

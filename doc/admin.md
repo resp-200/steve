@@ -238,7 +238,28 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
   `~/.steve/pi-extensions.json`。
 - 支持哪些 pi API、`.ts` 怎么写、哪些 API 是 no-op，见 [docs/pi-extensions.md](../docs/pi-extensions.md)。
 
-### 10. 执行轨迹
+### 10. 会话
+
+> 聊天和会话是两层：飞书群、微信用户是 **surface**，会话是一串事件日志（stream）。绑定决定
+> 这个聊天现在跟哪条日志说话；改绑、新建都不重启，**下一条消息**生效。
+
+- **列表**：每行一个 surface（`feishu:oc_…` / `wechat:wxid_…`），显示它绑定的 stream id、
+  标题和更新时间；日志找不到时显示「无日志」，其余绑定照常可用。
+- **改绑**：选聊天 → 选「目标会话」（下拉是本机最近 10 条），更早的会话可以直接把 stream id 粘进
+  「或直接填 stream id」→ 改绑。两个聊天绑**同一条**
+  会话时，它们就是同一个对话、共享上下文——把飞书群和某个微信用户接到一起，就是「跨渠道的
+  同一个我」。
+- **新建**：填聊天 ID（飞书 `chat_id` / 微信 user id）和可选标题，新开一条空会话并立刻绑定。
+  旧会话不删，仍能在「执行轨迹」里按 id 打开。
+- **解除**：删掉绑定，这个聊天下一条消息回到按 chat id 哈希出来的会话。
+- **自动绑定**：聊天第一次发消息时还没有绑定，会先绑到哈希会话并落盘，所以列表里看到的是
+  已经生效的那一条，而不是「等你去建」。
+- **聊天里的命令**：`/new` 新开并切过去、`/sessions` 列出最近 10 条（标出当前）、
+  `/resume <序号|id>` 切回；控制台的流里 `/new` 只回提示、不换流，换会话请用本页。
+- 状态存在 `~/.steve/bindings.json`；文件写坏或删掉只会回到「没有绑定」，不影响服务启动。
+- 细节（为什么不是 thread、怎么和轨迹页共用一份数据）见 [docs/sessions.md](../docs/sessions.md)。
+
+### 11. 执行轨迹
 
 > 这是**复盘**用的页面，不是监控大盘：读的是会话日志本身，不额外采集。
 
@@ -251,7 +272,7 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
   这类键的值换成 `***`）。要读原文就勾「显示原文」，页面会带 `reveal=1` 重新请求一次。
 - 细节（四层形状、因果边约定、为什么耗时是算出来的）见 [docs/traces.md](../docs/traces.md)。
 
-### 11. 系统
+### 12. 系统
 
 - 版本 / Node / PID / 工作目录 / streams 目录。
 - **日志**：级别 `debug|info|warn|error` 与**日志目录**（只接受文件夹路径，留空用默认的
@@ -312,6 +333,8 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | GET | `/admin/api/skills` | `{ok,dir,skills:[{name,description,dir,bodyBytes,files,problem?}],problems}` |
 | GET | `/admin/api/skills/body?name=<名字>` | `{ok,name,description,body,files}`：正文与附件清单；找不到返回 404 `{ok:false,error}` |
 | POST | `/admin/api/skills/save` | `{action:"save",name,description,body}` 或 `{action:"delete",name}` → `{ok,restartRequired:false,dir,skills,problems}`；**立即生效**，名字非法 / 缺描述 / 缺正文返回 400 |
+| GET | `/admin/api/bindings` | 会话绑定：`{ok,file,bindings:[{surface,channel,key,streamId,updatedAt,stream}],streams:[{streamId,title,…}]}`；`stream` 是日志摘要，找不到为 `null` |
+| POST | `/admin/api/bindings/save` | `{action:"new",channel,key,title?}` / `{action:"bind",surface\|channel+key,streamId}` / `{action:"unbind",surface}` → `{ok,restartRequired:false,…同上}`；非法 surface / 不存在的会话 400；**下一条消息生效** |
 | GET | `/admin/api/extensions` | pi 扩展：`{ok,dir,extraPaths,extensions:[{name,file,source,enabled,status,error?,bytes,mtimeMs,tools,commands,hooks,unsupported}]}` |
 | GET | `/admin/api/extensions/source?name=<文件名>` | `{ok,name,source,file,bytes,editable,content}`：磁盘上的源码；找不到返回 404 |
 | POST | `/admin/api/extensions/save` | `{action:"import",filename,source}` / `{action:"install",spec}` / `{action:"toggle",name,enabled}` / `{action:"delete",name}` → `{ok,restartRequired:false,…列表}`；**立即重载**，路径穿越 / 非法文件名 / 非 npm 包名 400，外部目录的扩展不能启停或删除 |

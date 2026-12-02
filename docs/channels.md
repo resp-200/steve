@@ -19,7 +19,10 @@
 
 **渲染是两套**：结构化回答（表格、标题、代码）走 `post`，散文走 `text`；含代码的卡片升到卡片 JSON 2.0 并把围栏拆成 `code_block` 元素，老租户拒绝 2.0（错误码 `200621`）时自动降级 1.0。
 
-**去重与映射**：按 `event_id` 去重；chat 映射到确定性的 stream，所以同一个飞书会话始终是同一个 stream。
+**去重与映射**：按 `event_id` 去重；chat 先查 `~/.steve/bindings.json` 的绑定，没有绑定才落到
+由 chat id 哈希出来的确定性 stream，并把这条绑定写下来。所以同一个飞书会话默认还是同一个
+stream，但 `/new`、控制台改绑、或把两个渠道绑到同一条流都能改变它（见
+[sessions.md](./sessions.md)）。
 
 **图片**：走 `messages/{id}/resources/{key}`，超过 2 MiB 按 Range 分块取回；`LLM_IMAGES=1` 才真的进 provider payload；日志里只存 `blob:<sha256>` 引用。
 

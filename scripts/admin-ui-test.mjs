@@ -388,6 +388,33 @@ try {
 	);
 	check("扩展面板有 npm 安装入口", installEntry.includes("pi-computer-use") && installEntry.includes("安装并加载"), String(installEntry));
 
+	// The 会话 view edits the same bindings file the chats read; it has to render
+	// after its first request, including the "new conversation" and rebind forms.
+	await goto(`http://127.0.0.1:${SERVE_PORT}/admin#sessions`);
+	const sessionsPane = await waitFor(
+		() =>
+			page.evaluate(
+				undefined,
+				`(() => {
+					const form = document.getElementById("sessionNewForm");
+					const pane = form && form.closest(".view");
+					const badge = document.getElementById("sessionBadge");
+					return !!(form && pane && !pane.hidden && document.getElementById("sessionList") && document.getElementById("sessionRebindForm") && badge && badge.textContent.trim() !== "");
+				})()`,
+			),
+		{ label: "会话面板渲染", timeoutMs: 15_000 },
+	);
+	check("浏览器里打开「会话」面板", sessionsPane === true);
+	const sessionEntry = await page.evaluate(
+		undefined,
+		`(() => {
+			const input = document.getElementById("sessionKey");
+			const button = document.getElementById("sessionNewBtn");
+			return input ? (input.getAttribute("placeholder") || "") + "|" + (button ? button.textContent.trim() : "") : "";
+		})()`,
+	);
+	check("会话面板有新建入口", sessionEntry.includes("oc_xxx") && sessionEntry.includes("新建会话"), String(sessionEntry));
+
 	await goto(`http://127.0.0.1:${SERVE_PORT}/admin#search`);
 
 	const searchPane = await waitFor(

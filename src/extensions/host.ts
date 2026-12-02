@@ -269,6 +269,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 			...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
 			workspace: workspacePolicy(options),
 			model: modelInfo(options),
+			...(options.piModels !== undefined ? { models: options.piModels } : {}),
 			log: options.log,
 		});
 		piPlugins.length = 0;
@@ -277,7 +278,17 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 		piErrors = group.errors;
 	};
 
-	if (options.piExtensions !== false) await loadPi();
+	if (options.piExtensions !== false) {
+		// The pi layer is additive: a broken shim directory or an unreadable
+		// discovery path must not take the core plugins down with it.
+		try {
+			await loadPi();
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			piErrors = [{ file: "pi-extensions", message }];
+			options.log(`[pi] failed to load: ${message}`);
+		}
+	}
 
 	/** Every plugin, steve and pi, in load order (hook loops use this). */
 	const allPlugins = (): LoadedPlugin[] => [...loaded, ...piPlugins];

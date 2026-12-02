@@ -69,6 +69,7 @@ import { freshEnv, resolveApi, steveHomeDir } from "../../model/config.js";
 import { applyHeaders, hostOf, providerHeaders } from "../../model/request-headers.js";
 import { VERSION } from "../../model/version.js";
 import { readSkillDocument, type SkillCatalog } from "../../features/skill/catalog.js";
+import type { StreamSummary } from "../../features/session/stream-log.js";
 import type { HttpExchange, HttpRoute } from "../../protocols/http/events.js";
 
 /** What the console shows for pi extensions (one section, one source of truth). */
@@ -93,6 +94,40 @@ export interface PiExtensionSaveRequest {
 	source?: string;
 	/** Install: npm spec (`pi-computer-use`, `pkg@1.2.3`, `@scope/pkg`). */
 	spec?: string;
+}
+
+/** One chat surface and the conversation it currently talks into. */
+export interface SessionBindingView {
+	surface: string;
+	channel: "feishu" | "wechat";
+	key: string;
+	streamId: string;
+	updatedAt: number;
+	/** The stream summary, or null when the bound id has no log yet. */
+	stream: StreamSummary | null;
+}
+
+/** Everything the console needs to show and move the bindings. */
+export interface SessionAdminView {
+	/** `~/.steve/bindings.json`. */
+	file: string;
+	bindings: SessionBindingView[];
+	/** Newest streams, offered as rebind targets. */
+	streams: StreamSummary[];
+}
+
+/** What the console asks the server to do with a binding. */
+export interface SessionSaveRequest {
+	action: "new" | "bind" | "unbind";
+	/** Existing surface (`feishu:oc_x`). */
+	surface?: string;
+	/** Target stream for `bind`; `new` creates one and ignores this. */
+	streamId?: string;
+	/** Chat identity for `new`/`bind` when the surface is not known yet. */
+	channel?: "feishu" | "wechat";
+	key?: string;
+	/** Title for a stream created by `new`. */
+	title?: string;
 }
 
 /** What the console asks for: write a skill, or remove one. */
@@ -171,6 +206,13 @@ export interface AdminDeps {
 	 * so the page's next GET shows what the next message will run.
 	 */
 	piSave?: (request: PiExtensionSaveRequest) => Promise<{ ok: true; view: PiExtensionView } | { ok: false; error: string }>;
+	/**
+	 * Chat surface -> stream bindings. Absent in entries that never host chats
+	 * (the CLI), where the console says so instead of showing an empty table.
+	 */
+	sessionState?: () => Promise<SessionAdminView>;
+	/** Rebinds a chat, starts a new conversation, or forgets a binding. */
+	sessionSave?: (request: SessionSaveRequest) => Promise<{ ok: true; view: SessionAdminView } | { ok: false; error: string }>;
 	/**
 	 * Web search settings, handed over by the plugin that owns the capability.
 	 * Absent when that plugin failed to load, in which case the console says so
@@ -314,6 +356,30 @@ function readPiExtensionRequest(body: Record<string, unknown>): PiExtensionSaveR
 		if (request.enabled === undefined) request.enabled = true;
 	}
 	if (action === "delete" && request.name === undefined) return { error: "删除需要 name" };
+	return request;
+}
+
+/** Parses the console's binding action; problems are 400s, not exceptions. */
+function readSessionRequest(body: Record<string, unknown>): SessionSaveRequest | { error: string } {
+	const action = body.action;
+	if (action !== "new" && action !== "bind" && action !== "unbind") {
+		return { error: "action 必须是 new、bind 或 unbind" };
+	}
+	const request: SessionSaveRequest = { action };
+	const surface = asString(body.surface);
+	if (surface !== "") request.surface = surface;
+	const channel = asString(body.channel);
+	if (channel === "feishu" || channel === "wechat") request.channel = channel;
+	const key = asString(body.key);
+	if (key !== "") request.key = key;
+	const streamId = asString(body.streamId);
+	if (streamId !== "") request.streamId = streamId;
+	const title = asString(body.title);
+	if (title !== "") request.title = title;
+	const hasIdentity = request.surface !== undefined || (request.channel !== undefined && request.key !== undefined);
+	if (!hasIdentity) return { error: "需要 surface，或 channel + key" };
+	if (action === "bind" && request.streamId === undefined) return { error: "绑定需要 streamId" };
+	if (action === "unbind" && request.surface === undefined) return { error: "解除绑定需要 surface" };
 	return request;
 }
 
@@ -1786,6 +1852,56 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				logger.info(`[admin] pi extension ${request.action} ${request.filename ?? request.name ?? ""}, ${result.view.extensions.filter((entry) => entry.status === "loaded").length} loaded`);
+				exchange.json(200, { ok: true, restartRequired: false, ...result.view });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/bindings`,
+			handle: async (exchange) => {
+				if (deps.sessionState === undefined) {
+					exchange.json(200, { ok: true, unavailable: "this entry point does not host chat sessions", file: "", bindings: [], streams: [] });
+					return;
+				}
+				try {
+					exchange.json(200, { ok: true, ...(await deps.sessionState()) });
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+				}
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/bindings/save`,
+			handle: async (exchange) => {
+				if (deps.sessionSave === undefined) {
+					fail(exchange, 503, "this entry point does not host chat sessions");
+					return;
+				}
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const request = readSessionRequest(body);
+				if ("error" in request) {
+					fail(exchange, 400, request.error);
+					return;
+				}
+				let result: { ok: true; view: SessionAdminView } | { ok: false; error: string };
+				try {
+					result = await deps.sessionSave(request);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				if (!result.ok) {
+					fail(exchange, 400, result.error);
+					return;
+				}
+				logger.info(`[admin] session binding ${request.action} ${request.surface ?? `${request.channel}:${request.key}`}${request.streamId === undefined ? "" : ` -> ${request.streamId}`}`);
 				exchange.json(200, { ok: true, restartRequired: false, ...result.view });
 			},
 		},

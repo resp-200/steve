@@ -57,6 +57,7 @@
 		"serve": "node dist/entries/serve.js",
 		"serve:dev": "tsx src/entries/serve.ts",
 		"plugins:test": "node scripts/plugin-test.mjs",
+		"bindings:test": "node scripts/bindings-test.mjs",
 		"pi:test": "node scripts/pi-extensions-test.mjs",
 		"tools:test": "node scripts/local-tools-test.mjs",
 		"web:test": "node scripts/web-tools-test.mjs",

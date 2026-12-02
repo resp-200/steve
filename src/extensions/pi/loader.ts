@@ -210,9 +210,14 @@ export async function loadPiExtensionGroup(options: PiExtensionGroupOptions): Pr
 	if (loadable.length > 0) {
 		resolveRoots.add(piExtensionDir());
 		ensurePiResolveHooks();
-		const shims = ensurePiModuleShims({ log: options.log });
-		if (shims.skipped) options.log(`[pi] module shims unavailable: ${shims.skipped}`);
-		else if (shims.written.length > 0) options.log(`[pi] wrote ${shims.written.length} module shim file(s) for bare imports`);
+		try {
+			const shims = ensurePiModuleShims({ log: options.log });
+			if (shims.skipped) options.log(`[pi] module shims unavailable: ${shims.skipped}`);
+			else if (shims.written.length > 0) options.log(`[pi] wrote ${shims.written.length} module shim file(s) for bare imports`);
+		} catch (error) {
+			// A read-only home still runs extensions that import nothing bare.
+			options.log(`[pi] module shims unavailable: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	const bus = createPiEventBus();

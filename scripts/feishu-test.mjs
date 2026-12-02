@@ -264,7 +264,7 @@ async function postCallback(port, payload, headers = callbackHeaders()) {
 	return { status: response.status, text, ms: Date.now() - startedAt };
 }
 
-function messageEvent({ eventId = "evt_feishu_1", text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN, content } = {}) {
+function messageEvent({ eventId = "evt_feishu_1", chatId = CHAT_ID, text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN, content } = {}) {
 	return {
 		schema: "2.0",
 		header: { event_id: eventId, event_type: "im.message.receive_v1", token, create_time: String(Date.now()), app_id: APP_ID, tenant_key: "tenant" },
@@ -272,7 +272,7 @@ function messageEvent({ eventId = "evt_feishu_1", text = "你好", messageType =
 			sender: { sender_id: { open_id: "ou_sender" }, sender_type: senderType, tenant_key: "tenant" },
 			message: {
 				message_id: MESSAGE_ID,
-				chat_id: CHAT_ID,
+				chat_id: chatId,
 				chat_type: "p2p",
 				message_type: messageType,
 				content: content !== undefined ? JSON.stringify(content) : JSON.stringify({ text }),
@@ -556,6 +556,55 @@ try {
 	await sleepAsync(1500);
 	check("重复 event_id 不再产生回复", fakeFeishu.replies.length === repliesBeforeDuplicate, `${fakeFeishu.replies.length - repliesBeforeDuplicate} extra replies`);
 	check("重复 event_id 不再写入事件", readStreamEvents(streamsDir, streamId).length === beforeDuplicate);
+
+	// C2. Session commands: /new gives this chat a new stream and keeps the old one.
+	const BIND_CHAT = "oc_feishu_bind_chat";
+	const bindBase = streamIdForChat(BIND_CHAT);
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_first", chatId: BIND_CHAT, text: "你好" }));
+	await waitFor(() => readStreamEvents(streamsDir, bindBase).some((event) => event.type === "run.settled"), { label: "first bound run" }).catch(() => undefined);
+	check("首次消息自动绑定到哈希会话", readStreamEvents(streamsDir, bindBase).some((event) => event.type === "user.message" && event.text === "你好"));
+
+	const repliesBeforeNew = fakeFeishu.replies.length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_new", chatId: BIND_CHAT, text: "/new" }));
+	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeNew ? fakeFeishu.replies : false), { label: "/new reply" });
+	let newReplyText = "";
+	try {
+		newReplyText = String(JSON.parse(fakeFeishu.replies.at(-1).body.content).text);
+	} catch {
+		// checked below
+	}
+	check("/new 回执带新会话 id", /已新开会话 [0-9a-z-]+/.test(newReplyText), newReplyText);
+	const newStreamId = /已新开会话 ([0-9a-z-]+)/.exec(newReplyText)?.[1] ?? "";
+	check("新会话 id 与旧的哈希 id 不同", newStreamId !== "" && newStreamId !== bindBase, `${newStreamId} vs ${bindBase}`);
+	check("旧会话仍然保留", readStreamEvents(streamsDir, bindBase).some((event) => event.type === "run.settled"));
+
+	const newEventsBefore = readStreamEvents(streamsDir, newStreamId).length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_msg", chatId: BIND_CHAT, text: "你好" }));
+	await waitFor(() => readStreamEvents(streamsDir, newStreamId).some((event) => event.type === "run.settled"), { label: "run in the new stream" }).catch(() => undefined);
+	check("下一条消息进新会话", readStreamEvents(streamsDir, newStreamId).length > newEventsBefore);
+	check("旧会话不再收到新消息", readStreamEvents(streamsDir, bindBase).filter((event) => event.type === "user.message").length === 1);
+
+	const repliesBeforeSessions = fakeFeishu.replies.length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_sessions", chatId: BIND_CHAT, text: "/sessions" }));
+	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeSessions ? fakeFeishu.replies : false), { label: "/sessions reply" });
+	// 列表带换行，飞书那边会按 markdown 发成 post，正文不再在 content.text 里。
+	const sessionsRaw = String(fakeFeishu.replies.at(-1).body.content ?? "");
+	check("/sessions 列出当前会话", sessionsRaw.includes(newStreamId) && sessionsRaw.includes("当前"), sessionsRaw.slice(0, 200));
+
+	const repliesBeforeResume = fakeFeishu.replies.length;
+	const baseRuns = readStreamEvents(streamsDir, bindBase).filter((event) => event.type === "run.settled").length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_resume", chatId: BIND_CHAT, text: `/resume ${bindBase}` }));
+	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeResume ? fakeFeishu.replies : false), { label: "/resume reply" });
+	let resumeText = "";
+	try {
+		resumeText = String(JSON.parse(fakeFeishu.replies.at(-1).body.content).text);
+	} catch {
+		// checked below
+	}
+	check("/resume 切回旧会话", resumeText.includes("已切回会话"), resumeText);
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_after", chatId: BIND_CHAT, text: "你好" }));
+	await waitFor(() => readStreamEvents(streamsDir, bindBase).filter((event) => event.type === "run.settled").length > baseRuns, { label: "run after resume" }).catch(() => undefined);
+	check("切回后消息回到旧会话", readStreamEvents(streamsDir, bindBase).filter((event) => event.type === "user.message").length === 2);
 
 	// D. Images: a text-only model is told why, rather than answering blind.
 	// This serve runs with LLM_IMAGES=0, so the model declares no vision.

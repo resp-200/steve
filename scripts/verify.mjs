@@ -96,6 +96,7 @@ run("本地工具", "node", ["scripts/local-tools-test.mjs"]);
 run("网络工具", "node", ["scripts/web-tools-test.mjs"]);
 run("插件", "node", ["scripts/plugin-test.mjs"]);
 run("pi 扩展", "node", ["scripts/pi-extensions-test.mjs"]);
+run("会话绑定", "node", ["scripts/bindings-test.mjs"]);
 run("会话持久化", "node", ["scripts/session-test.mjs"]);
 run("事件日志（stream-log + 兼容层）", "node", ["scripts/stream-log-test.mjs"]);
 run("状态折叠（state-fold）", "node", ["scripts/state-fold-test.mjs"]);

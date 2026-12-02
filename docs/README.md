@@ -14,6 +14,7 @@
 | [tools.md](./tools.md) | 本地工具 | 读 / 写 / 改 / 搜 / 跑命令；路径收敛、截断、超时、diff 预览 |
 | [permissions.md](./permissions.md) | 权限与审批 | 三档等级、审批申请的形状、不弹窗的原因、实现位置 |
 | [skills.md](./skills.md) | 技能 | `SKILL.md` 的格式、渐进式披露、热部署、`skill` 工具与 `/skills`、控制台增删改 |
+| [sessions.md](./sessions.md) | 会话绑定 | surface → stream 的持久绑定、聊天里的 `/new` `/sessions` `/resume`、后台改绑与跨渠道共享 |
 | [traces.md](./traces.md) | 执行轨迹 | 一条请求 → 运行 → 轮 → 工具、因果边、耗时、参数脱敏与 `reveal=1`、控制台怎么查 |
 | [reminders.md](./reminders.md) | 定时提醒 | `~/.steve/reminders.json`、聊天里说「10 分钟后提醒我」、到点投递回原渠道、热部署与控制台 |
 | [web-tools.md](./web-tools.md) | 联网能力 | `web_search` / `web_fetch`、搜索厂商、SSRF 与限制 |

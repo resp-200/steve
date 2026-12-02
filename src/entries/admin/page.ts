@@ -594,6 +594,7 @@ pre.code {
         <a class="nav-item" href="#mcp" data-view="mcp"><span class="nav-icon" aria-hidden="true">🔌</span><span>MCP 服务</span></a>
         <a class="nav-item" href="#skills" data-view="skills"><span class="nav-icon" aria-hidden="true">🧩</span><span>技能</span></a>
         <a class="nav-item" href="#extensions" data-view="extensions"><span class="nav-icon" aria-hidden="true">🧱</span><span>扩展</span></a>
+        <a class="nav-item" href="#sessions" data-view="sessions"><span class="nav-icon" aria-hidden="true">🔗</span><span>会话</span></a>
         <a class="nav-item" href="#traces" data-view="traces"><span class="nav-icon" aria-hidden="true">🧭</span><span>执行轨迹</span></a>
         <a class="nav-item" href="#schedules" data-view="schedules"><span class="nav-icon" aria-hidden="true">⏰</span><span>定时任务</span></a>
         <a class="nav-item" href="#system" data-view="system"><span class="nav-icon" aria-hidden="true">⚙️</span><span>系统</span></a>
@@ -1198,6 +1199,96 @@ pre.code {
         </div>
       </section>
 
+      <!-- 会话 -->
+      <section class="view" id="view-sessions" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">会话</h1>
+            <p class="page-desc">聊天地址（飞书私聊、群、微信）先绑定到一段会话，消息才知道进哪条流。聊天里发 /new 会新开一段并保留旧会话，发 /sessions 看最近的、/resume 切回。把两个渠道绑到同一条流，它们就是同一个会话，共享同一段上下文；改完立即生效。</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn secondary small" id="sessionReloadBtn">刷新</button>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">当前绑定</div>
+                <div class="card-sub">
+                  文件 <span class="mono" id="sessionFile">~/.steve/bindings.json</span>。没有绑定的聊天会按旧规则落到它自己的哈希流，并在第一条消息时自动写到这里。
+                </div>
+              </div>
+              <span id="sessionBadge" class="badge muted">加载中</span>
+            </div>
+            <div id="sessionList"><div class="empty">还没有绑定。聊天发来第一条消息时会自动绑定；也可以在下面手动加。</div></div>
+          </div>
+
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">改绑</div>
+                <div class="card-sub">把已有聊天换到另一条流；旧流不会被删除，随时可以换回来。</div>
+              </div>
+            </div>
+            <form id="sessionRebindForm" novalidate>
+              <div class="row">
+                <div class="field">
+                  <label for="sessionSurface">聊天</label>
+                  <select id="sessionSurface" class="mono" aria-label="选择要改绑的聊天"></select>
+                </div>
+                <div class="field">
+                  <label for="sessionTarget">目标会话</label>
+                  <select id="sessionTarget" class="mono" aria-label="选择目标会话"></select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="sessionStream">或直接填 stream id</label>
+                <input id="sessionStream" type="text" class="mono" placeholder="留空则用上面的选择；更早的会话可以在这里粘 id" autocomplete="off">
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="sessionBindBtn">保存绑定</button>
+                <button type="button" class="btn ghost" id="sessionUnbindBtn">解除绑定</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">新增聊天 / 新开会话</div>
+                <div class="card-sub">给还没出现过的聊天预先绑定，或者以所选流为起点新开一段再接到这个聊天。两个聊天绑到同一条流时，它们共享上下文。</div>
+              </div>
+            </div>
+            <form id="sessionNewForm" novalidate>
+              <div class="row">
+                <div class="field">
+                  <label for="sessionChannel">渠道</label>
+                  <select id="sessionChannel">
+                    <option value="feishu">飞书</option>
+                    <option value="wechat">微信</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="sessionKey">聊天 ID</label>
+                  <input id="sessionKey" type="text" class="mono" placeholder="oc_xxx 或 wxid_xxx" autocomplete="off">
+                </div>
+              </div>
+              <div class="field">
+                <label for="sessionTitle">新会话标题（可选）</label>
+                <input id="sessionTitle" type="text" placeholder="例如：工作、旅行计划" autocomplete="off">
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="sessionNewBtn">新建会话并绑定</button>
+                <button type="button" class="btn ghost" id="sessionBindExistingBtn">绑定到所选会话</button>
+              </div>
+              <span class="hint">「绑定到所选会话」用的是上面「目标会话」里选中的那一条，不会新建流。</span>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <!-- 执行轨迹 -->
       <section class="view" id="view-traces" hidden>
         <div class="page-head">
@@ -1503,7 +1594,7 @@ pre.code {
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "extensions", "traces", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "extensions", "sessions", "traces", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -1534,6 +1625,7 @@ pre.code {
     pi: null,
     piDetail: null,
     piDetailData: null,
+    sessions: null,
     approvals: [],
     approvalsTimer: null,
     schedules: [],
@@ -1896,6 +1988,7 @@ pre.code {
     else if (state.current === "mcp") loadMcp();
     else if (state.current === "skills") loadSkills();
     else if (state.current === "extensions") loadPi();
+    else if (state.current === "sessions") loadSessions();
     else if (state.current === "traces") loadTraces();
     else if (state.current === "schedules") loadSchedules();
     else if (state.current === "system") loadSystem();
@@ -3422,6 +3515,203 @@ pre.code {
     if (row) showPi(row.getAttribute("data-pi"));
   }
 
+  /* ---------- 会话绑定 ---------- */
+
+  function sessionChannelName(channel) {
+    return channel === "feishu" ? "飞书" : "微信";
+  }
+
+  function sessionWhen(ts) {
+    if (!ts) return "—";
+    var date = new Date(Number(ts));
+    if (isNaN(date.getTime())) return "—";
+    var pad = function (value) { return (value < 10 ? "0" : "") + value; };
+    return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+  }
+
+  function renderSessionStreamOptions(streams) {
+    var out = "";
+    for (var index = 0; index < streams.length; index += 1) {
+      var stream = streams[index];
+      out += '<option value="' + escapeAttr(stream.streamId) + '">' + escapeHtml((stream.title || "未命名") + " · " + stream.streamId) + "</option>";
+    }
+    return out;
+  }
+
+  function renderSessions() {
+    var data = state.sessions || {};
+    var bindings = Array.isArray(data.bindings) ? data.bindings : [];
+    var streams = Array.isArray(data.streams) ? data.streams : [];
+    var file = byId("sessionFile");
+    if (file && data.file) file.textContent = data.file;
+    var badge = byId("sessionBadge");
+    if (badge) badge.textContent = data.unavailable ? "不可用" : bindings.length + " 个绑定";
+
+    var list = byId("sessionList");
+    if (list) {
+      if (data.unavailable) {
+        list.innerHTML = '<div class="empty">' + escapeHtml(data.unavailable) + "</div>";
+      } else if (bindings.length === 0) {
+        list.innerHTML = '<div class="empty">还没有绑定。聊天发来第一条消息时会自动绑定；也可以在下面手动加。</div>';
+      } else {
+        list.innerHTML = bindings.map(function (binding) {
+          var title = binding.stream ? (binding.stream.title || "未命名") : "无日志";
+          return '<div class="row mcp-row" data-session-row="' + escapeAttr(binding.surface) + '"><div class="mcp-main">' +
+            '<div class="row"><b>' + escapeHtml(sessionChannelName(binding.channel) + " " + binding.key) + '</b><span class="badge muted mono">' + escapeHtml(binding.streamId) + "</span></div>" +
+            '<div class="muted small mono">' + escapeHtml(binding.surface) + " → " + escapeHtml(title) + (binding.stream ? " · " + escapeHtml(binding.stream.streamId) : "") + "</div>" +
+            '<div class="muted small">更新于 ' + escapeHtml(sessionWhen(binding.updatedAt)) + "</div>" +
+            '</div><div class="mcp-actions">' +
+            '<button type="button" class="btn ghost small" data-session-edit="' + escapeAttr(binding.surface) + '">改绑</button>' +
+            '<button type="button" class="btn ghost small" data-session-unbind="' + escapeAttr(binding.surface) + '">解除</button>' +
+            "</div></div>";
+        }).join("");
+      }
+    }
+
+    var surfaceSelect = byId("sessionSurface");
+    if (surfaceSelect) {
+      var wantedSurface = surfaceSelect.value;
+      surfaceSelect.innerHTML = bindings.map(function (binding) {
+        return '<option value="' + escapeAttr(binding.surface) + '">' + escapeHtml(sessionChannelName(binding.channel) + " " + binding.key) + "</option>";
+      }).join("");
+      if (wantedSurface) surfaceSelect.value = wantedSurface;
+      if (!surfaceSelect.value && bindings.length) surfaceSelect.value = bindings[0].surface;
+    }
+
+    var target = byId("sessionTarget");
+    if (target) {
+      var wantedTarget = target.value;
+      target.innerHTML = renderSessionStreamOptions(streams);
+      if (wantedTarget) target.value = wantedTarget;
+      if (!target.value && streams.length) target.value = streams[0].streamId;
+    }
+  }
+
+  function loadSessions() {
+    return api("/admin/api/bindings").then(function (data) {
+      state.sessions = data || {};
+      renderSessions();
+    }).catch(fail);
+  }
+
+  function syncSessionTargetToSurface() {
+    var surface = valueOf("sessionSurface");
+    var data = state.sessions || {};
+    var bindings = Array.isArray(data.bindings) ? data.bindings : [];
+    var target = byId("sessionTarget");
+    if (!target) return;
+    for (var index = 0; index < bindings.length; index += 1) {
+      if (bindings[index].surface === surface) {
+        target.value = bindings[index].streamId;
+        return;
+      }
+    }
+  }
+
+  function selectSession(surface) {
+    var surfaceSelect = byId("sessionSurface");
+    if (surfaceSelect) surfaceSelect.value = surface;
+    syncSessionTargetToSurface();
+    var form = byId("sessionRebindForm");
+    if (form && form.scrollIntoView) form.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  function saveSessionBind(event) {
+    if (event && event.preventDefault) event.preventDefault();
+    var surface = valueOf("sessionSurface");
+    var streamId = valueOf("sessionStream").trim() || valueOf("sessionTarget");
+    if (!surface || !streamId) {
+      toast("先选聊天和目标会话", "warn");
+      return;
+    }
+    var button = byId("sessionBindBtn");
+    if (button) button.disabled = true;
+    api("/admin/api/bindings/save", { method: "POST", body: { action: "bind", surface: surface, streamId: streamId } })
+      .then(function (data) {
+        state.sessions = data;
+        var streamNode = byId("sessionStream");
+        if (streamNode) streamNode.value = "";
+        renderSessions();
+        toast("已改绑，下一条消息就进新会话", "ok");
+      }).catch(fail).then(function () {
+        if (button) button.disabled = false;
+      });
+  }
+
+  function unbindSession(surface) {
+    if (!surface) return;
+    api("/admin/api/bindings/save", { method: "POST", body: { action: "unbind", surface: surface } })
+      .then(function (data) {
+        state.sessions = data;
+        renderSessions();
+        toast("已解除绑定，下一条消息按原来的哈希会话走", "ok");
+      }).catch(fail);
+  }
+
+  function createSession(event) {
+    if (event && event.preventDefault) event.preventDefault();
+    var channel = valueOf("sessionChannel");
+    var key = valueOf("sessionKey").trim();
+    var title = valueOf("sessionTitle").trim();
+    if (!key) {
+      toast("先填聊天 ID", "warn");
+      return;
+    }
+    var body = { action: "new", channel: channel, key: key };
+    if (title) body.title = title;
+    var button = byId("sessionNewBtn");
+    if (button) button.disabled = true;
+    api("/admin/api/bindings/save", { method: "POST", body: body })
+      .then(function (data) {
+        state.sessions = data;
+        renderSessions();
+        var keyNode = byId("sessionKey");
+        if (keyNode) keyNode.value = "";
+        var titleNode = byId("sessionTitle");
+        if (titleNode) titleNode.value = "";
+        toast("已新开会话并绑定", "ok");
+      }).catch(fail).then(function () {
+        if (button) button.disabled = false;
+      });
+  }
+
+  function bindSelectedExisting() {
+    var channel = valueOf("sessionChannel");
+    var key = valueOf("sessionKey").trim();
+    var streamId = valueOf("sessionStream").trim() || valueOf("sessionTarget");
+    if (!key) {
+      toast("先填聊天 ID", "warn");
+      return;
+    }
+    if (!streamId) {
+      toast("先在上面的「目标会话」里选一条", "warn");
+      return;
+    }
+    api("/admin/api/bindings/save", { method: "POST", body: { action: "bind", channel: channel, key: key, streamId: streamId } })
+      .then(function (data) {
+        state.sessions = data;
+        var streamNode = byId("sessionStream");
+        if (streamNode) streamNode.value = "";
+        renderSessions();
+        toast("已绑定，这个聊天会和所选会话共享上下文", "ok");
+      }).catch(fail);
+  }
+
+  function onSessionListClick(event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    var edit = target.closest("[data-session-edit]");
+    if (edit) {
+      selectSession(edit.getAttribute("data-session-edit"));
+      return;
+    }
+    var remove = target.closest("[data-session-unbind]");
+    if (remove) {
+      var surface = remove.getAttribute("data-session-unbind");
+      if (window.confirm("解除 " + surface + " 的绑定？这个聊天会退回它自己的哈希会话。")) unbindSession(surface);
+    }
+  }
+
   function loadMcp() {
     return api("/admin/api/mcp").then(function (data) {
       state.mcp = data || {};
@@ -4601,6 +4891,23 @@ pre.code {
     });
     var piDetailAdoptBtn = byId("piDetailAdoptBtn");
     if (piDetailAdoptBtn) piDetailAdoptBtn.addEventListener("click", adoptPi);
+    var sessionReloadBtn = byId("sessionReloadBtn");
+    if (sessionReloadBtn) sessionReloadBtn.addEventListener("click", function () { loadSessions(); });
+    var sessionList = byId("sessionList");
+    if (sessionList) sessionList.addEventListener("click", onSessionListClick);
+    var sessionRebindForm = byId("sessionRebindForm");
+    if (sessionRebindForm) sessionRebindForm.addEventListener("submit", saveSessionBind);
+    var sessionUnbindBtn = byId("sessionUnbindBtn");
+    if (sessionUnbindBtn) sessionUnbindBtn.addEventListener("click", function () {
+      var surface = valueOf("sessionSurface");
+      if (surface && window.confirm("解除 " + surface + " 的绑定？这个聊天会退回它自己的哈希会话。")) unbindSession(surface);
+    });
+    var sessionSurface = byId("sessionSurface");
+    if (sessionSurface) sessionSurface.addEventListener("change", syncSessionTargetToSurface);
+    var sessionNewForm = byId("sessionNewForm");
+    if (sessionNewForm) sessionNewForm.addEventListener("submit", createSession);
+    var sessionBindExistingBtn = byId("sessionBindExistingBtn");
+    if (sessionBindExistingBtn) sessionBindExistingBtn.addEventListener("click", bindSelectedExisting);
     var skillReloadBtn = byId("skillReloadBtn");
     if (skillReloadBtn) skillReloadBtn.addEventListener("click", function () { loadSkills(); });
     var skillNewBtn = byId("skillNewBtn");
