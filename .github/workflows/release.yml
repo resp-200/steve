@@ -88,7 +88,22 @@ jobs:
       # prepublishOnly 会再 build 一次，确保发出去的是这份源码的产物。
       - name: 发布到 npm
         if: steps.check.outputs.publish == 'true'
-        run: npm publish
+        run: |
+          set -o pipefail
+          npm publish 2>&1 | tee /tmp/publish.log
+
+      # publish 退出码为 0 不等于 registry 上真的有了：曾经出现过「步骤全绿、
+      # npm 上查不到这个版本」的情况。发布后必须回查一次，缺了就红。
+      - name: 校验发布结果
+        if: steps.check.outputs.publish == 'true'
+        run: |
+          VERSION="${{ steps.check.outputs.version }}"
+          FOUND=$(npm view "@zhyoung/steve@$VERSION" version 2>/dev/null || true)
+          echo "registry 上的 $VERSION: ${FOUND:-<missing>}"
+          if [ "$FOUND" != "$VERSION" ]; then
+            echo "::error::npm 上查不到 @zhyoung/steve@$VERSION，发布没有真正生效"
+            exit 1
+          fi
 
       - name: 发布结果
         run: |
@@ -97,3 +112,35 @@ jobs:
           else
             echo "已跳过发布：${{ steps.check.outputs.version }} 早就在 npm 上了"
           fi
+
+      # 任何一步失败（回归 / 发布 / 回查）都把关键输出写成 check run：
+      # job 日志要登录才能看，check run 的 output 匿名可读，排障少绕一圈。
+      - name: 失败摘要
+        if: failure()
+        run: |
+          node - <<'JS'
+          const fs = require("fs");
+          const read = (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } };
+          const verify = read("/tmp/verify.log").split("\n");
+          const publish = read("/tmp/publish.log").trim();
+          const failed = verify.filter((line) => /^(失败：|✗)/.test(line)).slice(-20).join("\n");
+          const summary = [
+            failed,
+            publish ? `--- npm publish ---\n${publish.slice(-8000)}` : "",
+            "--- verify tail ---",
+            verify.slice(-60).join("\n"),
+          ].filter(Boolean).join("\n\n").slice(-60000);
+          fs.writeFileSync("/tmp/check.json", JSON.stringify({
+            name: "release-diagnostic",
+            head_sha: process.env.GITHUB_SHA,
+            status: "completed",
+            conclusion: "failure",
+            output: { title: "release failed", summary },
+          }));
+          JS
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/check-runs" \
+            --data-binary @/tmp/check.json | head -c 200
