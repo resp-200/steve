@@ -63,7 +63,7 @@ import {
 } from "../../features/policy/access.js";
 import type { ApprovalChoice, PendingApproval } from "../../features/approval/broker.js";
 import { publicState, type PublicModelConfigState } from "../../features/config/live.js";
-import { resolveApi, steveHomeDir } from "../../model/config.js";
+import { freshEnv, resolveApi, steveHomeDir } from "../../model/config.js";
 import { applyHeaders, hostOf, providerHeaders } from "../../model/request-headers.js";
 import { VERSION } from "../../model/version.js";
 import { readSkillDocument, type SkillCatalog } from "../../features/skill/catalog.js";
@@ -392,7 +392,7 @@ function maskFileContent(path: string, content: string): string {
 }
 
 function feishuMode(): "ws" | "http" {
-	return process.env.FEISHU_MODE?.trim().toLowerCase() === "http" ? "http" : "ws";
+	return freshEnv().FEISHU_MODE?.trim().toLowerCase() === "http" ? "http" : "ws";
 }
 
 /**
@@ -431,12 +431,17 @@ function defaultWechatStatus(): WechatStatus {
 }
 
 function feishuState(): { mode: "ws" | "http"; configured: boolean; appId: string; appSecret: string; verificationToken: string; encryptKey: string; apiBase: string } {
+	// Read `~/.steve/.env` per request, not the boot-time environment: the file is
+	// the gateway's source of truth (it is what serve loads at startup), and the
+	// console has to show what will be in effect after the restart it is about to
+	// ask for. A real environment variable still wins, exactly like serve's boot.
+	const env = freshEnv();
 	const mode = feishuMode();
-	const appId = process.env.FEISHU_APP_ID?.trim() ?? "";
-	const appSecret = process.env.FEISHU_APP_SECRET?.trim() ?? "";
-	const verificationToken = process.env.FEISHU_VERIFICATION_TOKEN?.trim() ?? "";
-	const encryptKey = process.env.FEISHU_ENCRYPT_KEY?.trim() ?? "";
-	const apiBase = process.env.FEISHU_API_BASE?.trim() || FEISHU_API_BASE_DEFAULT;
+	const appId = env.FEISHU_APP_ID?.trim() ?? "";
+	const appSecret = env.FEISHU_APP_SECRET?.trim() ?? "";
+	const verificationToken = env.FEISHU_VERIFICATION_TOKEN?.trim() ?? "";
+	const encryptKey = env.FEISHU_ENCRYPT_KEY?.trim() ?? "";
+	const apiBase = env.FEISHU_API_BASE?.trim() || FEISHU_API_BASE_DEFAULT;
 	const configured = appId !== "" && appSecret !== "" && (mode === "ws" || verificationToken !== "");
 	return { mode, configured, appId, appSecret, verificationToken, encryptKey, apiBase };
 }
@@ -957,7 +962,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 						if (value !== "") updates[key] = value;
 					}
 					if (nextMode === "http") {
-						const token = updates.FEISHU_VERIFICATION_TOKEN ?? process.env.FEISHU_VERIFICATION_TOKEN?.trim() ?? "";
+						const token = updates.FEISHU_VERIFICATION_TOKEN ?? freshEnv().FEISHU_VERIFICATION_TOKEN?.trim() ?? "";
 						if (token === "") {
 							fail(exchange, 400, "http callback mode needs a verification token");
 							return;

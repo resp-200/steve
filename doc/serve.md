@@ -86,6 +86,8 @@ FEISHU_APP_SECRET="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 # FEISHU_ENCRYPT_KEY="..."          # 仅 http 模式且开启加密时需要
 ```
 
+**配置来源**：`steve-serve` 启动时会把 `~/.steve/.env` 读进进程环境（真实的环境变量优先），所以不管服务是从当前 shell、`steve start` 还是别处拉起来的，网关只认这一份文件——控制台「网关」页保存的也是它。保存后接口返回 `restartRequired`，**必须重启服务才会真正连上**；重启前页面显示「未启动（保存后需重启服务）」，而不是含糊的「连接中」。判断是否真的生效只看启动日志：`feishu bot: on (long connection, …)` 是连上了，`feishu bot: off (no usable FEISHU_APP_ID/FEISHU_APP_SECRET …)` 说明文件里没有可用凭证或加了 `--no-feishu`。
+
 **运行**：`steve-serve --port 8892`（默认长连接），启动日志出现 `feishu bot: on (long connection, ...)` 即生效。切换方式：`--feishu-mode http` 用回调、`--feishu-mode off` 或 `--no-feishu` 关闭；管理后台「网关」页也能切换并查看连接状态。长连接依赖 optional 依赖 `ws`（本仓库 devDependencies 已含；部署时若未安装，启动会记录错误并禁用飞书）。
 
 **长连接行为**：

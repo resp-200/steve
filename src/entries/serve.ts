@@ -68,7 +68,7 @@ import { createRunWorker, type RunTerminal, type RunWorker } from "../features/a
 import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
 import { modelInfo, workspacePolicy } from "../features/session/policy.js";
 import { loadExtensions, type ExtensionHost } from "../extensions/host.js";
-import { loadConfig, steveHomeDir, type AppConfig } from "../model/config.js";
+import { envFileCandidates, loadEnvFiles, steveHomeDir, type AppConfig } from "../model/config.js";
 import { VERSION } from "../model/version.js";
 import { ADMIN_PAGE } from "./admin/page.js";
 import { ADMIN_PAGE_PATHS, createAdminRoutes } from "./admin/routes.js";
@@ -382,6 +382,18 @@ async function main(): Promise<void> {
 		else process.env.STEVE_SUPERVISED = mode;
 		return;
 	}
+
+	// Load `~/.steve/.env` into this process before anything reads the environment.
+	//
+	// Serve is normally started detached (`steve start`) or replaced by a script
+	// the console spawns, so what `process.env` holds depends on the shell that
+	// happened to launch it. The gateway credentials and most plugin settings live
+	// in `~/.steve/.env`, which is why a service restarted from anywhere else used
+	// to come up with no FEISHU_APP_ID / TAVILY_API_KEY even though the file was
+	// fine. Reading it here — the same loader the CLI uses — makes the file the
+	// source of truth for every entry point. A real environment variable still
+	// wins over the file, so exporting a value keeps working.
+	loadEnvFiles(envFileCandidates());
 
 	const cwd = process.cwd();
 	const startedAt = Date.now();
@@ -1019,6 +1031,12 @@ async function main(): Promise<void> {
 	if (feishuMode !== "off" && feishuConfig !== undefined) {
 		const transport = feishuMode === "ws" ? "long connection" : "http callback";
 		log(`feishu bot: on (${transport}, ${feishuConfig.apiBase ?? FEISHU_API_BASE})`);
+	} else if (parsed.feishu === false) {
+		log("feishu bot: off (--no-feishu)");
+	} else {
+		// Say it out loud: "the console shows 连接中" is much harder to diagnose
+		// than a log line naming the missing configuration.
+		log("feishu bot: off (no usable FEISHU_APP_ID/FEISHU_APP_SECRET in the environment or ~/.steve/.env; configure it in the console → 网关, then restart)");
 	}
 
 	// ---- WeChat ClawBot -------------------------------------------------------

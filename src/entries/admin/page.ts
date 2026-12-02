@@ -2339,6 +2339,10 @@ pre.code {
         var link;
         if (connection.fatal) link = badge("已停止（配置错误）", "warn");
         else if (connection.connected) link = badge("已连接", "ok");
+        else if (connection.mode === "off" || connection.mode === undefined)
+          // Nothing is running: saying "连接中" here was the lie that made a
+          // configured-but-not-restarted gateway look like a stuck connection.
+          link = badge(feishu.configured === true ? "未启动（保存后需重启服务）" : "未启动（还没有配置）", "muted");
         else link = badge("连接中" + (connection.attempts ? "（第 " + connection.attempts + " 次）" : ""), "warn");
         rows += kvRow("连接状态", link + (connection.lastError ? ' <span class="muted small">' + escapeHtml(String(connection.lastError)) + "</span>" : ""));
       }
