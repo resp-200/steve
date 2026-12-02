@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  checks: write # 失败时把回归摘要写成 check run，方便无 token 排查
   id-token: write # 少了这行就没有 OIDC token，npm publish 直接 401
 
 concurrency:
@@ -38,7 +39,37 @@ jobs:
       # 发布前跑一遍和本地一样的回归（浏览器测试要 Chrome，用 --fast 跳过）。
       # 走 verify:ci 而不是 `npm run verify -- --fast`：npm 会把 `--` 之后的参数
       # 原样拼进脚本，命令行里的参数可以盖掉脚本自带的开关，独立 script 不会被改写。
-      - run: npm run verify:ci
+      - name: 回归
+        run: |
+          set -o pipefail
+          npm run verify:ci 2>&1 | tee /tmp/verify.log
+
+      # 回归失败时把「失败：…」和日志尾部写成 check run 的 summary。
+      # job 日志要登录才能看，check run 的 output 是公开可读的，排障少绕一圈。
+      - name: 失败摘要
+        if: failure()
+        run: |
+          node - <<'JS'
+          const fs = require("fs");
+          let log = "";
+          try { log = fs.readFileSync("/tmp/verify.log", "utf8"); } catch {}
+          const lines = log.split("\n");
+          const failed = lines.filter((line) => /^(失败：|✗)/.test(line)).slice(-20).join("\n");
+          const summary = (failed + "\n\n" + lines.slice(-80).join("\n")).slice(-60000);
+          fs.writeFileSync("/tmp/check.json", JSON.stringify({
+            name: "verify-diagnostic",
+            head_sha: process.env.GITHUB_SHA,
+            status: "completed",
+            conclusion: "failure",
+            output: { title: "verify:ci failed", summary },
+          }));
+          JS
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/check-runs" \
+            --data-binary @/tmp/check.json | head -c 200
 
       # 决定这次要不要发：版本号在 npm 上不存在才发。
       - name: 判断版本号是否已发布
