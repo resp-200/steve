@@ -122,6 +122,10 @@ run("定时提醒（reminder）", "node", ["scripts/reminder-test.mjs"]);
 run("执行轨迹（trace）", "node", ["scripts/trace-test.mjs"]);
 
 if (!fast) {
+	// The console path end to end: real browser, real serve process, no restart —
+	// the scenario that used to break when settings were saved after boot.
+	run("后台浏览器端到端（admin）", "node", ["scripts/admin-ui-test.mjs"]);
+
 	console.log(`\n── 启动 mock(${MOCK_PORT}) + ACP(${ACP_PORT}) ${"─".repeat(12)}`);
 	await boot(process.execPath, ["scripts/mock-server.mjs"], { MOCK_PORT: String(MOCK_PORT) });
 	await boot(process.execPath, ["dist/protocols/acp/main.js", "--port", String(ACP_PORT), "--cors", "*"], mockEnv);

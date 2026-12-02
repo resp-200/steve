@@ -62,7 +62,7 @@ export {
 	searchConfigView,
 	searchProviderState,
 	searchProviders,
-	searchSettings,
+	searchSettingsFor,
 } from "./config.js";
 
 
@@ -99,6 +99,16 @@ export interface FetchOutcome {
 export interface WebToolOptions {
 	/** Search provider to register; omit `web_search` entirely when unknown. */
 	provider?: SearchProvider;
+	/**
+	 * Late provider resolver.
+	 *
+	 * Settings are saved to `~/.steve/.env` and are supposed to apply without a
+	 * restart, so `web_search` has to ask the files again each time: a key added
+	 * (or removed) in the console must change where the *next* query goes, not the
+	 * next process. Returning `undefined` turns the call into a sentence that names
+	 * the fix instead of a silent DuckDuckGo answer.
+	 */
+	providerFor?: () => ResolvedSearchProvider | undefined;
 	/** Per-request timeout for both tools. Default: 30s. */
 	timeoutMs?: number;
 	/** Default `web_search` source count. Default: 8. */
@@ -109,6 +119,18 @@ export interface WebToolOptions {
 	allowPrivateHosts?: boolean;
 	/** DNS resolution override (tests point it at a local server). */
 	resolveHost?: (host: string) => Promise<string[]>;
+}
+
+/**
+ * A provider plus the environment it was resolved from.
+ *
+ * The pair travels together because the key must come from the same snapshot
+ * that found the provider: a key can live in `~/.steve/.env` without ever
+ * reaching `process.env` (see `freshEnv()`).
+ */
+export interface ResolvedSearchProvider {
+	provider: SearchProvider;
+	env?: NodeJS.ProcessEnv;
 }
 
 /** Errors a tool reports back to the model verbatim: they say what to do next. */
@@ -469,16 +491,27 @@ export function createWebTools(options: WebToolOptions = {}): AnnotatedTool[] {
 	// Typed loosely on purpose: each tool is built against its own schema, and the
 	// registry erases the parameter type anyway.
 	const tools: AnnotatedTool[] = [];
-	const provider = options.provider;
+	// The provider as registered, and the late resolver for sources that can
+	// change while this process runs. At least one of the two names a provider.
+	const registered = options.provider;
+	const providerFor = options.providerFor;
+	/** The provider and the environment to read its key from, at call time. */
+	const resolveProvider = (): ResolvedSearchProvider | undefined => {
+		if (providerFor) return providerFor();
+		return registered ? { provider: registered } : undefined;
+	};
 
-	if (provider) {
+	if (registered ?? providerFor) {
+		// The description names the source, so it is written for the provider in
+		// effect now; a late switch is still visible through `details.provider`.
+		const described = resolveProvider()?.provider;
 		const searchTool: AnnotatedTool<typeof SearchParams> = {
 			name: "web_search",
 			label: "Web search",
 			description:
-				`Search the web via ${provider.blurb} and return up to ${defaultResults} sources (title, URL, snippet, date). ` +
+				`Search the web via ${described?.blurb ?? "the configured search source"} and return up to ${defaultResults} sources (title, URL, snippet, date). ` +
 				"Use it for facts you do not know or that change over time — versions, prices, news, API signatures, library usage. " +
-				(provider.id === "wikipedia"
+				(described?.id === "wikipedia"
 					? "This source is an encyclopedia: it is good for definitions and background and will not have current releases or prices, so fetch the project's own site for those. "
 					: "") +
 				"Follow up with web_fetch on a promising URL when a snippet is not enough.",
@@ -489,12 +522,22 @@ export function createWebTools(options: WebToolOptions = {}): AnnotatedTool[] {
 				run(callerSignal(signal), timeoutMs, async (searchSignal) => {
 					const query = params.query.trim();
 					if (!query) throw new WebError("query must be a non-empty string.");
+					const resolved = resolveProvider();
+					// A pinned provider whose key was just removed, or a key that was just
+					// deleted, must say so: silently answering from DuckDuckGo is how the
+					// setting looked "lost" in the first place.
+					if (!resolved) {
+						throw new WebError(
+							"no search provider is configured any more; set a search API key in the console (admin → 联网搜索) " +
+								"or unset WEB_SEARCH_PROVIDER to use the keyless DuckDuckGo fallback. web_fetch still works.",
+						);
+					}
 					const requested = Math.floor(params.maxResults ?? defaultResults);
 					const maxResults = Math.max(1, Math.min(Number.isFinite(requested) ? requested : defaultResults, WEB_SEARCH_RESULT_CEILING));
-					const outcome = await provider.search(query, maxResults, searchSignal);
+					const outcome = await resolved.provider.search(query, maxResults, searchSignal, resolved.env);
 					return {
 						content: [{ type: "text", text: formatSearchOutput(query, outcome) }],
-						details: { provider: provider.id, query, sources: outcome.sources, truncated: outcome.truncated },
+						details: { provider: resolved.provider.id, query, sources: outcome.sources, truncated: outcome.truncated },
 					};
 				}),
 		};

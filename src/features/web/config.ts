@@ -122,7 +122,9 @@ export async function probeSearchProvider(id: string, options: { query?: string;
 	if (envKey && key !== stored) env[envKey] = key;
 	const started = Date.now();
 	try {
-		const outcome = await provider.search(options.query?.trim() || "web search", 3, AbortSignal.timeout(20_000));
+		// `env` carries the key this probe resolved (a typed one, or the stored one),
+		// so the provider must read it from there rather than from `process.env`.
+		const outcome = await provider.search(options.query?.trim() || "web search", 3, AbortSignal.timeout(20_000), env);
 		return {
 			ok: true,
 			provider: provider.id,
@@ -143,11 +145,19 @@ export async function probeSearchProvider(id: string, options: { query?: string;
 /**
  * The settings surface the admin entry uses. One object, so the entry depends on
  * the contract rather than on how the capability is assembled.
+ *
+ * `env` is a *reader*, not a snapshot: the console must describe the
+ * configuration that would apply to the next message, and `~/.steve/.env` is
+ * written outside this process's `process.env` (see `freshEnv()`). A surface
+ * built on `process.env` alone reports "no key" for a key that is on disk —
+ * exactly the "my Tavily config disappeared" report.
  */
-export const searchSettings: SearchSettingsApi = {
-	keyEnv: SEARCH_KEY_ENV,
-	view: () => searchConfigView(),
-	save: (input) => saveSearchConfig(input),
-	clear: (id) => clearSearchKey(id),
-	probe: (id, options) => probeSearchProvider(id, options),
-};
+export function searchSettingsFor(env: () => NodeJS.ProcessEnv): SearchSettingsApi {
+	return {
+		keyEnv: SEARCH_KEY_ENV,
+		view: () => searchConfigView(env()),
+		save: (input) => saveSearchConfig(input, env()),
+		clear: (id) => clearSearchKey(id, env()),
+		probe: (id, options) => probeSearchProvider(id, { ...options, env: env() }),
+	};
+}
