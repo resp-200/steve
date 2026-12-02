@@ -8,7 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { createHash, createCipheriv, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -26,6 +26,7 @@ const VISION_SERVE_PORT = 8949;
 const WS_PORT = 8946;
 const WS_SERVE_PORT = 8947;
 const FATAL_SERVE_PORT = 8948;
+const ENV_ONLY_SERVE_PORT = 8950;
 const FATAL_APP_ID = "cli_feishu_fatal";
 
 const TOKEN = "feishu-serve-token";
@@ -785,6 +786,54 @@ try {
 		check("长连接：错误凭证不影响 HTTP 服务", fatalHealth.status === 200, `status ${fatalHealth.status}`);
 		await stop(fatalServe.child);
 	}
+
+	// F1.5 Credentials only in ~/.steve/.env: the way the console saves them and the
+	// way a restarted service picks them up. Serve used to read `process.env` only,
+	// so a restart launched from anywhere else (the console's restart script, a
+	// service manager) came up with "no FEISHU_APP_ID" while the file was fine —
+	// and the console showed "连接中" for a bot that had simply never started.
+	const envOnlyHome = mkdtempSync(join(tmpdir(), "steve-feishu-env-only-"));
+	mkdirSync(join(envOnlyHome, ".steve"), { recursive: true });
+	writeFileSync(
+		join(envOnlyHome, ".steve", ".env"),
+		[
+			"LLM_API_KEY=mock",
+			"LLM_MODEL_ID=mock",
+			`LLM_BASE_URL=http://127.0.0.1:${MOCK_PORT}/anthropic`,
+			"STEVE_DISCOVERY=off",
+			"FEISHU_MODE=ws",
+			`FEISHU_APP_ID=${APP_ID}`,
+			`FEISHU_APP_SECRET=${APP_SECRET}`,
+			`FEISHU_API_BASE=http://127.0.0.1:${FEISHU_PORT}`,
+			"",
+		].join("\n"),
+	);
+	const discoveryBefore = fakeFeishu.endpointCalls.length;
+	const envOnlyServe = start("serve-env-only", process.execPath, [join(ROOT, "dist", "entries", "serve.js"), "--port", String(ENV_ONLY_SERVE_PORT), "--token", TOKEN], {
+		cwd: workspace,
+		// Deliberately no FEISHU_* / LLM_* here: everything the bot needs is in .env.
+		env: { ...process.env, HOME: envOnlyHome, STEVE_HOME: join(envOnlyHome, ".steve"), MOCK_PORT: String(MOCK_PORT) },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	children.push(envOnlyServe);
+	await waitForPort(ENV_ONLY_SERVE_PORT, "env-only serve /health", TOKEN);
+	const envOnlyGateway = await waitFor(
+		async () => {
+			const response = await fetch(`http://127.0.0.1:${ENV_ONLY_SERVE_PORT}/admin/api/gateways`, { headers: { authorization: `Bearer ${TOKEN}` } });
+			if (!response.ok) return undefined;
+			const body = await response.json();
+			return body?.feishu?.configured === true && body.feishu.connection?.mode === "ws" ? body.feishu : undefined;
+		},
+		{ label: "env-only gateway configured", timeout: 20_000 },
+	);
+	check("只写 ~/.steve/.env 也能认出飞书配置", envOnlyGateway.configured === true && envOnlyGateway.hasSecret === true, JSON.stringify(envOnlyGateway));
+	check("只写 .env 时 App ID 仍然是掩码", String(envOnlyGateway.appIdMasked).startsWith("****"), String(envOnlyGateway.appIdMasked));
+	await waitFor(() => fakeFeishu.endpointCalls.length > discoveryBefore, { label: "env-only long-connection discovery", timeout: 20_000 });
+	const envOnlyDiscovery = fakeFeishu.endpointCalls.slice(discoveryBefore).at(-1);
+	check("只写 .env 时长连接用文件里的凭据请求发现端点", envOnlyDiscovery?.body?.AppID === APP_ID, String(envOnlyDiscovery?.body?.AppID));
+	check("只写 .env 时启动日志说明长连接已打开", envOnlyServe.stderr.includes("feishu bot: on (long connection"), envOnlyServe.stderr.split("\n").find((line) => line.includes("feishu bot")) ?? "");
+	await stop(envOnlyServe.child);
+	rmSync(envOnlyHome, { recursive: true, force: true });
 
 	// F2. Vision: the same chat on a serve that declares image support. The file
 	// has to survive download -> user.message event -> fold -> provider payload,

@@ -437,6 +437,25 @@ try {
 	const systemAfter = await api("/admin/api/system");
 	check("服务进程没有重启", typeof systemAfter.body.pid === "number" && systemAfter.body.pid === Number(serve.pid), `pid ${systemAfter.body.pid}`);
 
+	/* ---- 网关面板：没启动的飞书不能画成「连接中」 ---- */
+	await goto(`http://127.0.0.1:${SERVE_PORT}/admin#gateways`);
+	const gatewayPane = await waitFor(
+		() =>
+			page.evaluate(
+				undefined,
+				`(() => {
+					const details = document.getElementById("feishuDetails");
+					const status = document.getElementById("feishuStatus");
+					if (!details || !status || !details.textContent) return undefined;
+					return { details: details.textContent, status: status.textContent };
+				})()`,
+			),
+		{ label: "网关面板渲染", timeoutMs: 15_000 },
+	);
+	check("网关面板显示飞书未配置", String(gatewayPane.status).includes("未配置"), String(gatewayPane.status));
+	check("网关没启动时不显示「连接中」", !String(gatewayPane.details).includes("连接中"), String(gatewayPane.details).slice(0, 200));
+	check("网关没启动时说明是未启动", String(gatewayPane.details).includes("未启动"), String(gatewayPane.details).slice(0, 200));
+
 	pageSocket.close();
 	rmSync(profile, { recursive: true, force: true });
 } catch (error) {
