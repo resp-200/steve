@@ -221,6 +221,7 @@ try {
 	check("列不出系统不崩（没有 streamId 时返回列表）", listing.status === 200 && Array.isArray(listing.body?.streams));
 	check("列表里有刚建的会话", (listing.body?.streams ?? []).some((item) => item.streamId === streamId));
 	check("列表带 channels 字段（渠道下拉用）", Array.isArray(listing.body?.channels));
+	check("列表带 history 字段（换过的会话也在）", Array.isArray(listing.body?.history));
 
 	const trace = await request("GET", `/admin/api/traces?streamId=${streamId}`);
 	check("取到轨迹", trace.status === 200 && trace.body?.ok === true);
@@ -235,6 +236,11 @@ try {
 	check("运行状态是完成", run.status === "settled", `status: ${run.status}`);
 	check("运行有耗时（由 ts 相减得出）", typeof run.durationMs === "number" && run.durationMs >= 0);
 	check("运行有轮次", Array.isArray(run.turns) && run.turns.length >= 1);
+	check(
+		"轨迹带上了这次运行交给模型的系统提示词",
+		typeof run.systemPrompt === "string" && run.systemPrompt.includes("Steve"),
+		`systemPrompt: ${String(run.systemPrompt).slice(0, 40)}`,
+	);
 	const turns = run.turns ?? [];
 	const turnWithTool = turns.find((turn) => (turn.tools ?? []).length > 0);
 	check("某一轮里能看到工具调用", turnWithTool !== undefined);
@@ -247,6 +253,37 @@ try {
 	check("工具带着展示标题（来自工具注册表）", typeof tool.title === "string" && tool.title !== "");
 	check("最后一轮有模型说的话", typeof turns.at(-1)?.text === "string" && turns.at(-1).text !== "");
 	check("汇总只算这一条请求", trace.body?.summary?.toolCalls === 1 && trace.body?.summary?.turns === turns.length);
+
+	const timeline = trace.body?.timeline ?? [];
+	check("轨迹带一条时间轴", Array.isArray(timeline) && timeline.length > 0, `got ${timeline.length}`);
+	check("时间轴里有用户和工具", timeline.some((span) => span.kind === "user") && timeline.some((span) => span.kind === "tool"));
+	check(
+		"时间轴每段起点不晚于终点",
+		timeline.every((span) => typeof span.start === "number" && typeof span.end === "number" && span.start <= span.end),
+	);
+	check(
+		"时间轴按开始时间排好序",
+		timeline.every((span, index) => index === 0 || timeline[index - 1].start <= span.start),
+	);
+
+	/* ------------------------------------------------------------------ */
+	/* B2. 思考：模型先想再说，轨迹要能读到这段想                            */
+	/* ------------------------------------------------------------------ */
+	const thoughtStream = (await request("POST", "/streams", { body: { cwd: workspace, title: "think" } })).body?.streamId;
+	await request("POST", `/streams/${thoughtStream}/messages`, { body: { text: "think-aloud 一句话" } });
+	await waitFor(
+		async () => rawEvents(steveHome, thoughtStream).some((event) => event.type === "run.settled"),
+		{ timeout: 25_000, label: "the thinking run to settle" },
+	);
+	const thoughtTrace = await request("GET", `/admin/api/traces?streamId=${thoughtStream}`);
+	const thoughtRuns = (thoughtTrace.body?.requests ?? []).flatMap((item) => item.runs ?? []);
+	const thoughtTurn = thoughtRuns.flatMap((item) => item.turns ?? []).at(-1) ?? {};
+	check(
+		"思考写进了轮次",
+		typeof thoughtTurn.thinking === "string" && thoughtTurn.thinking.includes("先想一下"),
+		`thinking: ${String(thoughtTurn.thinking ?? "").slice(0, 60)}`,
+	);
+	check("时间轴里有思考段", (thoughtTrace.body?.timeline ?? []).some((span) => span.kind === "thinking"));
 
 	/* ------------------------------------------------------------------ */
 	/* C. 参数脱敏：默认遮起来，reveal=1 才给原文                             */
@@ -327,6 +364,11 @@ try {
 	check("页面有「显示原文」开关", page.includes('id="traceReveal"'));
 	check("页面调的是 /admin/api/traces", page.includes("/admin/api/traces"));
 	check("页面把 reveal 参数发给服务端", page.includes("reveal=1"));
+	check("页面有轨迹时间轴", page.includes('id="traceTimelineTrack"'));
+	check("页面把时间轴画在轨迹列表上面", page.includes('id="traceTimelineCard"'));
+	check("页面把思考画成折叠块", page.includes("trace-think"));
+	check("点时间轴色块能跳到轨迹对应事件", page.includes("trace-jump") && page.includes("focusTraceSpan"));
+	check("框选后时间轴缩放到所选区间", page.includes("traceZoom"));
 
 	check("服务全程没有退出", serve.exited === false, serve.exited ? `退出码 ${serve.code}: ${serve.stderr.slice(-400)}` : "");
 } catch (error) {

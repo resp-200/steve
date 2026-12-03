@@ -116,6 +116,8 @@ export interface WorkerAgent {
 	steer?(message: AgentMessage): void;
 	subscribe(listener: (event: unknown) => void): () => void;
 	abort(): void;
+	/** The exact system prompt the kernel was built with, when the agent knows it. */
+	systemPrompt?(): string;
 }
 
 export interface RunAgentContext {
@@ -485,6 +487,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			steer: (message) => agent.steer(message),
 			subscribe: (listener) => agent.subscribe((event) => listener(event)),
 			abort: () => agent.abort(),
+			systemPrompt: () => agent.state.systemPrompt,
 		};
 	};
 
@@ -525,6 +528,16 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			};
 			const agent = await (options.createAgent ?? defaultAgent)(context);
 			run.agent = agent;
+
+			// The prompt is composed per run (persona, scene, date), so this is the
+			// only place that knows what the model was actually told. Recorded next
+			// to the run so a trace can answer "what did we send it this time?".
+			const systemPrompt = agent.systemPrompt?.();
+			if (systemPrompt !== undefined && systemPrompt !== "") {
+				await append(streamId, [
+					{ type: "run.prompt", runId, systemPrompt, ...(run.startSeq !== undefined ? { causeId: run.startSeq } : {}) },
+				]);
+			}
 
 			// Hands the messages sent while this run was busy to the kernel, once.
 			// Everything queued here and not yet consumed goes to the next boundary.

@@ -154,6 +154,13 @@ export interface RunStartedEvent {
 	mode: RunMode;
 }
 
+export interface RunPromptEvent {
+	type: "run.prompt";
+	runId: string;
+	/** 这次运行交给模型的系统提示词原文，供轨迹页展示。 */
+	systemPrompt: string;
+}
+
 export interface RunCancelRequestedEvent {
 	type: "run.cancel_requested";
 	runId: string;
@@ -245,6 +252,7 @@ export type StreamEventBody =
 	| ApprovalPendingEvent
 	| ApprovalGrantedEvent
 	| RunStartedEvent
+	| RunPromptEvent
 	| RunCancelRequestedEvent
 	| RunSettledEvent
 	| RunFailedEvent

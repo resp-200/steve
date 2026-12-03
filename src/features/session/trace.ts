@@ -7,6 +7,12 @@
  * here is derived from `StreamEvent`s that were already being written; nothing
  * in this module changes what a run does, and deleting it would lose no data.
  *
+ * Besides the tree, the reading carries a flat `timeline`: one span per thing
+ * that was live (the person speaking, the model thinking or answering, a tool
+ * running, a compaction), so a console can draw when each block happened
+ * instead of only what it was. Durations are not stored — they are computed
+ * from the `ts` of the events that opened and closed each span.
+ *
  * Two things make the chain walkable:
  *
  * - Every event the worker writes carries `causeId`, pointing at the event that
@@ -58,6 +64,29 @@ export interface TraceTurn {
 	tools: TraceToolCall[];
 	/** The assistant text this turn produced, when it produced any. */
 	text?: string;
+	/** What the model was thinking before it spoke, when the provider streamed it. */
+	thinking?: string;
+}
+
+/** What a block on the timeline represents. */
+export type TraceSpanKind = "user" | "trigger" | "thinking" | "text" | "tool" | "compaction";
+
+/**
+ * One block that was live between two moments.
+ *
+ * `start === end` is meaningful: a message arrived at that instant, and the
+ * console draws it as a marker rather than as a zero-width bar.
+ */
+export interface TraceSpan {
+	kind: TraceSpanKind;
+	/** A short label ("第 2 轮 · 思考", the tool's name, the message's first line). */
+	label: string;
+	start: number;
+	end: number;
+	/** How many characters the model produced in this span, for thinking/text. */
+	chars?: number;
+	/** A tool that failed keeps the same position but a different colour. */
+	failed?: boolean;
 }
 
 export interface TraceRun {
@@ -71,6 +100,8 @@ export interface TraceRun {
 	error?: string;
 	usage?: TurnUsage;
 	contextTokens?: number;
+	/** The system prompt this run handed the model, verbatim. */
+	systemPrompt?: string;
 	turns: TraceTurn[];
 	/** Sequence of the event that started it — the message, usually. */
 	inputSeq?: number;
@@ -111,6 +142,8 @@ export interface Trace {
 	background: TraceRun[];
 	compactions: TraceCompaction[];
 	summary: TraceSummary;
+	/** Every block that was live, in time order, for the console's time axis. */
+	timeline: TraceSpan[];
 }
 
 /** A trigger fired by the scheduler arrives as this, not as a person's words. */
@@ -127,6 +160,12 @@ function requestText(event: StreamEvent): string | undefined {
 }
 
 const callerOf = (event: StreamEvent): number | undefined => (typeof event.causeId === "number" ? event.causeId : undefined);
+
+/** One line on a timeline: enough to recognise the message, not to re-read it. */
+function shortLabel(value: string, limit = 48): string {
+	const line = value.replace(/\s+/g, " ").trim();
+	return line.length > limit ? `${line.slice(0, limit)}…` : line;
+}
 
 /**
  * Build the readable form of a stream slice.
@@ -149,6 +188,50 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 	const toolsInFlight = new Map<string, TraceToolCall>();
 	let textBuffer = "";
 
+	const timeline: TraceSpan[] = [];
+	let thinkingBuffer = "";
+	let thinkingFrom: number | undefined;
+	let thinkingTo: number | undefined;
+	let textFrom: number | undefined;
+	let textTo: number | undefined;
+	/** 1-based position of the open turn inside its run, for span labels. */
+	let openTurnNumber = 0;
+
+	const pushSpan = (span: TraceSpan): void => {
+		timeline.push(span);
+	};
+
+	/**
+	 * Turn one turn's deltas into spans. Called while the turn is still the open
+	 * one: the buffers are what tells us whether anything was produced, and the
+	 * first/last delta timestamps are what tells us how long it took.
+	 */
+	const flushTurnSpans = (): void => {
+		if (thinkingBuffer !== "" && thinkingFrom !== undefined) {
+			pushSpan({
+				kind: "thinking",
+				label: openTurnNumber > 0 ? `第 ${openTurnNumber} 轮 · 思考` : "思考",
+				start: thinkingFrom,
+				end: Math.max(thinkingFrom, thinkingTo ?? thinkingFrom),
+				chars: thinkingBuffer.length,
+			});
+		}
+		if (textBuffer !== "" && textFrom !== undefined) {
+			pushSpan({
+				kind: "text",
+				label: openTurnNumber > 0 ? `第 ${openTurnNumber} 轮 · 回复` : "回复",
+				start: textFrom,
+				end: Math.max(textFrom, textTo ?? textFrom),
+				chars: textBuffer.length,
+			});
+		}
+		thinkingBuffer = "";
+		thinkingFrom = undefined;
+		thinkingTo = undefined;
+		textFrom = undefined;
+		textTo = undefined;
+	};
+
 	const streamId = events[0]?.streamId ?? "";
 	const fromSeq = events[0]?.seq ?? 0;
 	const toSeq = events.at(-1)?.seq ?? 0;
@@ -157,7 +240,10 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 		if (openTurn === undefined) return;
 		openTurn.durationMs = openTurn.durationMs ?? Math.max(0, at - openTurn.startedAt);
 		if (textBuffer !== "") openTurn.text = truncateText(textBuffer.trim(), textChars);
+		if (thinkingBuffer !== "") openTurn.thinking = truncateText(thinkingBuffer.trim(), textChars);
+		flushTurnSpans();
 		openTurn = undefined;
+		openTurnNumber = 0;
 		textBuffer = "";
 	};
 
@@ -186,6 +272,7 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 				// A folded message joins the request that is already open instead of
 				// starting one: that is exactly the shape the user asked for.
 				const owner = steerOf === undefined ? undefined : requests.find((item) => item.runs.some((run) => run.runId === steerOf));
+				pushSpan({ kind: "user", label: shortLabel(text), start: event.ts, end: event.ts, chars: text.length });
 				if (owner !== undefined) {
 					owner.text = `${owner.text}\n${text}`;
 					break;
@@ -197,7 +284,10 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 				break;
 			case "trigger.fired": {
 				const text = requestText(event);
-				if (text !== undefined) requests.push({ seq: event.seq, at: event.ts, text, runs: [] });
+				if (text !== undefined) {
+					pushSpan({ kind: "trigger", label: text, start: event.ts, end: event.ts });
+					requests.push({ seq: event.seq, at: event.ts, text, runs: [] });
+				}
 				break;
 			}
 			case "run.started": {
@@ -218,6 +308,7 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 				else background.push(run);
 				openRun = run;
 				openTurn = undefined;
+				openTurnNumber = 0;
 				textBuffer = "";
 				break;
 			}
@@ -228,16 +319,27 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 				openRun = run;
 				openTurn = { startedAt: event.ts, tools: [] };
 				run.turns.push(openTurn);
+				openTurnNumber = run.turns.length;
 				textBuffer = "";
 				toolsInFlight.clear();
 				break;
 			}
 			case "text_delta": {
-				if (typeof event.text === "string") textBuffer += event.text;
+				if (typeof event.text === "string" && event.text !== "") {
+					textBuffer += event.text;
+					textFrom = textFrom ?? event.ts;
+					textTo = event.ts;
+				}
 				break;
 			}
-			case "thinking_delta":
+			case "thinking_delta": {
+				if (typeof event.text === "string" && event.text !== "") {
+					thinkingBuffer += event.text;
+					thinkingFrom = thinkingFrom ?? event.ts;
+					thinkingTo = event.ts;
+				}
 				break;
+			}
 			case "tool_start": {
 				const run = runForEvent(event);
 				if (run === undefined) break;
@@ -268,6 +370,13 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 				call.error = event.isError === true;
 				if (typeof event.text === "string" && event.text !== "") call.output = truncateText(event.text, outputChars);
 				if (event.details !== undefined) call.details = event.details;
+				pushSpan({
+					kind: "tool",
+					label: call.name,
+					start: call.startedAt,
+					end: event.ts,
+					...(call.error === true ? { failed: true } : {}),
+				});
 				toolsInFlight.delete(call.id);
 				break;
 			}
@@ -283,6 +392,11 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 				if (event.failed === true) turn.failed = true;
 				if (typeof event.errorMessage === "string") turn.errorMessage = event.errorMessage;
 				if (typeof event.retries === "number") turn.retries = event.retries;
+				break;
+			}
+			case "run.prompt": {
+				const run = runs.get(String(event.runId ?? "")) ?? openRun;
+				if (run !== undefined && typeof event.systemPrompt === "string") run.systemPrompt = event.systemPrompt;
 				break;
 			}
 			case "run.turn.settled": {
@@ -323,6 +437,7 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 				break;
 			}
 			case "compaction": {
+				pushSpan({ kind: "compaction", label: "上下文压缩", start: event.ts, end: event.ts });
 				compactions.push({
 					at: event.ts,
 					droppedMessages: typeof event.droppedMessages === "number" ? event.droppedMessages : 0,
@@ -341,6 +456,12 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 	// "still running" instead of a zero duration, which would read as instant.
 	finishTurn(now);
 	if (openRun !== undefined) openRun.durationMs = Math.max(0, now - openRun.startedAt);
+	// A call that never reported back still happened: draw it to "now" instead
+	// of dropping it, so a stalled run does not look idle on the time axis.
+	for (const call of toolsInFlight.values()) {
+		pushSpan({ kind: "tool", label: call.name, start: call.startedAt, end: now, ...(call.status === "failed" ? { failed: true } : {}) });
+	}
+	timeline.sort((left, right) => left.start - right.start || left.end - right.end);
 
 	let toolCalls = 0;
 	let failedTools = 0;
@@ -361,6 +482,7 @@ export function buildTrace(events: readonly StreamEvent[], options: { now?: numb
 		requests,
 		background,
 		compactions,
+		timeline,
 		summary: {
 			turns: requests.reduce((total, request) => total + request.runs.reduce((sum, run) => sum + run.turns.length, 0), 0) +
 				background.reduce((sum, run) => sum + run.turns.length, 0),

@@ -33,6 +33,7 @@
 | `turn_start` | 这次运行的 `run.started` |
 | `tool_start` / `tool_end` / `tool_update` | 它所在那一轮的 `turn_start` |
 | `run.turn.settled` | 那一轮的 `turn_start` |
+| `run.prompt` | 这次运行的 `run.started`（正文是这次交给模型的系统提示词） |
 | `run.settled` / `run.failed` / `run.cancelled` / `run.cancel_requested` | 这次运行的 `run.started` |
 | 折进来的 `user.message` | 这次运行的 `run.started`（另有 `steerOf: runId`） |
 
@@ -71,9 +72,11 @@
 
 - **手输 streamId**：`GET /admin/api/traces?streamId=<id>`。`POST /streams` 返回的、日志里看到的、
   ACP 会话里用的都是同一个 id。
-- **从对话直接打开**：`GET /admin/api/traces`（不带 streamId）会返回 `streams` 列表和 `channels`——
-  后者是当前绑定过的飞书会话与微信用户（`channelsForTrace()` 在 `src/entries/serve.ts`），
-  页面用它把「这个飞书对话」映射成 streamId，不用人去算哈希。
+- **从对话直接打开**：`GET /admin/api/traces`（不带 streamId）会返回 `streams` 列表、`channels`
+  和 `history`——`channels` 是当前绑定过的飞书会话与微信用户（`channelsForTrace()` 在
+  `src/entries/serve.ts`）；`history` 是每次绑定时额外记下的一行（`stream-history.json`，
+  见 `src/features/channel/stream-history.ts`），所以 `/new` 换走之后的旧会话仍然留在下拉里，
+  按渠道分组、按时间倒序。页面把「这个飞书对话」映射成 streamId，不用人去算哈希。
 
 `?from=N` 只取 seq ≥ N 的部分，流很长时从「这次请求的第一条事件」开始读，不必扫全量。
 
@@ -90,9 +93,17 @@
 
 「🧭 执行轨迹」页（`src/entries/admin/page.ts`）：
 
-- 顶部：手输 streamId、从对话打开的下拉、「刷新」、「显示原文」开关。
-- 主体：每条请求一块，块里每次运行一块，运行里每一轮一段，轮里每个工具一个可展开的
-  `<details>`（参数 / 结果 / 详情三段）。
+- 顶部：手输 streamId、从对话打开的下拉（按飞书／微信分组，含绑定过但已经被 `/new`
+  换走的历史会话）、「刷新」、「显示原文」开关。
+- **时间轴**：一条请求、一次运行、一轮、一次工具调用各画成一根色条，按开始时间排在三条轨道上
+  （用户／触发器在上，思考与回复在中，工具与压缩在下），颜色见页面图例。按住轨道横向拖动可以
+  框选一段时间：时间轴本身缩放到这段（再拖还能继续放大），下面只保留与这段有交集的事件；
+  点一根色条会平滑滚动到轨迹里对应的那条事件并高亮一下（缩放保持不动），双击空白或点
+  「清除筛选」回到全景。
+- 主体：每条请求一块（左侧蓝色），块里每次运行一块（运行头下面默认折叠着这次交给模型的
+  **系统提示词**，灰边框，「提示词 · 系统 N 字」），运行里每一轮一段，轮里先折叠着模型的
+  **思考**（紫色边框，`<details>` 默认折叠），再是回复，最后每个工具一个可展开的
+  `<details>`（参数 / 结果 / 详情三段，失败标红）。
 - 状态徽章直接复用运行状态：运行中 / 完成 / 失败 / 已取消。
 
 页面只负责画，判断都在服务端——这也是为什么 `buildTrace` 是个纯函数：换个前端也能直接用。
@@ -104,9 +115,11 @@
 | `src/features/session/trace.ts` | `buildTrace` / `describeTrace` / `redactSecrets`，纯函数，不 import pi |
 | `src/features/agent/worker.ts` | 写 `causeId`（`startSeq` / `turnSeq`）与 `steerOf` |
 | `src/entries/admin/routes.ts` | `GET /admin/api/traces`，校验、切片、脱敏、补工具展示名 |
-| `src/entries/admin/page.ts` | 「执行轨迹」页 |
-| `src/entries/serve.ts` | `channels: channelsForTrace`、`toolDisplay` 注入 |
-| `scripts/trace-test.mjs` | 55 项断言（serve 8979 / mock 8980） |
+| `src/entries/admin/page.ts` | 「执行轨迹」页：时间轴、框选、按事件配色 |
+| `src/features/channel/stream-history.ts` | 绑定过哪些会话（`~/.steve/stream-history.json`） |
+| `src/entries/serve.ts` | `channels: channelsForTrace`、`streamHistory`、`toolDisplay` 注入 |
+| `scripts/trace-test.mjs` | 65 项断言（serve 8979 / mock 8980） |
+| `scripts/stream-history-test.mjs` | 18 项断言（去重、裁剪、坏文件容错） |
 
 ## 9. 明确没做的
 
