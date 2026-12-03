@@ -21,6 +21,9 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # 兜底：回归里任何一步卡死（没有超时预算时曾把 job 挂了一个多小时），
+    # 45 分钟也必须给出结论，免得一直占着 runner 又看不见失败原因。
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 

@@ -9,7 +9,7 @@
  * 需要外部服务的只有浏览器测试，所以这里统一负责起停（mock 8899 / ACP 8890）。
  */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,19 +32,47 @@ function executable(command) {
 	return IS_WINDOWS && command === "npm" ? "npm.cmd" : command;
 }
 
-function run(label, command, args) {
+function run(label, command, args, options = {}) {
 	const started = Date.now();
+	const timeoutMs = options.timeoutMs ?? Number(process.env.STEVE_VERIFY_TIMEOUT ?? 420_000);
 	// `npm.cmd` on Windows must be spawned through a shell: Node refuses to run
 	// batch files directly since CVE-2024-27980.
-	const child = spawnSync(executable(command), args, {
-		cwd: ROOT,
-		encoding: "utf8",
-		...(IS_WINDOWS && command === "npm" ? { shell: true } : {}),
-	});
-	const output = `${child.stdout ?? ""}${child.stderr ?? ""}`;
-	const summary = output.match(/^.*checks passed.*$/m)?.[0]?.trim();
-	const ok = child.status === 0;
-	results.push({ label, ok, ms: Date.now() - started, summary: summary ?? (ok ? "" : "见下方输出") });
+	// The budget is per suite: a wedged process would otherwise hold the whole CI
+	// job open until GitHub kills it hours later, with no clue which suite it was.
+	// 输出写文件、不走管道：用例起的后台进程（mock/serve）会继承管道，它们不
+	// 退出时 spawnSync 永远等不到 EOF，回归会无声地挂住（CI 上就这么挂过一次）。
+	const scratch = join(
+		tmpdir(),
+		`steve-verify-${process.pid}-${started}-${Math.random().toString(36).slice(2, 8)}.log`,
+	);
+	// 先打一行再跑：万一整步被外部杀掉，日志里至少留下卡在哪一步。
+	process.stdout.write(`\n› ${label} …\n`);
+	const fd = openSync(scratch, "w");
+	let child;
+	let output = "";
+	try {
+		child = spawnSync(executable(command), args, {
+			cwd: ROOT,
+			stdio: ["ignore", fd, fd],
+			timeout: timeoutMs,
+			killSignal: "SIGTERM",
+			...(IS_WINDOWS && command === "npm" ? { shell: true } : {}),
+		});
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {
+			/* already closed */
+		}
+		output = readFileSync(scratch, "utf8");
+		unlinkSync(scratch);
+	}
+	const timedOut = child?.error?.code === "ETIMEDOUT" || child?.signal === "SIGTERM";
+	const summary = timedOut
+		? `超时（${Math.round(timeoutMs / 1000)}s 未结束）`
+		: (output.match(/^.*checks passed.*$/m)?.[0]?.trim() ?? "");
+	const ok = !timedOut && child.status === 0;
+	results.push({ label, ok, ms: Date.now() - started, summary: summary || (ok ? "" : "见下方输出") });
 	console.log(`\n── ${label} ${"─".repeat(Math.max(0, 46 - label.length))}`);
 	console.log(output.trimEnd() || "(无输出)");
 	return ok;
