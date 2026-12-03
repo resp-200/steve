@@ -68,6 +68,23 @@ function describe(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Wait for a reply whose raw content contains `marker`, counting only replies
+ * added at or after `from`.
+ *
+ * A command's reply is not necessarily the next new reply: the greeting for the
+ * message before it can land after that run settled, so waiting for "any new
+ * reply" reads the old one and the assertion fails with someone else's text.
+ * The marker makes the wait unambiguous.
+ */
+async function waitReplyContaining(from, marker, label) {
+	const found = await waitFor(
+		() => fakeFeishu.replies.slice(from).find((reply) => String(reply.body.content ?? "").includes(marker)),
+		{ label },
+	).catch(() => undefined);
+	return found === undefined ? "" : String(found.body.content ?? "");
+}
+
 function start(label, command, args, options) {
 	const child = spawn(command, args, options);
 	const state = { child, stderr: "", stdout: "", exited: false, code: null };
@@ -566,10 +583,10 @@ try {
 
 	const repliesBeforeNew = fakeFeishu.replies.length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_new", chatId: BIND_CHAT, text: "/new" }));
-	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeNew ? fakeFeishu.replies : false), { label: "/new reply" });
+	const newReplyRaw = await waitReplyContaining(repliesBeforeNew, "已新开会话", "/new reply");
 	let newReplyText = "";
 	try {
-		newReplyText = String(JSON.parse(fakeFeishu.replies.at(-1).body.content).text);
+		newReplyText = String(JSON.parse(newReplyRaw).text);
 	} catch {
 		// checked below
 	}
@@ -586,18 +603,17 @@ try {
 
 	const repliesBeforeSessions = fakeFeishu.replies.length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_sessions", chatId: BIND_CHAT, text: "/sessions" }));
-	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeSessions ? fakeFeishu.replies : false), { label: "/sessions reply" });
 	// 列表带换行，飞书那边会按 markdown 发成 post，正文不再在 content.text 里。
-	const sessionsRaw = String(fakeFeishu.replies.at(-1).body.content ?? "");
+	const sessionsRaw = await waitReplyContaining(repliesBeforeSessions, "当前", "/sessions reply");
 	check("/sessions 列出当前会话", sessionsRaw.includes(newStreamId) && sessionsRaw.includes("当前"), sessionsRaw.slice(0, 200));
 
 	const repliesBeforeResume = fakeFeishu.replies.length;
 	const baseRuns = readStreamEvents(streamsDir, bindBase).filter((event) => event.type === "run.settled").length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_resume", chatId: BIND_CHAT, text: `/resume ${bindBase}` }));
-	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeResume ? fakeFeishu.replies : false), { label: "/resume reply" });
+	const resumeRaw = await waitReplyContaining(repliesBeforeResume, "已切回会话", "/resume reply");
 	let resumeText = "";
 	try {
-		resumeText = String(JSON.parse(fakeFeishu.replies.at(-1).body.content).text);
+		resumeText = String(JSON.parse(resumeRaw).text);
 	} catch {
 		// checked below
 	}
