@@ -40,6 +40,18 @@ const scheduleParameters = Type.Object({
 	cron: Type.Optional(Type.String({ description: "重复提醒用 5 段 cron（分 时 日 月 周），例如「0 9 * * *」表示每天九点。填了它就不用 in/at。" })),
 	timezone: Type.Optional(Type.String({ description: "IANA 时区，例如 Asia/Shanghai；不填用这台机器的时区。" })),
 	name: Type.Optional(Type.String({ description: "给这条提醒起个名字，方便以后取消；不填会自动生成。" })),
+	plan: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"到点要用的工具名（例如 write、edit、run_command）。创建时一次批准，执行期间不再弹审批；不填就只能读和回答。",
+		}),
+	),
+	deliver: Type.Optional(
+		Type.String({
+			description:
+				"surface：执行完把结果推回当前聊天；none：静默执行，只把执行记录和处理范围留在后台「定时任务」里。不填时：当前对话有渠道就 surface，没有就 none。",
+		}),
+	),
 });
 
 const cancelParameters = Type.Object({
@@ -56,17 +68,31 @@ export function scheduleReminderTool(pi: ExtensionAPI): AnnotatedTool<any> {
 		name: "schedule_reminder",
 		label: "Schedule reminder",
 		description:
-			"安排一条定时提醒（到点自动跑一次，并把结果推回当前对话）。用户说「过一会儿/明天/每天…提醒我…」时用它，" +
-			"不要用文字答应下来。一次性提醒传 in（多久以后）或 at（具体时间），重复提醒传 cron。",
+			"安排一条定时任务（到点自动跑一次）。用户说「过一会儿/明天/每天…提醒我…」时用它，不要用文字答应下来。" +
+			"两种收尾：deliver=surface 把结果推回当前聊天；deliver=none 静默执行，后台「定时任务」里能看到执行记录和处理范围。" +
+			"定时任务执行时所有工具都可用、不会弹审批；plan 只是记录这次任务预期用哪些工具。一次性提醒传 in 或 at，重复任务传 cron。",
 		metadata: { kind: "other", title: "安排提醒" },
 		parameters: scheduleParameters,
 		execute: async (_toolCallId: string, params: unknown) => {
-			const args = params as { prompt?: unknown; in?: unknown; at?: unknown; cron?: unknown; timezone?: unknown; name?: unknown };
+			const args = params as {
+				prompt?: unknown;
+				in?: unknown;
+				at?: unknown;
+				cron?: unknown;
+				timezone?: unknown;
+				name?: unknown;
+				plan?: unknown;
+				deliver?: unknown;
+			};
 			// Answer where the question was asked: the front end marks the conversation
 			// it is serving, so a reminder set in Feishu goes back to Feishu.
 			const route = pi.ctx.session.delivery;
+			const deliver = trim(args.deliver);
+			const wantsSurface = deliver !== "none";
+			const plan = Array.isArray(args.plan) ? args.plan.filter((entry): entry is string => typeof entry === "string") : undefined;
 			const parsed = parseReminderInput({
-				...(route !== undefined ? { deliverTo: route } : {}),
+				...(route !== undefined && wantsSurface ? { deliverTo: route } : {}),
+				...(plan !== undefined ? { plan } : {}),
 				prompt: trim(args.prompt) ?? "",
 				...(trim(args.in) !== undefined ? { in: trim(args.in) as string } : {}),
 				...(trim(args.at) !== undefined ? { at: trim(args.at) as string } : {}),
@@ -85,12 +111,13 @@ export function scheduleReminderTool(pi: ExtensionAPI): AnnotatedTool<any> {
 				throw new Error("提醒太多了（上限 50 条）：先用 list_reminders 看看，用 cancel_reminder 清掉一些。");
 			}
 			const saved = await addReminder(parsed.reminder);
+			const planText = saved.plan === undefined || saved.plan.length === 0 ? "所有工具都可用" : `预期用：${saved.plan.join("、")}（执行时所有工具都可用，不弹审批）`;
 			const lines = [
 				`已经定好了：${describeReminder(saved)}`,
-				`到点会运行一次并把结果推回这个对话；时区 ${saved.timezone}，要取消用 cancel_reminder 或直接说。`,
+				`到点时${planText}；时区 ${saved.timezone}，要取消用 cancel_reminder 或直接说。`,
 			];
-			if (saved.deliverTo.channel === "console") {
-				lines.push("这个对话没有对应的聊天渠道，结果会留在控制台「定时任务」和该流的记录里。");
+			if (saved.deliverTo.channel === "console" || saved.deliverTo.channel === "local") {
+				lines.push("这条是静默任务：不推送消息，执行记录和它做了什么会出现在后台「定时任务」里。");
 			}
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],

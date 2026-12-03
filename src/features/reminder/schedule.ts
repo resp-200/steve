@@ -28,14 +28,33 @@ import { parseCron } from "../trigger/schedule.js";
 /** `~/.steve/reminders.json`, beside `mcp.json` and `admin.json`. */
 export const REMINDERS_FILE = "reminders.json";
 
+/** Where each fired run leaves its record, beside the reminders themselves. */
+export const REMINDER_RUNS_FILE = "reminder-runs.json";
+
 /** The rules a reminder is written by — quoted back to the user, and enforced here. */
 export const REMINDER_MIN_LEAD_MS = 60_000;
 export const REMINDER_MAX_LEAD_MS = 366 * 24 * 60 * 60_000;
 export const REMINDER_MAX_PROMPT = 2_000;
 export const REMINDER_MAX = 50;
+/** How many run records are kept; enough to see a pattern, not a second log. */
+export const REMINDER_RUNS_MAX = 400;
 
 const SAFE_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 const SAFE_STREAM = /^[A-Za-z0-9_-]{1,128}$/;
+/** Tool names, as the catalog spells them. Anything else is dropped, not guessed. */
+const SAFE_TOOL = /^[a-z][a-z0-9_]{0,63}$/;
+
+/** Normalises an approved tool list: trimmed, de-duplicated, capped. */
+function planOf(value: readonly string[] | undefined): string[] {
+	const plan: string[] = [];
+	for (const entry of value ?? []) {
+		const name = entry.trim();
+		if (name === "" || plan.includes(name)) continue;
+		if (!SAFE_TOOL.test(name)) continue;
+		plan.push(name);
+	}
+	return plan.slice(0, 20);
+}
 
 /** Where the answer goes. `feishu`/`wechat` are chats; `local` is the console/API. */
 export type ReminderChannel = "feishu" | "wechat" | "console" | "local";
@@ -59,9 +78,23 @@ export interface Reminder {
 	prompt: string;
 	/** When a one-off is due; absent for repeating reminders. */
 	at?: number;
-	/** Stream the run writes into; defaults to a per-reminder stream. */
-	targetStream: string;
+	/**
+	 * Stream the run writes into. Internal: it is where the run happens, never
+	 * where its answer goes, so renaming a chat does not break anything.
+	 */
+	targetStream?: string;
+	/**
+	 * Where the answer goes. `console`/`local` mean "keep it on the stream" —
+	 * the task runs silently in the background and only its record tells the
+	 * story, which is what a file/script chore wants.
+	 */
 	deliverTo: ReminderDelivery;
+	/**
+	 * Tools the person approved when the reminder was created. A scheduled run
+	 * may use these without asking again; a tool nobody approved is still
+	 * refused, so "approved once" never becomes "approved forever".
+	 */
+	plan?: string[];
 	createdAt: number;
 	lastFiredAt?: number;
 	/** Last delivery problem, so the console can show why nothing arrived. */
@@ -76,6 +109,8 @@ export interface ReminderInput {
 	cron?: string;
 	timezone?: string;
 	deliverTo?: Partial<ReminderDelivery>;
+	/** Tools the run is allowed to use without another approval. */
+	plan?: readonly string[];
 	/** Tests and the console pass a clock so "in ten minutes" is deterministic. */
 	now?: number;
 }
@@ -218,6 +253,7 @@ export function parseReminderInput(input: ReminderInput): ReminderParse {
 		const name = input.name?.trim() ? input.name.trim() : `reminder-${now.toString(36)}`;
 		if (!SAFE_NAME.test(name)) return { problem: `name "${name}" must match ${SAFE_NAME.source}` };
 		const targetStream = SAFE_STREAM.test(`reminder-${name}`) ? `reminder-${name}` : `reminder-${now.toString(36)}`;
+		const plan = planOf(input.plan);
 		return {
 			reminder: {
 				name,
@@ -227,6 +263,7 @@ export function parseReminderInput(input: ReminderInput): ReminderParse {
 				prompt,
 				targetStream,
 				deliverTo: deliveryOf(input.deliverTo, targetStream),
+				...(plan.length > 0 ? { plan } : {}),
 			},
 		};
 	}
@@ -257,6 +294,7 @@ export function parseReminderInput(input: ReminderInput): ReminderParse {
 	const name = input.name?.trim() ? input.name.trim() : `reminder-${now.toString(36)}`;
 	if (!SAFE_NAME.test(name)) return { problem: `name "${name}" must match ${SAFE_NAME.source}` };
 	const targetStream = SAFE_STREAM.test(`reminder-${name}`) ? `reminder-${name}` : `reminder-${now.toString(36)}`;
+	const plan = planOf(input.plan);
 	return {
 		reminder: {
 			name,
@@ -267,6 +305,7 @@ export function parseReminderInput(input: ReminderInput): ReminderParse {
 			at,
 			targetStream,
 			deliverTo: deliveryOf(input.deliverTo, targetStream),
+			...(plan.length > 0 ? { plan } : {}),
 		},
 	};
 }
@@ -328,7 +367,7 @@ export function reminderTrigger(reminder: Reminder): TriggerRegistration {
 			timezone: reminder.timezone,
 			emit: { type: "user.message", text: reminder.prompt },
 		},
-		targetStream: reminder.targetStream,
+		targetStream: reminder.targetStream ?? `reminder-${reminder.name}`,
 		mode: "background",
 	};
 	validateTrigger(registration, { cwd: process.cwd(), roots: [process.cwd()] });
@@ -421,6 +460,7 @@ function coerceReminder(value: unknown, problems: string[], label: string): Remi
 				}
 			: { channel: "console", key: typeof value.targetStream === "string" ? value.targetStream : name };
 	const targetStream = typeof value.targetStream === "string" && SAFE_STREAM.test(value.targetStream) ? value.targetStream : `reminder-${name}`;
+	const plan = planOf(Array.isArray(value.plan) ? value.plan.filter((entry): entry is string => typeof entry === "string") : undefined);
 	return {
 		name,
 		kind: value.kind === "cron" ? "cron" : "once",
@@ -430,16 +470,24 @@ function coerceReminder(value: unknown, problems: string[], label: string): Remi
 		...(typeof value.at === "number" && Number.isFinite(value.at) ? { at: value.at } : {}),
 		targetStream,
 		deliverTo,
+		...(plan.length > 0 ? { plan } : {}),
 		createdAt: typeof value.createdAt === "number" && Number.isFinite(value.createdAt) ? value.createdAt : 0,
 		...(typeof value.lastFiredAt === "number" ? { lastFiredAt: value.lastFiredAt } : {}),
 		...(typeof value.lastError === "string" && value.lastError !== "" ? { lastError: value.lastError } : {}),
 	};
 }
 
+/** Temporary name for an atomic replace; must be unique per write, not per process. */
+let writeSequence = 0;
+function temporaryFor(file: string): string {
+	writeSequence += 1;
+	return `${file}.${process.pid}.${writeSequence}.tmp`;
+}
+
 async function writeReminders(reminders: readonly Reminder[]): Promise<void> {
 	const file = reminderPath();
 	await mkdir(dirname(file), { recursive: true });
-	const temporary = `${file}.${process.pid}.tmp`;
+	const temporary = temporaryFor(file);
 	await writeFile(temporary, `${JSON.stringify(reminders, null, 2)}\n`, "utf8");
 	await rename(temporary, file);
 }
@@ -466,6 +514,9 @@ export async function removeReminder(name: string): Promise<boolean> {
 	const next = snapshot.reminders.filter((reminder) => reminder.name !== name);
 	if (next.length === snapshot.reminders.length) return false;
 	await writeReminders(next);
+	// A deleted task's records would otherwise sit in the log forever with no
+	// owner; the console can only show them under a task that no longer exists.
+	await dropReminderRuns(name);
 	return true;
 }
 
@@ -482,15 +533,152 @@ export async function noteReminderOutcome(name: string, outcome: { firedAt?: num
 	await writeReminders(snapshot.reminders);
 }
 
+/* ── run records ─────────────────────────────────────────────────────────── */
+
+/**
+ * One fired run, as the console lists it.
+ *
+ * "Last time it fired" is not enough for a task that is supposed to do work on
+ * its own: the person needs to see what it actually did and which files it
+ * touched, and when it failed, why. A record is written after every run —
+ * whether the answer was delivered or only kept on the stream — so the page
+ * shows history instead of a single timestamp.
+ */
+export interface ReminderRun {
+	name: string;
+	/** When the run finished. */
+	at: number;
+	/** `delivered` (answer sent to a chat), `kept` (silent background run) or failed. */
+	status: "delivered" | "kept" | "failed";
+	/** What the run said it did, in its own words. Truncated for the page. */
+	summary: string;
+	/** Files the run named while writing them (absolute paths when it said so). */
+	files: string[];
+	/** Tools the run actually used, in order of first use. */
+	tools: string[];
+	/** Where the answer went, e.g. "feishu oc_…". */
+	detail?: string;
+	error?: string;
+	/** Stream the run left its events in, so the record can open like a trace. */
+	streamId?: string;
+	/** The worker's run id, which tells the trace which run to show. */
+	runId?: string;
+	/** Stream seq the run starts after: its trace window opens here. */
+	from?: number;
+}
+
+function reminderRunsPath(): string {
+	return join(steveHomeDir(), REMINDER_RUNS_FILE);
+}
+
+function coerceRun(value: unknown): ReminderRun | undefined {
+	if (!isObject(value) || typeof value.name !== "string" || value.name === "") return undefined;
+	const status = value.status === "delivered" || value.status === "kept" || value.status === "failed" ? value.status : "kept";
+	const strings = (entry: unknown): string[] =>
+		Array.isArray(entry) ? entry.filter((item): item is string => typeof item === "string").slice(0, 50) : [];
+	return {
+		name: value.name,
+		at: typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0,
+		status,
+		summary: typeof value.summary === "string" ? value.summary : "",
+		files: strings(value.files),
+		tools: strings(value.tools),
+		...(typeof value.detail === "string" && value.detail !== "" ? { detail: value.detail } : {}),
+		...(typeof value.error === "string" && value.error !== "" ? { error: value.error } : {}),
+		...(typeof value.streamId === "string" && value.streamId !== "" ? { streamId: value.streamId } : {}),
+		...(typeof value.runId === "string" && value.runId !== "" ? { runId: value.runId } : {}),
+		...(typeof value.from === "number" && Number.isFinite(value.from) ? { from: value.from } : {}),
+	};
+}
+
+/** Reads the run log; a missing or damaged file is "no records", not an error. */
+export async function readReminderRuns(): Promise<ReminderRun[]> {
+	let raw: string;
+	try {
+		raw = await readFile(reminderRunsPath(), "utf8");
+	} catch {
+		return [];
+	}
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		const runs: ReminderRun[] = [];
+		for (const entry of parsed) {
+			const run = coerceRun(entry);
+			if (run !== undefined) runs.push(run);
+		}
+		return runs;
+	} catch {
+		return [];
+	}
+}
+
+/** Appends one record, dropping the oldest once the file is full. */
+async function appendReminderRunNow(run: ReminderRun): Promise<void> {
+	const runs = await readReminderRuns();
+	runs.push(run);
+	const kept = runs.slice(Math.max(0, runs.length - REMINDER_RUNS_MAX));
+	const file = reminderRunsPath();
+	await mkdir(dirname(file), { recursive: true });
+	const temporary = temporaryFor(file);
+	await writeFile(temporary, `${JSON.stringify(kept, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+	await rename(temporary, file);
+}
+
+// Two runs often settle in the same second. Each append is a read-modify-write,
+// so they have to queue or the second one starts from the stale list and drops
+// the first one's record.
+let runWrites: Promise<void> = Promise.resolve();
+function serialised(write: () => Promise<void>): Promise<void> {
+	const next = runWrites.then(write);
+	runWrites = next.catch(() => undefined);
+	return next;
+}
+
+export function appendReminderRun(run: ReminderRun): Promise<void> {
+	return serialised(() => appendReminderRunNow(run));
+}
+
+/** Removes every record of one reminder; deleting the task deletes its history. */
+async function dropReminderRunsNow(name: string): Promise<void> {
+	const runs = await readReminderRuns();
+	const kept = runs.filter((run) => run.name !== name);
+	if (kept.length === runs.length) return;
+	const file = reminderRunsPath();
+	const temporary = temporaryFor(file);
+	await mkdir(dirname(file), { recursive: true });
+	await writeFile(temporary, `${JSON.stringify(kept, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+	await rename(temporary, file);
+}
+
+export function dropReminderRuns(name: string): Promise<void> {
+	return serialised(() => dropReminderRunsNow(name));
+}
+
+/** The newest records for one reminder, newest first. */
+export async function reminderRunsOf(name: string, limit = 20): Promise<ReminderRun[]> {
+	const runs = await readReminderRuns();
+	return runs
+		.filter((run) => run.name === name)
+		.slice(-Math.max(1, limit))
+		.reverse();
+}
+
 /** One line per reminder, the way the console and `/reminders` show them. */
 export function describeReminder(reminder: Reminder, now = Date.now()): string {
 	const when =
 		reminder.kind === "once" && reminder.at !== undefined
 			? `${formatInstant(reminder.at, reminder.timezone)}${reminder.at <= now ? "（已过时间）" : formatLead(reminder.at - now)}`
 			: `${reminder.cron} ${reminder.timezone}`;
-	const where = reminder.deliverTo.channel === "console" ? "控制台" : reminder.deliverTo.channel === "feishu" ? "飞书" : reminder.deliverTo.channel === "wechat" ? "微信" : "本地";
+	const where =
+		reminder.deliverTo.channel === "console" || reminder.deliverTo.channel === "local"
+			? "不推送（后台执行，记录留在「定时任务」）"
+			: reminder.deliverTo.channel === "feishu"
+				? `推送回飞书（${reminder.deliverTo.key}）`
+				: `推送回微信（${reminder.deliverTo.key}）`;
+	const plan = reminder.plan === undefined || reminder.plan.length === 0 ? "" : ` · 计划工具：${reminder.plan.join("、")}`;
 	const failure = reminder.lastError === undefined ? "" : ` — 上次失败：${reminder.lastError}`;
-	return `- ${reminder.name}：${when} · 推送到${where} · ${reminder.prompt}${failure}`;
+	return `- ${reminder.name}：${when} · ${where}${plan} · ${reminder.prompt}${failure}`;
 }
 
 function formatLead(ms: number): string {
