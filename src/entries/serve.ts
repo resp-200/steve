@@ -67,6 +67,7 @@ import { createSendCardTool } from "../features/tools/feishu-card.js";
 import { createSendWechatImageTool } from "../features/tools/wechat-image.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../features/agent/worker.js";
 import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
+import { STREAM_HISTORY_FILE, createStreamHistory } from "../features/channel/stream-history.js";
 import { openSessionBindings, parseSurface, surfaceFor, type BindingChannel } from "../features/session/binding.js";
 import { modelInfo, workspacePolicy } from "../features/session/policy.js";
 import { loadExtensions, type ExtensionHost } from "../extensions/host.js";
@@ -798,6 +799,23 @@ async function main(): Promise<void> {
 	// Which conversation each chat surface talks into, persisted across restarts:
 	// `/new` and the console both edit this, and the run path reads it.
 	const bindings = await openSessionBindings();
+	// Where each chat has pointed over time, so the console can reopen a
+	// conversation that `/new` (or the console itself) moved the chat away from.
+	// Written whenever a chat is bound; read by the trace page; never consulted
+	// while answering a message.
+	const streamHistory = createStreamHistory(join(steveHomeDir(), STREAM_HISTORY_FILE));
+	// Seed the picker with what is bound right now, so the first visit already
+	// lists today's conversations instead of waiting for the next message.
+	for (const binding of bindings.list()) {
+		if (binding.channel !== "feishu" && binding.channel !== "wechat") continue;
+		streamHistory.remember({
+			channel: binding.channel,
+			key: binding.key,
+			streamId: binding.streamId,
+			label: `${binding.channel === "feishu" ? "飞书" : "微信"} ${binding.key.slice(0, 8)}`,
+			at: binding.updatedAt,
+		});
+	}
 	const worker: RunWorker = createRunWorker({
 		// Re-read before every run: saving or switching a provider in the console
 		// applies to the next message. `undefined` means "nothing usable yet", and
@@ -1001,13 +1019,27 @@ async function main(): Promise<void> {
 	 */
 	const baseStreamFor = (channel: BindingChannel, key: string): string => (channel === "feishu" ? streamIdForChat(key) : wechatStreamId(key));
 
+	/** Record where a chat points, best-effort: the picker must not break a message. */
+	const rememberChat = (channel: BindingChannel, key: string, streamId: string): void => {
+		streamHistory.remember({
+			channel,
+			key,
+			streamId,
+			label: channel === "feishu" ? `飞书 ${key.slice(0, 8)}` : `微信 ${key.slice(0, 8)}`,
+		});
+	};
+
 	const resolveChatStream = async (channel: BindingChannel, key: string): Promise<string> => {
 		const surface = surfaceFor(channel, key);
 		if (surface === undefined) throw new Error(`not a chat key: ${key}`);
 		const bound = bindings.streamFor(surface);
-		if (bound !== undefined) return bound;
+		if (bound !== undefined) {
+			rememberChat(channel, key, bound);
+			return bound;
+		}
 		const base = baseStreamFor(channel, key);
 		await bindings.bind(surface, base);
+		rememberChat(channel, key, base);
 		return base;
 	};
 
@@ -1043,6 +1075,7 @@ async function main(): Promise<void> {
 		if (/^\/new(?:\s|$)/i.test(trimmed)) {
 			const streamId = await newChatStream(channel, key);
 			await bindings.bind(surface, streamId);
+			rememberChat(channel, key, streamId);
 			return `已新开会话 ${streamId}。旧会话仍保留：发 /sessions 查看，/resume <序号或 ID> 切回。`;
 		}
 		if (/^\/sessions(?:\s|$)/i.test(trimmed)) {
@@ -1069,6 +1102,7 @@ async function main(): Promise<void> {
 		}
 		if (streamId === undefined) return `没有找到会话 ${argument}。发 /sessions 看看最近的。`;
 		await bindings.bind(surface, streamId);
+		rememberChat(channel, key, streamId);
 		const title = (await log2.listStreams()).find((stream) => stream.streamId === streamId)?.title;
 		return `已切回会话 ${streamId}${title === undefined ? "" : `（${title}）`}。`;
 	};
@@ -1116,6 +1150,9 @@ async function main(): Promise<void> {
 				const streamId = await newChatStream(parts.channel, parts.key, request.title);
 				await bindings.bind(surface, streamId);
 			}
+			const parts = parseSurface(surface);
+			const boundStream = bindings.streamFor(surface);
+			if (parts !== undefined && boundStream !== undefined) rememberChat(parts.channel, parts.key, boundStream);
 			return { ok: true, view: await bindingView() };
 		} catch (error) {
 			return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -2055,6 +2092,7 @@ async function main(): Promise<void> {
 				// The trace page needs two things only this process knows: which stream
 				// a chat talks into, and what each tool calls itself in the console.
 				channels: channelsForTrace,
+				streamHistory: () => streamHistory.list(),
 				toolDisplay: {
 					kindFor: (name) => assembly.registry.kindFor(name),
 					titleFor: (name, args) => assembly.registry.titleFor(name, args),

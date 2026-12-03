@@ -92,6 +92,7 @@ run("UI 内联客户端同步", "node", ["scripts/sync-ui-client.mjs", "--check"
 run("配置（.env 链）", "node", ["scripts/config-test.mjs"]);
 run("服务商请求头", "node", ["scripts/request-headers-test.mjs"]);
 run("微信渠道（wechat）", "node", ["scripts/wechat-test.mjs"]);
+run("渠道会话历史（stream history）", "node", ["scripts/stream-history-test.mjs"]);
 run("本地工具", "node", ["scripts/local-tools-test.mjs"]);
 run("网络工具", "node", ["scripts/web-tools-test.mjs"]);
 run("插件", "node", ["scripts/plugin-test.mjs"]);

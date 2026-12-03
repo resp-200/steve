@@ -241,6 +241,12 @@ export interface AdminDeps {
 	 */
 	channels?: () => { channel: "feishu" | "wechat"; key: string; label: string; streamId: string; at: number }[];
 	/**
+	 * Every stream the known chats have talked into, newest first, including
+	 * ones `/new` moved away from. The traces page groups it by chat so an old
+	 * conversation stays one click away.
+	 */
+	streamHistory?: () => { channel: "feishu" | "wechat"; key: string; streamId: string; label?: string; at: number }[];
+	/**
 	 * Turns a tool name into the presentation the console shows for it. The live
 	 * tool registry knows this; without it a trace shows names and arguments.
 	 */
@@ -1577,6 +1583,7 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 						ok: true,
 						streams: await deps.log.listStreams(),
 						channels: deps.channels?.() ?? [],
+						history: deps.streamHistory?.() ?? [],
 					});
 					return;
 				}

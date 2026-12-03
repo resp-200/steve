@@ -270,6 +270,47 @@ button { cursor: pointer; }
 .trace-label { margin-top: 8px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-faint); }
 .trace-tool .pre-block { margin-top: 4px; max-height: 320px; }
 
+/* 执行轨迹：时间轴与事件配色 */
+.trace-timeline { position: relative; margin-top: 4px; }
+.trace-timeline-track {
+  position: relative; height: 48px; border-radius: var(--radius-sm);
+  background: var(--bg-subtle); border: 1px solid var(--border);
+  cursor: crosshair; user-select: none; -webkit-user-select: none; overflow: hidden;
+}
+.tl-span { position: absolute; height: 10px; border-radius: 5px; opacity: 0.92; cursor: pointer; }
+.tl-span:hover { opacity: 1; }
+.tl-span.tl-instant { width: 2px !important; border-radius: 1px; }
+.tl-span.is-dim { opacity: 0.16; }
+.tl-user { background: #38bdf8; }
+.tl-trigger { background: #f472b6; }
+.tl-thinking { background: #a78bfa; }
+.tl-text { background: #34d399; }
+.tl-tool { background: #fbbf24; }
+.tl-tool.is-failed { background: #f87171; }
+.tl-compaction { background: #94a3b8; }
+.tl-lane-0 { top: 6px; }
+.tl-lane-1 { top: 19px; }
+.tl-lane-2 { top: 32px; }
+.trace-window {
+  position: absolute; top: 0; bottom: 0; pointer-events: none;
+  background: rgba(47, 111, 235, 0.14);
+  border-left: 1px solid var(--primary); border-right: 1px solid var(--primary);
+}
+@keyframes traceJumpPulse { 0% { background: rgba(47, 111, 235, 0.16); } 100% { background: transparent; } }
+.trace-jump { animation: traceJumpPulse 1.8s ease-out; box-shadow: 0 0 0 2px rgba(47, 111, 235, 0.35); border-radius: 6px; }
+.trace-timeline-labels { display: flex; justify-content: space-between; margin-top: 6px; font-family: var(--mono); font-size: 11px; color: var(--text-faint); }
+.trace-legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; color: var(--text-muted); }
+.trace-legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: 1px; }
+.trace-user-card { border-left: 3px solid #38bdf8; }
+.trace-think { margin-top: 6px; border-left: 2px solid #a78bfa; padding: 2px 0 2px 10px; }
+.trace-think > summary { cursor: pointer; color: #8b5cf6; font-size: 12px; font-weight: 600; }
+.trace-think-body { margin-top: 4px; white-space: pre-wrap; word-break: break-word; color: var(--text-muted); font-size: 12.5px; max-height: 260px; overflow: auto; }
+.trace-prompt { margin: 6px 0 2px; border-left: 2px solid #94a3b8; padding: 2px 0 2px 10px; }
+.trace-prompt > summary { cursor: pointer; color: var(--text-muted); font-size: 12px; font-weight: 600; }
+.trace-tool { border-left: 3px solid #fbbf24; }
+.trace-tool.is-failed { border-left-color: #f87171; }
+.trace-hidden { display: none !important; }
+
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px; }
 .stat { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; min-width: 0; }
 .stat-label { font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-faint); }
@@ -1305,7 +1346,7 @@ pre.code {
           <div class="field">
             <div class="label-row">
               <label for="traceStream">会话</label>
-              <span class="hint">手输 streamId，或者从飞书／微信对话里直接打开。</span>
+              <span class="hint">手输 streamId，或者按渠道挑一个——微信／飞书里绑定过的会话会按时间倒序留在这里，换过的会话也不会丢。</span>
             </div>
             <div class="row">
               <input id="traceStream" type="text" class="mono" placeholder="streamId，例如 43c4a80fe910" autocomplete="off">
@@ -1334,6 +1375,30 @@ pre.code {
                 <div class="card-sub" id="traceSummary"></div>
               </div>
               <span class="badge muted" id="traceBadge"></span>
+            </div>
+          </div>
+          <div class="card card-pad" id="traceTimelineCard" hidden>
+            <div class="card-head">
+              <div>
+                <div class="card-title">时间轴</div>
+                <div class="card-sub">颜色区分事件：用户在轨道上方的标记，思考与回复在中轨，工具与压缩在下轨。在轨道上按住拖动框选一段时间：时间轴会缩放到这段、只画这段里的事件，下面也只保留这段；点色块跳到对应事件并高亮（保持当前缩放），双击空白回到全景。</div>
+              </div>
+              <div class="row" id="traceWindowTools" hidden>
+                <span class="badge" id="traceWindowLabel"></span>
+                <button type="button" class="btn secondary small" id="traceWindowClear">清除筛选</button>
+              </div>
+            </div>
+            <div class="trace-timeline">
+              <div class="trace-timeline-track" id="traceTimelineTrack"></div>
+              <div class="trace-timeline-labels" id="traceTimelineLabels"></div>
+            </div>
+            <div class="trace-legend">
+              <span><span class="trace-legend-dot tl-user"></span>用户</span>
+              <span><span class="trace-legend-dot tl-thinking"></span>思考</span>
+              <span><span class="trace-legend-dot tl-text"></span>回复</span>
+              <span><span class="trace-legend-dot tl-tool"></span>工具</span>
+              <span><span class="trace-legend-dot tl-compaction"></span>压缩</span>
+              <span><span class="trace-legend-dot tl-trigger"></span>触发器</span>
             </div>
           </div>
           <div id="traceBody"></div>
@@ -1634,6 +1699,11 @@ pre.code {
     traceStreamId: "",
     trace: null,
     traceChannels: [],
+    traceHistory: [],
+    traceWindow: null,
+    traceRange: null,
+    traceBaseRange: null,
+    traceZoom: null,
     traceReveal: false,
     watchFile: "",
     editingScheduleName: "",
@@ -2795,6 +2865,7 @@ pre.code {
     // Feishu conversation" a click instead of a hash somebody has to know.
     return api("/admin/api/traces").then(function (data) {
       state.traceChannels = (data && Array.isArray(data.channels)) ? data.channels : [];
+      state.traceHistory = (data && Array.isArray(data.history)) ? data.history : [];
       renderTraceChannels();
       if (state.traceStreamId) return openTrace(state.traceStreamId);
       return undefined;
@@ -2804,14 +2875,336 @@ pre.code {
   function renderTraceChannels() {
     var select = byId("traceChannel");
     if (!select) return;
+    var groups = { feishu: [], wechat: [] };
+    var seen = {};
+    var push = function (channel, streamId, label, at) {
+      if (channel !== "feishu" && channel !== "wechat") return;
+      if (!streamId) return;
+      var dedupe = channel + ":" + streamId;
+      if (seen[dedupe]) return;
+      seen[dedupe] = true;
+      groups[channel].push({
+        streamId: String(streamId),
+        label: label || (channel === "feishu" ? "飞书" : "微信") + " " + String(streamId).slice(0, 8),
+        at: Number(at) || 0
+      });
+    };
+    // History first: those are the conversations this chat has ever been handed,
+    // including the ones /new moved away from. Then the chats bound right now.
+    var history = state.traceHistory || [];
+    for (var i = 0; i < history.length; i += 1) {
+      push(history[i].channel, history[i].streamId, history[i].label, history[i].at);
+    }
     var channels = state.traceChannels || [];
+    for (var j = 0; j < channels.length; j += 1) {
+      push(channels[j].channel, channels[j].streamId, channels[j].label, channels[j].at);
+    }
+    var names = { feishu: "飞书", wechat: "微信" };
     var options = ['<option value="">从对话打开…</option>'];
-    for (var i = 0; i < channels.length; i += 1) {
-      var item = channels[i];
-      options.push('<option value="' + escapeHtml(item.streamId) + '">' + escapeHtml(item.label) + " · " + escapeHtml(String(item.streamId)) + "</option>");
+    var total = 0;
+    var order = ["feishu", "wechat"];
+    for (var k = 0; k < order.length; k += 1) {
+      var channel = order[k];
+      var list = groups[channel];
+      if (list.length === 0) continue;
+      list.sort(function (left, right) { return right.at - left.at; });
+      options.push('<optgroup label="' + names[channel] + '">');
+      for (var m = 0; m < list.length; m += 1) {
+        total += 1;
+        options.push('<option value="' + escapeHtml(list[m].streamId) + '">' + escapeHtml(list[m].label) +
+          " · " + escapeHtml(list[m].streamId) +
+          (list[m].at ? " · " + escapeHtml(formatTime(list[m].at)) : "") + "</option>");
+      }
+      options.push("</optgroup>");
     }
     select.innerHTML = options.join("");
-    if (channels.length === 0) select.options[0].textContent = "还没有收到过对话";
+    if (total === 0) select.options[0].textContent = "还没有收到过对话";
+  }
+
+  /** One colour and lane per kind of event, shared by the axis and the list. */
+  var TRACE_KIND = {
+    user: { label: "用户", lane: 0 },
+    trigger: { label: "触发器", lane: 0 },
+    thinking: { label: "思考", lane: 1 },
+    text: { label: "回复", lane: 1 },
+    tool: { label: "工具", lane: 2 },
+    compaction: { label: "压缩", lane: 2 }
+  };
+
+  /**
+   * The whole stream on one axis: user marks on the top lane, thinking and
+   * replies in the middle, tools and compactions at the bottom. Dragging
+   * across it narrows the list below; clicking a block narrows to that block.
+   */
+  function renderTraceTimeline(trace) {
+    var card = byId("traceTimelineCard");
+    var track = byId("traceTimelineTrack");
+    var labels = byId("traceTimelineLabels");
+    if (!card || !track) return;
+    var spans = (trace && Array.isArray(trace.timeline)) ? trace.timeline : [];
+    if (spans.length === 0) {
+      card.hidden = true;
+      track.innerHTML = "";
+      if (labels) labels.innerHTML = "";
+      return;
+    }
+    var baseMin = Number(spans[0].start) || 0;
+    var baseMax = Number(spans[0].end) || baseMin;
+    for (var i = 1; i < spans.length; i += 1) {
+      var start = Number(spans[i].start) || 0;
+      var end = Number(spans[i].end) || start;
+      if (start < baseMin) baseMin = start;
+      if (end > baseMax) baseMax = end;
+    }
+    var pad = Math.max(60, Math.round((baseMax - baseMin) * 0.03));
+    baseMin -= pad;
+    baseMax += pad;
+    if (baseMax - baseMin < 1000) baseMax = baseMin + 1000;
+    state.traceBaseRange = { t0: baseMin, t1: baseMax };
+    var view = state.traceZoom || state.traceBaseRange;
+    state.traceRange = view;
+    var min = view.t0;
+    var max = view.t1;
+    var html = [];
+    for (var j = 0; j < spans.length; j += 1) {
+      var span = spans[j];
+      var spanStart = Number(span.start) || 0;
+      var spanEnd = Number(span.end) || spanStart;
+      if (spanEnd < min || spanStart > max) continue;
+      var meta = TRACE_KIND[span.kind] || { label: span.kind || "事件", lane: 2 };
+      var clippedStart = Math.max(spanStart, min);
+      var clippedEnd = Math.min(Math.max(spanEnd, spanStart + 1), max);
+      var left = ((clippedStart - min) / (max - min)) * 100;
+      var width = ((clippedEnd - clippedStart) / (max - min)) * 100;
+      var tip = meta.label + (span.label ? " · " + span.label : "") + " · " + formatTime(spanStart) +
+        " → " + formatTime(spanEnd) + " · " + formatDuration(spanEnd - spanStart) +
+        (span.chars ? " · " + span.chars + " 字" : "");
+      html.push('<div class="tl-span tl-' + escapeHtml(span.kind || "tool") +
+        (span.failed ? " is-failed" : "") +
+        (spanEnd <= spanStart ? " tl-instant" : "") +
+        " tl-lane-" + meta.lane + '" style="left:' + Math.max(0, Math.min(100, left)).toFixed(3) +
+        "%;width:" + Math.max(Math.min(width, 100 - left), 0.15).toFixed(3) + '%"' +
+        ' data-start="' + spanStart + '" data-end="' + spanEnd + '" title="' + escapeHtml(tip) + '"></div>');
+    }
+    html.push('<div class="trace-window" id="traceWindow" hidden></div>');
+    track.innerHTML = html.join("");
+    card.hidden = false;
+    if (labels) {
+      labels.innerHTML = "<span>" + escapeHtml(formatTime(min)) + "</span>" +
+        "<span>" + escapeHtml(formatDuration(max - min)) + "</span>" +
+        "<span>" + escapeHtml(formatTime(max)) + "</span>";
+    }
+    var tools = byId("traceWindowTools");
+    var label = byId("traceWindowLabel");
+    if (state.traceZoom) {
+      if (label) label.textContent = "已缩放 · " + formatTime(min) + " → " + formatTime(max);
+      if (tools) tools.hidden = false;
+    } else if (tools) {
+      tools.hidden = true;
+    }
+  }
+
+  /** Where on the track a pointer event landed, as a 0..1 ratio. */
+  function traceRatio(event) {
+    var track = byId("traceTimelineTrack");
+    if (!track) return 0;
+    var rect = track.getBoundingClientRect();
+    if (!rect.width) return 0;
+    var ratio = (event.clientX - rect.left) / rect.width;
+    return Math.min(1, Math.max(0, ratio));
+  }
+
+  function moveTraceWindow(leftRatio, rightRatio) {
+    var win = byId("traceWindow");
+    if (!win) return;
+    var lo = Math.min(leftRatio, rightRatio);
+    var hi = Math.max(leftRatio, rightRatio);
+    win.hidden = false;
+    win.style.left = (lo * 100).toFixed(3) + "%";
+    win.style.width = ((hi - lo) * 100).toFixed(3) + "%";
+  }
+
+  function hideTraceWindowOverlay() {
+    var win = byId("traceWindow");
+    if (win) {
+      win.hidden = true;
+      win.style.width = "0";
+    }
+  }
+
+  function hideTraceWindow() {
+    hideTraceWindowOverlay();
+    var tools = byId("traceWindowTools");
+    if (tools) tools.hidden = true;
+    clearTraceFilter();
+  }
+
+  /** Zoom the axis to [t0, t1] and keep only the events that overlap it. */
+  function applyTraceWindow(t0, t1) {
+    state.traceWindow = { t0: t0, t1: t1 };
+    state.traceZoom = { t0: t0, t1: t1 };
+    if (state.trace) renderTraceTimeline(state.trace);
+    var tools = byId("traceWindowTools");
+    var label = byId("traceWindowLabel");
+    if (label) label.textContent = "已缩放 · " + formatTime(t0) + " → " + formatTime(t1);
+    if (tools) tools.hidden = false;
+    filterTraceBody();
+  }
+
+  function clearTraceFilter() {
+    state.traceWindow = null;
+    state.traceZoom = null;
+    var nodes = document.querySelectorAll("#traceBody .trace-hidden");
+    for (var i = 0; i < nodes.length; i += 1) nodes[i].classList.remove("trace-hidden");
+    var spans = document.querySelectorAll("#traceTimelineTrack .tl-span");
+    for (var j = 0; j < spans.length; j += 1) spans[j].classList.remove("is-dim");
+    var tools = byId("traceWindowTools");
+    if (tools) tools.hidden = true;
+    var win = byId("traceWindow");
+    if (win) {
+      win.hidden = true;
+      win.style.width = "0";
+    }
+    if (state.trace) renderTraceTimeline(state.trace);
+  }
+
+  function filterTraceBody() {
+    var window_ = state.traceWindow;
+    var nodes = document.querySelectorAll("#traceBody [data-t0]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      var t0 = Number(node.getAttribute("data-t0"));
+      var t1 = Number(node.getAttribute("data-t1"));
+      if (!isFinite(t1)) t1 = t0;
+      if (!isFinite(t0)) t0 = 0;
+      var visible = window_ === null || (t1 >= window_.t0 && t0 <= window_.t1);
+      node.classList.toggle("trace-hidden", !visible);
+    }
+    var spans = document.querySelectorAll("#traceTimelineTrack .tl-span");
+    for (var j = 0; j < spans.length; j += 1) {
+      var span = spans[j];
+      var s0 = Number(span.getAttribute("data-start")) || 0;
+      var s1 = Number(span.getAttribute("data-end")) || s0;
+      var inRange = window_ === null || (s1 >= window_.t0 && s0 <= window_.t1);
+      span.classList.toggle("is-dim", !inRange);
+    }
+  }
+
+  // Which element in the list owns an event: the smallest range that contains
+  // the middle of the span, so a tool lands on its call and not on the run card
+  // that wraps it. Ranges missing an end are points (user messages, compactions).
+  function traceElementForSpan(spanStart, spanEnd) {
+    var body = byId("traceBody");
+    if (!body) return null;
+    var mid = spanEnd > spanStart ? (spanStart + spanEnd) / 2 : spanStart;
+    var nodes = body.querySelectorAll("[data-t0]");
+    var best = null;
+    var bestWidth = Infinity;
+    for (var i = 0; i < nodes.length; i += 1) {
+      var t0 = Number(nodes[i].getAttribute("data-t0"));
+      if (!isFinite(t0)) continue;
+      var rawEnd = nodes[i].getAttribute("data-t1");
+      var t1 = rawEnd === null ? t0 : Number(rawEnd);
+      if (!isFinite(t1)) t1 = t0;
+      if (t0 <= mid && mid <= Math.max(t0, t1)) {
+        var width = Math.abs(Math.max(t0, t1) - t0);
+        if (width <= bestWidth) {
+          best = nodes[i];
+          bestWidth = width;
+        }
+      }
+    }
+    return best;
+  }
+
+  function focusTraceSpan(span) {
+    if (!span) return;
+    var spanStart = Number(span.getAttribute("data-start"));
+    if (!isFinite(spanStart)) return;
+    var spanEnd = Number(span.getAttribute("data-end"));
+    if (!isFinite(spanEnd)) spanEnd = spanStart;
+    var target = traceElementForSpan(spanStart, spanEnd);
+    if (!target) return;
+    // Keep whatever zoom the person set: jumping inside it is the point.
+    if (target.classList.contains("trace-hidden")) clearTraceFilter();
+    if (target.scrollIntoView) {
+      try { target.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (error) { target.scrollIntoView(); }
+    }
+    target.classList.remove("trace-jump");
+    void target.offsetWidth;
+    target.classList.add("trace-jump");
+    window.setTimeout(function () { target.classList.remove("trace-jump"); }, 1900);
+  }
+
+  function bindTraceTimeline() {
+    var track = byId("traceTimelineTrack");
+    if (!track || track.dataset.bound === "1") return;
+    track.dataset.bound = "1";
+    var dragging = false;
+    var startRatio = 0;
+    var lastRatio = 0;
+    var moved = false;
+    var downSpan = null;
+
+    function onDown(event) {
+      if (!state.traceRange) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      dragging = true;
+      moved = false;
+      downSpan = event.target && event.target.closest ? event.target.closest(".tl-span") : null;
+      startRatio = traceRatio(event);
+      lastRatio = startRatio;
+      moveTraceWindow(startRatio, startRatio);
+      if (track.setPointerCapture && event.pointerId !== undefined) {
+        try { track.setPointerCapture(event.pointerId); } catch (error) { /* capture is best-effort */ }
+      }
+      event.preventDefault();
+    }
+
+    function onMove(event) {
+      if (!dragging) return;
+      lastRatio = traceRatio(event);
+      if (Math.abs(lastRatio - startRatio) > 0.004) moved = true;
+      moveTraceWindow(startRatio, lastRatio);
+    }
+
+    function onUp(event) {
+      if (!dragging) return;
+      dragging = false;
+      lastRatio = traceRatio(event);
+      var lo = Math.min(startRatio, lastRatio);
+      var hi = Math.max(startRatio, lastRatio);
+      if (moved && hi - lo > 0.004) {
+        var range = state.traceRange;
+        applyTraceWindow(range.t0 + lo * (range.t1 - range.t0), range.t0 + hi * (range.t1 - range.t0));
+        return;
+      }
+      // A click, not a drag: jump to the block that event belongs to, or clear
+      // on empty space. Filtering stays a drag-only gesture so a click never
+      // leaves the list half-hidden behind the person's cursor.
+      if (downSpan) {
+        hideTraceWindowOverlay();
+        focusTraceSpan(downSpan);
+        return;
+      }
+      clearTraceFilter();
+      var win = byId("traceWindow");
+      if (win) {
+        win.hidden = true;
+        win.style.width = "0";
+      }
+    }
+
+    track.addEventListener("pointerdown", onDown);
+    track.addEventListener("pointermove", onMove);
+    track.addEventListener("pointerup", onUp);
+    track.addEventListener("pointercancel", function () {
+      dragging = false;
+      hideTraceWindow();
+    });
+    track.addEventListener("dblclick", function () {
+      hideTraceWindow();
+    });
   }
 
   function openTrace(streamId) {
@@ -2822,6 +3215,9 @@ pre.code {
     return api(url).then(function (data) {
       state.traceStreamId = id;
       state.trace = data || null;
+      state.traceWindow = null;
+      state.traceZoom = null;
+      state.traceBaseRange = null;
       var input = byId("traceStream");
       if (input && document.activeElement !== input) input.value = id;
       renderTrace();
@@ -2912,6 +3308,8 @@ pre.code {
     var requests = Array.isArray(data.requests) ? data.requests : [];
     if (requests.length === 0 && (!data.background || data.background.length === 0)) {
       body.innerHTML = '<div class="card card-pad"><div class="empty">这个会话还没有任何运行记录。</div></div>';
+      var emptyAxis = byId("traceTimelineCard");
+      if (emptyAxis) emptyAxis.hidden = true;
       return;
     }
     for (var i = 0; i < requests.length; i += 1) blocks.push(renderTraceRequest(requests[i]));
@@ -2920,11 +3318,18 @@ pre.code {
     }
     if (Array.isArray(data.compactions) && data.compactions.length > 0) blocks.push(renderTraceCompactions(data.compactions));
     body.innerHTML = blocks.join("");
+    renderTraceTimeline(data);
   }
 
   function renderTraceRequest(request) {
     var runs = Array.isArray(request.runs) ? request.runs : [];
-    var html = ['<div class="card card-pad">'];
+    var requestStart = Number(request.at) || 0;
+    var requestEnd = requestStart;
+    for (var r = 0; r < runs.length; r += 1) {
+      var runStart = Number(runs[r].startedAt) || 0;
+      requestEnd = Math.max(requestEnd, runStart + (Number(runs[r].durationMs) || 0));
+    }
+    var html = ['<div class="card card-pad trace-user-card" data-t0="' + requestStart + '" data-t1="' + requestEnd + '">'];
     html.push('<div class="card-head"><div>');
     html.push('<div class="card-title">' + escapeHtml(request.text || "（空消息）") + "</div>");
     var meta = [formatTime(request.at), "#" + request.seq, runs.length + " 次运行"];
@@ -2950,7 +3355,7 @@ pre.code {
     var rows = [];
     for (var i = 0; i < list.length; i += 1) {
       var item = list[i];
-      rows.push('<div class="hint">' + escapeHtml(formatTime(item.at)) + " 压缩：丢掉 " + item.droppedMessages +
+      rows.push('<div class="hint" data-t0="' + (Number(item.at) || 0) + '">' + escapeHtml(formatTime(item.at)) + " 压缩：丢掉 " + item.droppedMessages +
         " 条，保留 " + item.keptMessages + " 条，估算 " + item.beforeTokens + " → " + item.afterTokens + " tokens</div>");
     }
     return '<div class="card card-pad"><div class="card-head"><div><div class="card-title">上下文压缩</div>' +
@@ -2967,6 +3372,10 @@ pre.code {
       '<span class="mono small">' + escapeHtml(run.runId || "") + "</span>" +
       '<span class="hint">' + escapeHtml(meta.join(" · ")) + "</span></div>");
     if (run.error) html.push('<div class="banner danger"><span aria-hidden="true">⚠️</span><span>' + escapeHtml(run.error) + "</span></div>");
+    if (typeof run.systemPrompt === "string" && run.systemPrompt !== "") {
+      html.push('<details class="trace-prompt"><summary>提示词 · 系统 ' + String(run.systemPrompt.length) + " 字</summary>" +
+        '<pre class="mono small pre-block">' + escapeHtml(run.systemPrompt) + "</pre></details>");
+    }
     var turns = Array.isArray(run.turns) ? run.turns : [];
     for (var i = 0; i < turns.length; i += 1) html.push(renderTraceTurn(turns[i], i + 1));
     html.push("</div>");
@@ -2974,12 +3383,18 @@ pre.code {
   }
 
   function renderTraceTurn(turn, index) {
-    var html = ['<div class="trace-turn">'];
+    var turnStart = Number(turn.startedAt) || 0;
+    var turnEnd = turnStart + (Number(turn.durationMs) || 0);
+    var html = ['<div class="trace-turn" data-t0="' + turnStart + '" data-t1="' + turnEnd + '">'];
     var meta = ["第 " + index + " 轮", formatTime(turn.startedAt)];
     if (turn.durationMs !== undefined) meta.push(formatDuration(turn.durationMs));
     if (turn.usage) meta.push("in " + turn.usage.input + " / out " + turn.usage.output);
     if (turn.retries) meta.push("重试 " + turn.retries + " 次");
     html.push('<div class="trace-turn-head">' + escapeHtml(meta.join(" · ")) + "</div>");
+    if (turn.thinking) {
+      html.push('<details class="trace-think"><summary>思考 · ' + String(turn.thinking.length) + " 字</summary>" +
+        '<div class="trace-think-body">' + escapeHtml(turn.thinking) + "</div></details>");
+    }
     if (turn.text) html.push('<div class="trace-text">' + escapeHtml(turn.text) + "</div>");
     if (turn.failed && turn.errorMessage) html.push('<div class="hint danger">' + escapeHtml(turn.errorMessage) + "</div>");
     var tools = Array.isArray(turn.tools) ? turn.tools : [];
@@ -2996,7 +3411,9 @@ pre.code {
     var tone = tool.status === "failed" ? "danger" : tool.status === "running" ? "warn" : "ok";
     var label = tool.status === "failed" ? "失败" : tool.status === "running" ? "运行中" : "完成";
     var head = tool.title || tool.name;
-    var html = ['<details class="trace-tool">'];
+    var toolStart = Number(tool.startedAt) || 0;
+    var toolEnd = toolStart + (Number(tool.durationMs) || 0);
+    var html = ['<details class="trace-tool' + (tool.status === "failed" ? " is-failed" : "") + '" data-t0="' + toolStart + '" data-t1="' + toolEnd + '">'];
     html.push("<summary>" +
       '<span class="badge ' + tone + '">' + label + "</span> " +
       '<span class="mono small">' + escapeHtml(head || "") + "</span>" +
@@ -4825,6 +5242,12 @@ pre.code {
     if (traceReveal) traceReveal.addEventListener("change", function () {
       state.traceReveal = traceReveal.checked === true;
       if (state.traceStreamId) void openTrace(state.traceStreamId);
+    });
+
+    bindTraceTimeline();
+    var traceWindowClear = byId("traceWindowClear");
+    if (traceWindowClear) traceWindowClear.addEventListener("click", function () {
+      hideTraceWindow();
     });
 
     var scheduleReloadBtn = byId("scheduleReloadBtn");

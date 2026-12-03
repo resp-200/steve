@@ -48,6 +48,19 @@ function completionEvents(text) {
 	];
 }
 
+// A completion that reasons first: openai-compatible endpoints put that in
+// `reasoning_content`, which pi turns into thinking_delta events.
+function completionThinkingEvents(thinking, text) {
+	return [
+		chunk({ role: "assistant", content: "" }),
+		...thinking.split(/(\s+)/).filter(Boolean).map((piece) => chunk({ reasoning_content: piece })),
+		...text.split(/(\s+)/).filter(Boolean).map((piece) => chunk({ content: piece })),
+		chunk({}, "stop"),
+		`data: ${JSON.stringify({ id: "chatcmpl-mock", object: "chat.completion.chunk", choices: [], usage: usage() })}\n\n`,
+		"data: [DONE]\n\n",
+	];
+}
+
 function completionToolCallEvents(name, input) {
 	const args = JSON.stringify(input);
 	return [
@@ -127,6 +140,24 @@ function anthropicEvents(blocks, stopReason, usage) {
 const anthropicText = (text) =>
 	anthropicEvents(
 		[{ start: { type: "text", text: "" }, deltas: text.split(/(\s+)/).filter(Boolean).map((piece) => ({ type: "text_delta", text: piece })) }],
+		"end_turn",
+		{ input_tokens: 11, output_tokens: 7 },
+	);
+
+// A reply that thinks first: the trace page keeps thinking_delta in its own
+// buffer, so this is how a test proves the axis carries it.
+const anthropicThinking = (thinking, text) =>
+	anthropicEvents(
+		[
+			{
+				start: { type: "thinking", thinking: "" },
+				deltas: thinking.split(/(\s+)/).filter(Boolean).map((piece) => ({ type: "thinking_delta", thinking: piece })),
+			},
+			{
+				start: { type: "text", text: "" },
+				deltas: text.split(/(\s+)/).filter(Boolean).map((piece) => ({ type: "text_delta", text: piece })),
+			},
+		],
 		"end_turn",
 		{ input_tokens: 11, output_tokens: 7 },
 	);
@@ -431,17 +462,21 @@ createServer((req, res) => {
 		if (pathname.endsWith("/messages")) {
 			events = sawToolResult
 				? anthropicText(answer)
-				: planned
-					? anthropicToolCall(planned.name, planned.input)
-					: anthropicText(reply);
+				: asked.includes("think-aloud")
+					? anthropicThinking("先想一下这句话该怎么回答。" + " 用一句话说清楚就行。", reply)
+					: planned
+						? anthropicToolCall(planned.name, planned.input)
+						: anthropicText(reply);
 		} else if (responsesApi) {
 			events = responseEvents(sawToolResult ? answer : reply);
 		} else {
 			events = sawToolResult
 				? completionEvents(answer)
-				: planned
-					? completionToolCallEvents(planned.name, planned.input)
-					: completionEvents(reply);
+				: asked.includes("think-aloud")
+					? completionThinkingEvents("先想一下这句话该怎么回答。" + " 用一句话说清楚就行。", reply)
+					: planned
+						? completionToolCallEvents(planned.name, planned.input)
+						: completionEvents(reply);
 		}
 
 		const pluginHeader = req.headers["x-steve-plugin"];
