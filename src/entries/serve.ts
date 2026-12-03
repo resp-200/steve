@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { compactionEventFor } from "../features/context/compaction.js";
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
@@ -46,12 +46,14 @@ import { DEFAULT_POLICIES, project, type Audience, type ProjectionHooks } from "
 import { snapshotEnvironment } from "../features/environment.js";
 import {
 	REMINDERS_FILE,
+	appendReminderRun,
 	describeReminder,
 	describeReminders,
 	noteReminderOutcome,
 	parseReminderInput,
 	readReminders,
 	reminderCounts,
+	reminderRunsOf,
 	readReminderSentence,
 	reminderTrigger,
 	removeReminder,
@@ -530,6 +532,33 @@ async function main(): Promise<void> {
 	 */
 	const knownChats = new Map<string, { id: string; at: number }>();
 	const knownWechat = new Map<string, { userId: string; contextToken: string; at: number }>();
+	// WeChat can only be sent a message with the context token of a real inbound
+	// message. Keep the last one per chat on disk so a reminder that fires after
+	// a restart still has somewhere to go.
+	const WECHAT_CONTEXT_FILE = join(steveHomeDir(), "wechat-context.json");
+	try {
+		const saved = JSON.parse(readFileSync(WECHAT_CONTEXT_FILE, "utf8")) as Record<
+			string,
+			{ contextToken?: unknown; at?: unknown }
+		>;
+		for (const [userId, entry] of Object.entries(saved)) {
+			if (typeof entry?.contextToken !== "string" || entry.contextToken === "") continue;
+			knownWechat.set(userId, { userId, contextToken: entry.contextToken, at: Number(entry.at) || 0 });
+		}
+	} catch {
+		// No saved token yet, or it is unreadable: delivery falls back to the one
+		// stored on the reminder itself.
+	}
+	const rememberWechatToken = (userId: string, contextToken: string): void => {
+		knownWechat.set(userId, { userId, contextToken, at: Date.now() });
+		try {
+			const saved: Record<string, { contextToken: string; at: number }> = {};
+			for (const [id, entry] of knownWechat) saved[id] = { contextToken: entry.contextToken, at: entry.at };
+			writeFileSync(WECHAT_CONTEXT_FILE, JSON.stringify(saved), { mode: 0o600 });
+		} catch {
+			// Best effort: a lost file only means delivery falls back to old tokens.
+		}
+	};
 	const approvalRoutes = new ApprovalRoutes();
 	/**
 	 * Denies every request still waiting. Called on shutdown so a run that was
@@ -845,6 +874,9 @@ async function main(): Promise<void> {
 		},
 		logger: log,
 		concurrency: "serial",
+		// One run at a time per chat, but a scheduled task does not have to wait for
+		// somebody else's long run to finish before it can start.
+		maxConcurrent: Math.max(1, Number.parseInt(process.env.STEVE_RUN_CONCURRENCY ?? "2", 10) || 2),
 		approvals: async (context, request) => {
 			const gate = createApprovalGate({ log: log2, streamId: context.streamId, runId: context.runId, logger: log });
 			try {
@@ -1427,8 +1459,13 @@ async function main(): Promise<void> {
 		},
 		wechat: async (delivery, text) => {
 			if (wechatClient === undefined) throw new Error("wechat is not on");
-			if (delivery.contextToken === undefined) throw new Error("no context token for that conversation (it has expired; message the bot once)");
-			await wechatClient.sendText({ to: delivery.key, contextToken: delivery.contextToken, text });
+			// The token saved when the reminder was created goes stale; the one from
+			// the latest inbound message is the one WeChat still accepts.
+			const contextToken = knownWechat.get(delivery.key)?.contextToken ?? delivery.contextToken;
+			if (contextToken === undefined) {
+				throw new Error("no context token for that chat yet (message the bot once to refresh it)");
+			}
+			await wechatClient.sendText({ to: delivery.key, contextToken, text });
 		},
 	};
 
@@ -1448,7 +1485,7 @@ async function main(): Promise<void> {
 		}
 		// ClawBot can only be replied to with the context token of a message that
 		// arrived, so remembering it is what makes an unprompted message possible.
-		knownWechat.set(event.userId, { userId: event.userId, contextToken: event.contextToken, at: Date.now() });
+		rememberWechatToken(event.userId, event.contextToken);
 		const sessionReply = await handleChatSessionCommand("wechat", event.userId, event.text);
 		if (sessionReply !== undefined) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: sessionReply });
@@ -1613,7 +1650,10 @@ async function main(): Promise<void> {
 	// that was started normally had no scheduler at all. Reminders need it
 	// always, so it is always created; the plugin triggers are still gated by the
 	// flag because they can come from anywhere the workspace names.
-	const claims = new Set<number>();
+	// Keyed by stream, not by sequence alone: every stream numbers its events
+	// from 1, so a bare sequence would let one reminder's fired message claim the
+	// same position in a different reminder's stream and swallow its run.
+	const claims = new Set<string>();
 	const triggerUnsubscribes: (() => void)[] = [];
 	const subscribedTargets = new Set<string>();
 	// A reminder fires through whichever engine is here, so `--no-watch` no longer
@@ -1655,24 +1695,95 @@ async function main(): Promise<void> {
 	 * Starts the run a fired trigger asked for, and delivers its answer back where
 	 * the trigger came from. `delivery` is only set for reminders.
 	 */
-	const startWatchRun = async (registration: TriggerRegistration, event: StreamEvent): Promise<void> => {
+	/**
+	 * What a finished run touched, read from its events: the tools it used and
+	 * the files it said it wrote. The model's own closing text is the summary —
+	 * asking it again in a second turn would cost more than it tells anyone.
+	 */
+	const describeFinishedRun = (events: readonly StreamEvent[]): { tools: string[]; files: string[]; failedTools: number } => {
+		const tools: string[] = [];
+		const files: string[] = [];
+		const failedIds = new Set<string>();
+		// Any tool the runner marked as an error means the task did not do what it
+		// was approved to do — a blocked write lands here, not in "completed".
+		for (const event of events) if (event.type === "tool_end" && event.isError === true) failedIds.add(String(event.id ?? ""));
+		for (const event of events) {
+			if (event.type !== "tool_start") continue;
+			const name = String(event.name ?? "");
+			if (name !== "" && !tools.includes(name)) tools.push(name);
+			// "write" is the built-in name; write_file/edit_file are what MCP and the
+			// coding preset expose for the same act.
+			if (!/^(write|edit|write_file|edit_file|apply_patch)$/.test(name)) continue;
+			const args = event.args as { path?: unknown; file_path?: unknown } | undefined;
+			const path = typeof args?.path === "string" ? args.path : typeof args?.file_path === "string" ? args.file_path : "";
+			if (path !== "" && !files.includes(path)) files.push(path);
+		}
+		return { tools, files, failedTools: failedIds.size };
+	};
+
+	const startWatchRun = async (
+		registration: TriggerRegistration,
+		event: StreamEvent,
+		options: { append?: boolean } = {},
+	): Promise<void> => {
 		const streamId = event.streamId;
 		const reminder = reminderByName.get(registration.name);
 		const text = event.type === "user.message" ? event.text : "";
-		const submitted = await worker.submit(streamId, { text, append: false }, registration.mode);
-		if (reminder === undefined) return;
+		// A reminder's plan was approved when it was created, and it is a closed
+		// whitelist: an empty plan still means "no tools", never "ask someone".
+		// Plugin and webhook triggers have no plan, so they keep the host's normal
+		// approval path.
+		// Scheduled tasks run headless: every tool is allowed, and what the run did
+		// is captured in its record and trace instead of being approved in advance.
+		const submitted = await worker.submit(
+			streamId,
+			{ text, append: options.append === true, ...(reminder !== undefined ? { approvedTools: "*" as const } : {}) },
+			registration.mode,
+		);
 		if (!submitted.accepted) {
 			const detail = `could not start the run: ${submitted.reason ?? "busy"}`;
+			if (reminder === undefined) {
+				log(`[watch ${registration.name}] ${detail}`);
+				return;
+			}
 			log(`[reminder ${reminder.name}] ${detail}`);
 			await noteReminderOutcome(reminder.name, { error: detail });
+			await appendReminderRun({ name: reminder.name, at: Date.now(), status: "failed", summary: "", files: [], tools: [], error: detail, streamId, from: event.seq });
 			return;
 		}
 		const terminal = await worker.wait(submitted.runId);
+		// Plugin triggers end here: their own delivery is already wired elsewhere.
+		if (reminder === undefined) return;
 		const events = await log2.read(streamId, event.seq + 1);
 		const body = composeFeishuReply(events, terminal);
-		const outcome = await deliverReminder(reminder, body, reminderDeliverers);
-		log(`[reminder ${reminder.name}] ${terminal.status} · ${outcome.delivered ? "delivered" : "NOT delivered"} (${outcome.detail})`);
-		await noteReminderOutcome(reminder.name, outcome.delivered ? { firedAt: Date.now() } : { firedAt: Date.now(), error: outcome.detail });
+		const { tools, files, failedTools } = describeFinishedRun(events);
+		const surface = reminder.deliverTo.channel === "feishu" || reminder.deliverTo.channel === "wechat";
+		// Silent tasks (console/local) keep their answer on the stream; only the
+		// record below reaches a person.
+		const outcome = surface
+			? await deliverReminder(reminder, body, reminderDeliverers)
+			: { delivered: true, channel: reminder.deliverTo.channel, detail: `kept on stream ${reminder.deliverTo.key}` };
+		const failed = terminal.status !== "settled" || failedTools > 0;
+		const status: "delivered" | "kept" | "failed" = failed ? "failed" : surface ? (outcome.delivered ? "delivered" : "failed") : "kept";
+		const summary = body.trim().slice(0, 2_000);
+		log(`[reminder ${reminder.name}] ${terminal.status} · ${status} (${outcome.detail}) · ${files.length} file(s)`);
+		await appendReminderRun({
+			name: reminder.name,
+			at: Date.now(),
+			status,
+			summary,
+			files,
+			tools,
+			detail: outcome.detail,
+			streamId,
+			runId: submitted.runId,
+			from: event.seq,
+			...(failed && terminal.status === "failed" ? { error: terminal.error } : {}),
+		});
+		await noteReminderOutcome(
+			reminder.name,
+			status === "failed" ? { firedAt: Date.now(), error: failed ? terminal.status : outcome.detail } : { firedAt: Date.now() },
+		);
 	};
 
 	/**
@@ -1683,18 +1794,21 @@ async function main(): Promise<void> {
 	 * the stream exists as soon as the run starts, and the engine registers the
 	 * trigger a moment later.
 	 */
-	const subscribeTarget = (registration: TriggerRegistration): void => {
+	const subscribeTarget = async (registration: TriggerRegistration): Promise<void> => {
 		if (typeof registration.targetStream !== "string") return;
 		const streamId = registration.targetStream;
 		if (subscribedTargets.has(streamId)) return;
 		subscribedTargets.add(streamId);
-		void log2.read(streamId).then((events) => {
+		{
+			const events = await log2.read(streamId);
 			const from = (events.at(-1)?.seq ?? 0) + 1;
 			const unsubscribe = log2.subscribe(streamId, from, (event) => {
 				if (event.type !== "user.message") return;
+				if ((event as { manual?: boolean }).manual === true) return;
 				if (!String(event.text).startsWith("[watch:")) return;
-				if (claims.has(event.seq)) return;
-				claims.add(event.seq);
+				const claim = streamId + ":" + event.seq;
+				if (claims.has(claim)) return;
+				claims.add(claim);
 				const name = /^\[watch:([^\]]+)\]/.exec(String(event.text))?.[1] ?? "";
 				const reminder = reminderByName.get(name);
 				const owner: TriggerRegistration | undefined =
@@ -1708,7 +1822,7 @@ async function main(): Promise<void> {
 				});
 			});
 			triggerUnsubscribes.push(unsubscribe);
-		});
+		}
 	};
 
 	/** Arms every registered trigger; called once and again after a reminder save. */
@@ -1724,7 +1838,7 @@ async function main(): Promise<void> {
 				continue;
 			}
 			armed.add(registration.name);
-			subscribeTarget(registration);
+			void subscribeTarget(registration);
 		}
 	};
 
@@ -2028,26 +2142,71 @@ async function main(): Promise<void> {
 				// so a reminder typed here fires on the next minute, not the next boot.
 				remindersState: async () => {
 					const snapshot = await readReminders();
-					return {
-						file: snapshot.file,
-						problems: snapshot.problems,
-						counts: reminderCounts(snapshot.reminders),
-						reminders: snapshot.reminders.map((reminder) => ({
+					const reminders = await Promise.all(
+						snapshot.reminders.map(async (reminder) => ({
 							name: reminder.name,
 							kind: reminder.kind,
 							cron: reminder.cron,
 							timezone: reminder.timezone,
 							prompt: reminder.prompt,
 							...(reminder.at !== undefined ? { at: reminder.at } : {}),
-							targetStream: reminder.targetStream,
+							targetStream: reminder.targetStream ?? `reminder-${reminder.name}`,
+							plan: reminder.plan ?? [],
 							channel: reminder.deliverTo.channel,
 							key: reminder.deliverTo.key,
+							deliver:
+								(reminder.deliverTo.channel === "feishu" || reminder.deliverTo.channel === "wechat"
+									? "surface"
+									: "none") as "surface" | "none",
 							...(reminder.lastFiredAt !== undefined ? { lastFiredAt: reminder.lastFiredAt } : {}),
 							...(reminder.lastError !== undefined ? { lastError: reminder.lastError } : {}),
 							nextAt: nextReminderAt(reminder),
 							description: describeReminder(reminder),
+							// The record is the whole point of a silent task: without it the
+							// page can only say "it fired", not "it did this".
+							runs: await reminderRunsOf(reminder.name, 20),
 						})),
+					);
+					return {
+						file: snapshot.file,
+						problems: snapshot.problems,
+						counts: reminderCounts(snapshot.reminders),
+						reminders,
 					};
+				},
+				runReminder: async (name: string) => {
+					const reminder = reminderByName.get(name);
+					if (reminder === undefined) return { ok: false as const, error: `unknown schedule "${name}"` };
+					const registration = reminderTrigger(reminder);
+					const streamId = reminder.targetStream ?? `reminder-${reminder.name}`;
+					// The run needs the prompt in its transcript, but this message must not
+					// be mistaken for an engine fire: the subscription only starts runs for
+					// "[watch:...]", so a manual trigger writes "[manual:...]" and starts
+					// the run here, exactly once, with the plan approved.
+					const appended = await log2.append(streamId, [
+						{
+							type: "user.message",
+							text: reminder.prompt,
+							ts: Date.now(),
+							// Marks a console "run now": the subscription starts runs for
+							// "[watch:...]" only, so this message must not look like one.
+							manual: true,
+						} as unknown as StreamEvent,
+					]);
+					const event = appended.events[0];
+					if (event === undefined) return { ok: false as const, error: "could not write the trigger message" };
+					void startWatchRun(registration, event).catch((error: unknown) => {
+						log(`[reminder ${reminder.name}] manual run failed: ${error instanceof Error ? error.message : String(error)}`);
+					});
+					// The run starts asynchronously; the console wants to show its id.
+					const deadline = Date.now() + 5_000;
+					let runId: string | undefined;
+					while (runId === undefined && Date.now() < deadline) {
+						const started = (await log2.read(streamId, event.seq + 1)).find((entry) => entry.type === "run.started");
+						runId = typeof started?.runId === "string" ? started.runId : undefined;
+						if (runId === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
+					}
+					return { ok: true as const, streamId, ...(runId !== undefined ? { runId } : {}) };
 				},
 				saveReminder: async (operation) => {
 					if (operation.action === "delete") {
@@ -2057,22 +2216,24 @@ async function main(): Promise<void> {
 						await reloadReminders("console delete");
 						return { ok: true as const };
 					}
+					const existing = (await readReminders()).reminders.find((reminder) => reminder.name === operation.name);
+					// The console is one form for every reminder: a new one keeps its
+					// answer on the stream unless the person points it at a chat, and
+					// editing keeps whatever the old one did.
+					const requestedDelivery = operation.deliverTo ?? existing?.deliverTo ?? { channel: "console", key: `reminder-${operation.name}` };
+					const liveToken = requestedDelivery.channel === "wechat" ? knownWechat.get(requestedDelivery.key)?.contextToken : undefined;
 					const built = parseReminderInput({
 						name: operation.name,
 						prompt: operation.prompt ?? "",
 						cron: operation.cron ?? "",
 						...(operation.timezone !== undefined ? { timezone: operation.timezone } : {}),
-						// The console shows one form for every reminder, so a new one starts
-						// on the console tab and can be pointed at a chat later.
-						deliverTo: { channel: "console", key: `reminder-${operation.name}` },
+						deliverTo: liveToken !== undefined ? { ...requestedDelivery, contextToken: liveToken } : requestedDelivery,
+						...(operation.plan !== undefined ? { plan: operation.plan } : existing?.plan !== undefined ? { plan: existing.plan } : {}),
 					});
 					if (built.reminder === undefined) return { ok: false as const, error: built.problem ?? "这条提醒不成立" };
-					// Keep the delivery of an existing reminder: editing the text of a
-					// reminder set from Feishu must not silently move it to the console.
-					const existing = (await readReminders()).reminders.find((reminder) => reminder.name === operation.name);
 					await addReminder({
 						...built.reminder,
-						...(existing !== undefined ? { deliverTo: existing.deliverTo, targetStream: existing.targetStream, createdAt: existing.createdAt } : {}),
+						...(existing !== undefined ? { createdAt: existing.createdAt } : {}),
 					});
 					remindersStamp = remindersStampOf();
 					await reloadReminders("console save");

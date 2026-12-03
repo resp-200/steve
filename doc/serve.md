@@ -5,7 +5,7 @@
 - 事件日志（`~/.steve/streams/`，JSONL，真相）；
 - 运行执行器（worker：一次输入 -> 一次性 Agent -> run 生命周期事件）；
 - 触发器（`~/.steve/watch.json`：事件谓词 / 文件 / 定时 / webhook）；
-- 定时提醒（`~/.steve/reminders.json`：到点跑一轮，并把结果推回建提醒的那个渠道，热加载，见 [docs/reminders.md](../docs/reminders.md)）；
+- 定时提醒（`~/.steve/reminders.json`：到点跑一轮，按任务配置推回聊天或静默留执行记录，热加载，见 [docs/reminders.md](../docs/reminders.md)）；
 - HTTP + SSE 接口（给任意前端用，不要求编辑器或 ACP 客户端）。
 
 前端拿到的是同一套事件词表（`features/events.ts`），只是**按受众投影**过：

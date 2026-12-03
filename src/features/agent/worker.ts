@@ -64,6 +64,12 @@ export interface RunInput {
 	 * the answer they are waiting for, not in a second answer that starts over.
 	 */
 	onBusy?: "steer" | "new";
+	/**
+	 * Tools a background run may use without another approval. `"*"` means every
+	 * tool: a scheduled task runs headless, so there is nobody to ask. A list is a
+	 * closed whitelist; anything not named is refused outright.
+	 */
+	approvedTools?: readonly string[] | "*";
 }
 
 export interface SubmitResult {
@@ -130,6 +136,8 @@ export interface RunAgentContext {
 	config: AppConfig;
 	/** Set by the host when the run answers a message on that channel; picks the scene prompt. */
 	scene?: "feishu" | "wechat";
+	/** Tools this run may use without another approval; `"*"` allows every tool. */
+	approvedTools?: readonly string[] | "*";
 	/**
 	 * The transcript at the moment a compaction happened, read back by the
 	 * worker so `onCompaction` can log the summary the model actually saw.
@@ -373,6 +381,15 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			...(base ?? {}),
 			async beforeToolCall(call, signal) {
 				const toolName = call.toolCall.name;
+				// A scheduled task runs headless; the host marked it unrestricted.
+				if (context.approvedTools === "*") return undefined;
+				// Approved when the task was created: no second approval mid-run.
+				if (context.approvedTools?.includes(toolName) === true) return undefined;
+				// A task with a plan is a closed whitelist: anything else is refused
+				// outright instead of parking on a person who is not watching.
+				if (context.approvedTools !== undefined) {
+					return { block: true, reason: `"${toolName}" 不在这次定时任务的计划里（创建时批准的工具有：${context.approvedTools.join("、") || "无"}）` };
+				}
 				if (!needsApproval.has(toolName)) {
 					return base?.beforeToolCall !== undefined ? base.beforeToolCall(call, signal) : undefined;
 				}
@@ -519,6 +536,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 				tools,
 				config: runConfig,
 				...(input.scene !== undefined ? { scene: input.scene } : {}),
+				...(input.approvedTools !== undefined ? { approvedTools: input.approvedTools } : {}),
 				cancel: (reason) => {
 					run.cancelRequested = true;
 					logger(`run ${runId} cancelled: ${reason ?? "requested"}`);

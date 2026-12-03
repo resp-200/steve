@@ -181,12 +181,44 @@ export interface AdminDeps {
 	 */
 	remindersState?: () => Promise<{
 		file: string;
-		reminders: { name: string; kind: "once" | "cron"; cron: string; timezone: string; prompt: string; at?: number; targetStream: string; channel: string; key: string; lastFiredAt?: number; lastError?: string; nextAt?: number; description: string }[];
+		reminders: {
+			name: string;
+			kind: "once" | "cron";
+			cron: string;
+			timezone: string;
+			prompt: string;
+			at?: number;
+			targetStream: string;
+			/** Tools approved when the task was created; a run may use them without asking again. */
+			plan: string[];
+			channel: string;
+			key: string;
+			/** `surface`: send the answer to a chat. `none`: keep it on the stream. */
+			deliver: "surface" | "none";
+			lastFiredAt?: number;
+			lastError?: string;
+			nextAt?: number;
+			description: string;
+			runs: { at: number; status: "delivered" | "kept" | "failed"; summary: string; files: string[]; tools: string[]; detail?: string; error?: string }[];
+		}[];
 		problems: string[];
 		counts: { total: number; upcoming: number; past: number };
 	}>;
+	/**
+	 * Runs one task now, through the same path a fired trigger takes, so the
+	 * plan applies and the run gets a record like any other.
+	 */
+	runReminder?: (name: string) => Promise<{ ok: true; runId?: string; streamId: string } | { ok: false; error: string }>;
 	/** Saves or deletes one reminder and re-arms the engine; live, not on restart. */
-	saveReminder?: (operation: { action: "save" | "delete"; name: string; prompt?: string; cron?: string; timezone?: string }) => Promise<{ ok: true } | { ok: false; error: string }>;
+	saveReminder?: (operation: {
+		action: "save" | "delete";
+		name: string;
+		prompt?: string;
+		cron?: string;
+		timezone?: string;
+		plan?: string[];
+		deliverTo?: { channel: "feishu" | "wechat" | "console" | "local"; key: string };
+	}) => Promise<{ ok: true } | { ok: false; error: string }>;
 	/**
 	 * Skills on disk. The console shows the catalog (the same list the model gets
 	 * in its prompt, plus sizes and file counts) and writes into the same folder,
@@ -1303,8 +1335,40 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					fail(exchange, 400, "prompt is required");
 					return;
 				}
+				// Scheduled tasks run with every tool allowed; the plan is a note of what
+				// the task is expected to use, so its record and trace can be read back.
+				const plan = Array.isArray(body.plan)
+					? body.plan.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").map((entry) => entry.trim())
+					: [];
+				if (body.confirm === false) {
+					fail(exchange, 400, "定时任务会直接执行，不需要逐次确认；要取消请删除任务");
+					return;
+				}
+				const deliverRaw = asObject(body.deliverTo);
+				let deliverTo: { channel: "feishu" | "wechat" | "console" | "local"; key: string } | undefined;
+				if (deliverRaw !== undefined) {
+					const channel = deliverRaw.channel;
+					const key = asString(deliverRaw.key);
+					if (channel !== "feishu" && channel !== "wechat" && channel !== "console" && channel !== "local") {
+						fail(exchange, 400, "deliverTo.channel must be feishu, wechat, console or local");
+						return;
+					}
+					if (channel !== "console" && channel !== "local" && key === "") {
+						fail(exchange, 400, "deliverTo.key is required when the answer goes to a chat");
+						return;
+					}
+					deliverTo = { channel, key: key === "" ? `reminder-${name}` : key };
+				}
 				if (deps.saveReminder !== undefined) {
-					const saved = await deps.saveReminder({ action: "save", name, prompt, cron, ...(timezone !== "" ? { timezone } : {}) });
+					const saved = await deps.saveReminder({
+						action: "save",
+						name,
+						prompt,
+						cron,
+						...(timezone !== "" ? { timezone } : {}),
+						...(plan.length > 0 ? { plan } : {}),
+						...(deliverTo !== undefined ? { deliverTo } : {}),
+					});
 					if (!saved.ok) {
 						fail(exchange, 400, saved.error);
 						return;
@@ -1392,6 +1456,17 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				const name = asString(body.name);
+				// Run it through the reminder path when the host offers one: that is
+				// where the plan is approved and where the run record is written.
+				if (deps.runReminder !== undefined) {
+					const ran = await deps.runReminder(name);
+					if (!ran.ok) {
+						fail(exchange, ran.error.startsWith("unknown") ? 404 : 400, ran.error);
+						return;
+					}
+					exchange.json(202, { ok: true, ...(ran.runId !== undefined ? { runId: ran.runId } : {}), streamId: ran.streamId });
+					return;
+				}
 				const state = deps.remindersState === undefined ? undefined : await deps.remindersState();
 				const schedule =
 					state === undefined
@@ -1597,9 +1672,36 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 					return;
 				}
 				const reveal = exchange.request.query.get("reveal") === "1" || exchange.request.query.get("reveal") === "true";
-				const fromSeq = Number(exchange.request.query.get("from") ?? "1");
-				const start = Number.isFinite(fromSeq) && fromSeq >= 1 ? Math.floor(fromSeq) : 1;
-				const slice = raw.filter((event) => event.seq >= start);
+				const runId = (exchange.request.query.get("runId") ?? "").trim();
+				let start = 1;
+				let end = Number.POSITIVE_INFINITY;
+				if (runId !== "") {
+					// One run of a reminder, opened from its execution record: slice the
+					// stream from run.started to run.settled so the page shows exactly
+					// that run's tools and operations.
+					// Narrow through a guard: only run events carry runId.
+					const started = raw.find((event) => event.type === "run.started" && event.runId === runId);
+					const finished = raw.find(
+						(event) =>
+							(event.type === "run.settled" || event.type === "run.cancelled") && event.runId === runId,
+					);
+					if (started === undefined) {
+						fail(exchange, 404, `这个流里没有 runId ${runId} 的运行`);
+						return;
+					}
+					// Stop at this run's end, or at the next run's start when the trace of
+					// a run that never settled would otherwise swallow later events.
+					const nextStarted = raw.find(
+						(event) => event.type === "run.started" && event.runId !== runId && event.seq > started.seq,
+					);
+					const runEnd = finished === undefined ? Number.POSITIVE_INFINITY : finished.seq;
+					start = started.seq;
+					end = nextStarted === undefined ? runEnd : Math.min(runEnd, nextStarted.seq - 1);
+				} else {
+					const fromSeq = Number(exchange.request.query.get("from") ?? "1");
+					start = Number.isFinite(fromSeq) && fromSeq >= 1 ? Math.floor(fromSeq) : 1;
+				}
+				const slice = raw.filter((event) => event.seq >= start && event.seq <= end);
 				const trace = buildTrace(slice);
 				// Redaction happens here, not in the builder: the builder reports what
 				// happened, and who is allowed to read it is a decision the front end

@@ -66,11 +66,32 @@
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `schedule_reminder` | `prompt` 必填，`in` / `at` / `cron` 三选一 | 失败一律 `throw`（带中文原因：不足 1 分钟、超过一年、时间已过去……） |
+| `schedule_reminder` | `prompt` 必填，`in` / `at` / `cron` 三选一；可选 `plan`（工具名数组）、`deliver`（`surface` / `none`） | 失败一律 `throw`（带中文原因：不足 1 分钟、超过一年、时间已过去……） |
 | `list_reminders` | — | 列出名称、下次触发、推送到哪 |
 | `cancel_reminder` | `name` | 删掉一条 |
 
 它们都在 `READ_ONLY_TOOLS` 里：提醒只是 `~/.steve/reminders.json` 里的一行，不算写工作区，所以不需要审批。
+
+## 执行时不审批：所有工具都能用
+
+定时任务是无人值守的后台运行，没人能半夜点「允许」，所以到点执行时**不弹审批**：
+
+- `startWatchRun` 给 worker 传 `approvedTools: "*"`（`RunInput.approvedTools` → `RunAgentContext.approvedTools`），
+  后台钩子遇到它就直接放行，不再走 `approvals`。
+- `Reminder.plan` 保留为「这次任务预期用哪些工具」的说明，不再当白名单：留空也能用全部工具。
+- 因审批不再是闸门，任务的边界改为**可核对**：每次运行都写执行记录，并且记录里带 `streamId`/`runId`，
+  可以从「定时任务」页直接打开这次运行的轨迹（`/admin/api/traces?streamId=…&runId=…`）。
+
+## 两种收尾：推回聊天，或者静默留记录
+
+| 模式 | `deliverTo.channel` | 到点之后 |
+| --- | --- | --- |
+| 推送到聊天 | `feishu` / `wechat` | 结果推到 `deliverTo.key`（会话 ID）指定的聊天；**不绑 streamId**，换会话不会投递失败 |
+| 静默执行 | `console` / `local` | 不推送，结果留在自己的流上，同时写一条执行记录 |
+
+每次执行都写进 `~/.steve/reminder-runs.json`（每个任务最多留 20 条）：`status`（`delivered` / `kept` / `failed`）、
+`summary`（这次做了什么）、`tools`（用了哪些工具）、`files`（写过的文件路径）、`detail`（投递结果）、`error`。
+控制台「定时提醒」的「记录」按钮就是读它，所以静默任务也能回答「它昨晚到底干了什么」。
 
 ## 到点之后：跑一次，再把话说回原处
 
@@ -128,14 +149,16 @@ cron 到点
 | `src/features/reminder/delivery.ts` | 投递抽象与三个渠道的送达结果（**从不抛错**，失败写进 `lastError`） |
 | `src/extensions/builtin/reminder-tools.ts` | `schedule_reminder` / `list_reminders` / `cancel_reminder` 与 `/reminders` 命令 |
 | `src/features/trigger/engine.ts` | cron 调度、`waitUntil()` 的分段等待、错过槽位的处理 |
-| `src/entries/serve.ts` | 引擎接线、`startWatchRun()`、文件 watch、`handleReminderRequest()`、渠道记录（`deliverTo`） |
-| `src/entries/admin/routes.ts` / `admin/page.ts` | 四条接口与「定时提醒」页 |
+| `src/entries/serve.ts` | 引擎接线、`startWatchRun()`（`approvedTools: "*"` + 执行记录 + 轨迹指针）、文件 watch、`handleReminderRequest()`、渠道记录（`deliverTo`） |
+| `src/entries/admin/routes.ts` / `admin/page.ts` | 四条接口与「定时提醒」页（计划、推送方式、执行记录） |
 | `scripts/reminder-test.mjs` | 41 项断言：建提醒（三条路）、到点真触发、投递、落盘、重启重武装、控制台增删改 |
+| `scripts/reminder-plan-test.mjs` | 18 项断言：计划必须确认一次、静默任务落记录、计划内工具放行、计划外工具被拒 |
 
 ## 边界与已知限制
 
 - **提醒只负责「叫醒 AI 说一句话」**，不保证说得好。说得不好是提示词与模型的事，不是调度的事。
 - **微信 contextToken 过期就推不出去**，需要人先说一句话重新建立会话；失败原因写在 `lastError` 里。
+- **执行记录每个任务保留最近 20 条**，再早的会被裁掉；文件总量由 `rememberRuns` 的人为上限兜底。
 - **一次性提醒最长一年**，最短一分钟；上限 50 条（`REMINDER_MAX`）。
 - **时间精度到分钟**。cron 本来就只到分钟，说「30 秒后」会被抬到下一分钟。
 - **不做「工作日 / 节假日」日历**，需要就写多条 cron 或让提示词自己判断。
