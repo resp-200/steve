@@ -10,8 +10,8 @@
 import { randomUUID } from "node:crypto";
 import { compactionEventFor } from "../features/context/compaction.js";
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { createApprovalGate } from "../features/policy/approval.js";
@@ -67,6 +67,8 @@ import { nextCronTime, parseCron } from "../features/trigger/schedule.js";
 import type { StreamEvent } from "../features/events.js";
 import { createSendCardTool } from "../features/tools/feishu-card.js";
 import { createSendWechatImageTool } from "../features/tools/wechat-image.js";
+import { createSendFileTool } from "../features/tools/send-file.js";
+import { startInboxJanitor } from "../features/channel/inbox.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../features/agent/worker.js";
 import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
 import { STREAM_HISTORY_FILE, createStreamHistory } from "../features/channel/stream-history.js";
@@ -939,6 +941,53 @@ async function main(): Promise<void> {
 	};
 
 	/**
+	 * Writes an attachment into the workspace so the agent can read it.
+	 *
+	 * The file lives under `<workspace>/.steve-inbox/<channel>/<date>/`, not under
+	 * `~/.steve`: the agent's file tools are rooted at the workspace, and a file
+	 * it cannot open is not a file it received.
+	 */
+	const saveInboundFile = async (channel: "wechat" | "feishu", name: string, bytes: Buffer): Promise<string> => {
+		const limit = 50 * 1024 * 1024;
+		if (bytes.length > limit) {
+			throw new Error(`${name} 有 ${Math.round(bytes.length / 1024 / 1024)} MB，超过 50 MB 上限`);
+		}
+		const stem = basename(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").slice(0, 120) || "文件";
+		const extension = extname(stem);
+		const base = extension === "" ? stem : stem.slice(0, -extension.length);
+		const directory = join(cwd, ".steve-inbox", channel, new Date().toISOString().slice(0, 10));
+		mkdirSync(directory, { recursive: true });
+		let target = join(directory, stem);
+		for (let suffix = 2; existsSync(target); suffix += 1) {
+			target = join(directory, `${base}-${suffix}${extension}`);
+		}
+		writeFileSync(target, bytes, { mode: 0o600 });
+		return relative(cwd, target);
+	};
+
+	// Old attachments are pruned in the background: one walk every six hours,
+	// files older than two weeks. Nothing waits on it.
+	startInboxJanitor({
+		root: join(cwd, ".steve-inbox"),
+		onSweep: (sweep) => log(`inbox: pruned ${sweep.files} file(s), ${sweep.directories} folder(s), ${Math.round(sweep.bytes / 1024)} KB`),
+	});
+
+	/** Downloads the files a Feishu message carried and saves them for the agent. */
+	const feishuFilesNote = async (message: FeishuMessage): Promise<{ ok: true; note: string } | { ok: false; reason: string }> => {
+		if (message.fileKey === undefined) return { ok: true, note: "" };
+		if (feishuClient === undefined) return { ok: false, reason: "文件处理还没准备好，请稍后再发。" };
+		try {
+			const downloaded = await feishuClient.downloadFile(message.fileKey, { messageId: message.messageId }, message.fileName);
+			const path = await saveInboundFile("feishu", downloaded.name, downloaded.bytes);
+			return { ok: true, note: `用户发来文件：${downloaded.name}，已保存到 ${path}，可以用 read_file 读取。` };
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			log(`feishu: file download failed for ${message.messageId}: ${detail}`);
+			return { ok: false, reason: `文件下载失败：${detail}` };
+		}
+	};
+
+	/**
 	 * Answers a pending permission request from a chat message.
 	 *
 	 * Returns true when the text was an answer, so the channel knows not to start a
@@ -1225,20 +1274,81 @@ async function main(): Promise<void> {
 		// A card is a reply too: once the model sent one, the run must not also post
 		// the same content as text. The flag lives per run, not per chat.
 		let cardSent = false;
+		let imageSent = false;
 		const cardTool = createSendCardTool({
 			reply: async (card) => await feishuClient.replyCard(message.messageId, card),
 			onSent: () => {
 				cardSent = true;
 			},
 		});
+		/** Reads the quoted message's text; a quote that cannot be read must not break the turn. */
+		const feishuQuoted = async (quoted: FeishuMessage): Promise<string> => {
+			if (quoted.parentId === undefined || feishuClient === undefined) return "";
+			try {
+				return (await feishuClient.getMessageText(quoted.parentId)) ?? "";
+			} catch (error) {
+				log(`feishu: quote ${quoted.parentId} not readable: ${error instanceof Error ? error.message : String(error)}`);
+				return "";
+			}
+		};
+
+		// Feishu shows no read receipt; an OK reaction is the cheapest honest signal
+		// that the bot has the message. It must never slow the answer down.
+		void feishuClient.addReaction(message.messageId);
+
 		const pictures = await feishuImages(message);
 		if (!pictures.ok) {
 			log(`feishu: refused message ${message.messageId}: ${pictures.reason}`);
 			await feishuClient.replyText(message.messageId, pictures.reason);
 			return;
 		}
-		// An image message has no text of its own; the pictures carry the question.
-		const text = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : "";
+		const files = await feishuFilesNote(message);
+		if (!files.ok) {
+			log(`feishu: refused file ${message.messageId}: ${files.reason}`);
+			await feishuClient.replyText(message.messageId, files.reason);
+			return;
+		}
+		const quote = await feishuQuoted(message);
+		// An image or file message has no text of its own; the attachment carries the question.
+		const spoken = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : files.note !== "" ? "请处理我发的文件。" : "";
+		const text = [
+			quote === "" ? "" : `[引用消息] ${quote}`,
+			files.note === "" ? spoken : `${spoken}\n\n${files.note}`,
+		]
+			.filter((part) => part !== "")
+			.join("\n\n");
+		let fileSent = false;
+		const feishuFileTool = createSendFileTool({
+			name: "send_feishu_file",
+			label: "Send Feishu file",
+			description:
+				"Send a file from this machine to the Feishu chat you are talking in. Use it when the user asked for a document, report, script or archive, and the file already exists in the workspace. The path must be inside the workspace and the file at most 30 MB. Put the sentence you want them to read in `caption`; after this tool succeeds, do not repeat that sentence as text.",
+			cwd,
+			roots: workspace.roots,
+			maxBytes: 30 * 1024 * 1024,
+			send: async (file) => {
+				if (file.caption !== undefined) await feishuClient.sendText(message.messageId, file.caption);
+				await feishuClient.sendFile(message.chatId, file.path);
+			},
+			onSent: () => {
+				fileSent = true;
+			},
+		});
+		const feishuImageTool = createSendWechatImageTool({
+			name: "send_feishu_image",
+			label: "Send Feishu image",
+			description:
+				"Send a picture file from this machine to the Feishu chat you are talking in. Use it when the user asked for an image, or when a chart, screenshot or report file on disk is the answer. The path must be inside the workspace and the file must be png/jpg/gif/webp and at most 10 MB. Put the sentence you want them to read in `caption`; after this tool succeeds, do not repeat the same thing as text.",
+			cwd,
+			roots: workspace.roots,
+			send: async (image) => {
+				if (image.caption !== undefined) await feishuClient.sendText(message.messageId, image.caption);
+				await feishuClient.sendImage(message.chatId, image.path);
+			},
+			onSent: () => {
+				imageSent = true;
+			},
+		});
 		const submitted = await worker.submit(
 			streamId,
 			{
@@ -1246,7 +1356,7 @@ async function main(): Promise<void> {
 				text,
 				...(pictures.images.length > 0 ? { images: pictures.images } : {}),
 				scene: "feishu",
-				extraTools: [cardTool],
+				extraTools: [cardTool, feishuImageTool, feishuFileTool],
 				onBusy: "steer",
 			},
 			"foreground",
@@ -1268,6 +1378,13 @@ async function main(): Promise<void> {
 			// The card answered the question; a failure after it still needs saying.
 			if (terminal.status === "failed") {
 				await feishuClient.replyText(message.messageId, `⚠️ ${visionNote ?? terminal.error}`);
+			}
+			return;
+		}
+		if (imageSent || fileSent) {
+			// The attachment was the answer; a text copy would say it twice.
+			if (terminal.status === "failed") {
+				await feishuClient.replyText(message.messageId, `⚠️ ${visionNote ?? terminal.error ?? "执行失败"}`);
 			}
 			return;
 		}
@@ -1469,6 +1586,45 @@ async function main(): Promise<void> {
 		},
 	};
 
+	/**
+	 * Downloads the pictures and files a WeChat message carried.
+	 *
+	 * Pictures go into the turn itself (the model looks at them); files are saved
+	 * into the workspace and announced in the prompt, because a file is only
+	 * useful to the agent when it can open it with its own tools.
+	 */
+	const wechatAttachments = async (
+		event: Extract<WechatEvent, { kind: "message" }>,
+	): Promise<{ ok: true; images: ImageInput[]; note: string } | { ok: false; reason: string }> => {
+		const client = wechatClient;
+		if (client === undefined) return { ok: false, reason: "微信还没准备好，请稍后再发。" };
+		const references = event.images ?? [];
+		const files = event.files ?? [];
+		if (references.length === 0 && files.length === 0) return { ok: true, images: [], note: "" };
+		if (references.length > 0 && !modelSupportsImages(config.model.input)) {
+			return { ok: false, reason: "当前模型被设置为不支持图片（供应商里关掉了「支持图片」），这张图没有发给模型。确认该模型能看图的话，把这个开关打开再发一次。" };
+		}
+		const notes: string[] = [];
+		const images: ImageInput[] = [];
+		try {
+			for (const ref of references) {
+				images.push(await client.downloadImage({ ref }));
+			}
+			for (const ref of files) {
+				const downloaded = await client.downloadFile({ ref });
+				const path = await saveInboundFile("wechat", downloaded.name, downloaded.bytes);
+				notes.push(`用户发来文件：${downloaded.name}，已保存到 ${path}，可以用 read_file 读取。`);
+			}
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			log(`wechat: attachment download failed for ${event.messageId}: ${detail}`);
+			return { ok: false, reason: `附件下载失败：${detail}` };
+		}
+		const checked = images.length === 0 ? { ok: true as const, images: [] as ImageInput[] } : checkImages(images);
+		if (!checked.ok) return checked;
+		return { ok: true, images: checked.images, note: notes.join("\n") };
+	};
+
 	const replyToWechat = async (event: WechatEvent): Promise<void> => {
 		if (wechatClient === undefined) return;
 		if (event.kind === "ignored") {
@@ -1480,7 +1636,7 @@ async function main(): Promise<void> {
 			// The channel is text-only for now, and saying so beats silence: a user
 			// who sent a photo would otherwise conclude the bot is broken.
 			log(`wechat: unsupported ${event.label} from ${event.userId}`);
-			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `暂时只能处理文字消息，这条${event.label}没有处理。` });
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `暂时只能处理文字、图片和文件，这条${event.label}没有处理。` });
 			return;
 		}
 		// ClawBot can only be replied to with the context token of a message that
@@ -1515,6 +1671,7 @@ async function main(): Promise<void> {
 		// A run started by a WeChat message can answer with a picture. The tool closes
 		// over this conversation's context token, so it has no way to post elsewhere.
 		let imageSent = false;
+		let fileSent = false;
 		const imageTool = createSendWechatImageTool({
 			cwd,
 			roots: workspace.roots,
@@ -1531,7 +1688,46 @@ async function main(): Promise<void> {
 				imageSent = true;
 			},
 		});
-		const submitted = await worker.submit(streamId, { text: event.text, scene: "wechat", onBusy: "steer", extraTools: [imageTool] }, "foreground");
+		const wechatFileTool = createSendFileTool({
+			name: "send_wechat_file",
+			label: "Send WeChat file",
+			description:
+				"Send any file from this machine (PDF, Word, Excel, zip, code…) to the user you are chatting with on WeChat. The path must be inside the workspace and the file at most 50 MB. Put the sentence you want them to read in `caption`; after this tool succeeds, do not repeat the same thing as text.",
+			cwd,
+			roots: workspace.roots,
+			maxBytes: 50 * 1024 * 1024,
+			send: async (file) => {
+				const client = wechatClient;
+				if (client === undefined) throw new Error("wechat is not on");
+				if (file.caption !== undefined && file.caption.trim() !== "") {
+					await client.sendText({ to: event.userId, contextToken: event.contextToken, text: file.caption });
+				}
+				await client.sendFile({ to: event.userId, contextToken: event.contextToken, filePath: file.path });
+			},
+			onSent: () => {
+				fileSent = true;
+			},
+		});
+		const attachments = await wechatAttachments(event);
+		if (!attachments.ok) {
+			log(`wechat: refused message ${event.messageId}: ${attachments.reason}`);
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: attachments.reason });
+			return;
+		}
+		const spoken = event.text !== "" ? event.text : attachments.images.length > 0 ? "请看这张图片。" : attachments.note !== "" ? "请处理我发的文件。" : "";
+		const quoted = event.quoted === undefined ? "" : `[引用消息] ${event.quoted.text ?? event.quoted.title ?? "一条消息"}`;
+		const text = [quoted, attachments.note === "" ? spoken : `${spoken}\n\n${attachments.note}`].filter((part) => part !== "").join("\n\n");
+		const submitted = await worker.submit(
+			streamId,
+			{
+				text,
+				...(attachments.images.length > 0 ? { images: attachments.images } : {}),
+				scene: "wechat",
+				onBusy: "steer",
+				extraTools: [imageTool, wechatFileTool],
+			},
+			"foreground",
+		);
 		if (!submitted.accepted) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `现在不能开始执行：${submitted.reason ?? "busy"}` });
 			return;
@@ -1540,8 +1736,8 @@ async function main(): Promise<void> {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已经补进正在处理的这轮里了。" });
 		}
 		const terminal = await worker.wait(submitted.runId);
-		if (imageSent) {
-			// The picture was the answer; a text copy of it would be a second message
+		if (imageSent || fileSent) {
+			// The attachment was the answer; a text copy of it would be a second message
 			// saying the same thing. A failed run still owes an explanation.
 			if (terminal.status === "failed") {
 				await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `⚠️ ${terminal.error ?? "执行失败"}` });

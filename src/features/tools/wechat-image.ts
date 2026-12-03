@@ -37,6 +37,12 @@ type ImageParams = Static<typeof ImageParams>;
 export type SendWechatImageTool = AnnotatedTool<typeof ImageParams>;
 
 export interface SendWechatImageToolOptions {
+	/** Tool name; defaults to `send_wechat_image`. */
+	name?: string;
+	/** Human label; defaults to `Send WeChat image`. */
+	label?: string;
+	/** Model-facing description; defaults to the WeChat wording. */
+	description?: string;
 	/** Where relative paths resolve from. */
 	cwd: string;
 	/** Directories the agent may read; the file must be inside one of them. */
@@ -54,11 +60,12 @@ function refusal(reason: string): { content: { type: "text"; text: string }[]; d
 
 export function createSendWechatImageTool(options: SendWechatImageToolOptions): SendWechatImageTool {
 	return {
-		name: "send_wechat_image",
-		label: "Send WeChat image",
+		name: options.name ?? "send_wechat_image",
+		label: options.label ?? "Send WeChat image",
 		description:
+			options.description ??
 			"Send a picture file from this machine to the user you are chatting with on WeChat. Use it when they ask for an image, or when a chart, screenshot or report file on disk is the answer. The path must be inside the workspace and the file must be png/jpg/gif/webp. Put the sentence you want them to read in `caption`; after this tool succeeds, do not repeat the same thing as text.",
-		metadata: { kind: "other", title: "Send WeChat image" },
+		metadata: { kind: "other", title: options.label ?? "Send WeChat image" },
 		parameters: ImageParams,
 		execute: async (_toolCallId, params: ImageParams) => {
 			let file: string;

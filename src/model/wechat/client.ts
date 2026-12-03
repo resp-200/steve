@@ -31,7 +31,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 
-import { buildImageItem } from "./media.js";
+import { buildFileItem, buildImageItem } from "./media.js";
 
 /** The iLink endpoint. Overridable for tests; production always uses this. */
 export const ILINK_BASE = "https://ilinkai.weixin.qq.com";
@@ -78,6 +78,34 @@ export interface WechatIncoming extends WechatRecipient {
 	/** Must be echoed back when replying. This is what makes a reply possible. */
 	contextToken: string;
 	text: string;
+	/** Pictures attached to this message, in the order the sender listed them. */
+	images?: WechatMediaRef[];
+	/** Files attached to this message. The bytes are fetched by the channel. */
+	files?: WechatFileRef[];
+	/** The message this one quotes, when it is a reply. */
+	quoted?: WechatQuote;
+}
+
+/** What a quoted message says, as far as quoting can carry it. */
+export interface WechatQuote {
+	/** Sender-side summary, e.g. "引用了一条消息". */
+	title?: string;
+	/** The quoted message's text when it was text. */
+	text?: string;
+}
+
+/** A media item's CDN reference: where the ciphertext is, and the key to it. */
+export interface WechatMediaRef {
+	/** `media.encrypt_query_param`, the CDN query that identifies the blob. */
+	encryptQueryParam: string;
+	/** Key as the sender encoded it: `image_item.aeskey` (hex) or `media.aes_key` (base64). */
+	key: string;
+}
+
+export interface WechatFileRef extends WechatMediaRef {
+	name: string;
+	/** Plaintext size when the sender states it, for early size refusals. */
+	size?: number;
 }
 
 export interface WechatUnsupported extends WechatRecipient {
@@ -200,6 +228,62 @@ export class WechatError extends Error {
 /** The login session is gone (-14): the user has to scan again. */
 export const SESSION_EXPIRED_CODE = -14;
 
+/** One `ref_msg`: a quote's summary and, when it was text, its body. */
+function parseQuote(ref: unknown): WechatQuote | undefined {
+	if (ref === null || typeof ref !== "object") return undefined;
+	const record = ref as Record<string, unknown>;
+	const title = typeof record.title === "string" && record.title !== "" ? record.title : undefined;
+	let text: string | undefined;
+	const item = record.message_item;
+	if (item !== null && typeof item === "object") {
+		const textItem = (item as Record<string, unknown>).text_item;
+		if (textItem !== null && typeof textItem === "object") {
+			const value = (textItem as Record<string, unknown>).text;
+			if (typeof value === "string" && value !== "") text = value;
+		}
+	}
+	if (title === undefined && text === undefined) return undefined;
+	return { ...(title !== undefined ? { title } : {}), ...(text !== undefined ? { text } : {}) };
+}
+
+/** `media` object of an image or file item, as a usable reference. */
+function parseMedia(media: unknown): { encryptQueryParam: string; key: string } | undefined {
+	if (media === null || typeof media !== "object") return undefined;
+	const record = media as Record<string, unknown>;
+	const param = record.encrypt_query_param;
+	const key = record.aes_key;
+	if (typeof param !== "string" || param === "" || typeof key !== "string" || key === "") return undefined;
+	return { encryptQueryParam: param, key };
+}
+
+/** One `image_item`. `aeskey` is a bare hex key and wins over `media.aes_key`. */
+function parseImageItem(entry: Record<string, unknown>): WechatMediaRef | undefined {
+	const item = entry.image_item;
+	if (item === null || typeof item !== "object") return undefined;
+	const record = item as Record<string, unknown>;
+	const media = parseMedia(record.media);
+	if (media === undefined) return undefined;
+	const aeskey = record.aeskey;
+	return { encryptQueryParam: media.encryptQueryParam, key: typeof aeskey === "string" && aeskey !== "" ? aeskey : media.key };
+}
+
+/** One `file_item`. */
+function parseFileItem(entry: Record<string, unknown>): WechatFileRef | undefined {
+	const item = entry.file_item;
+	if (item === null || typeof item !== "object") return undefined;
+	const record = item as Record<string, unknown>;
+	const media = parseMedia(record.media);
+	if (media === undefined) return undefined;
+	const name = typeof record.file_name === "string" && record.file_name !== "" ? record.file_name : "文件";
+	const size = typeof record.len === "string" ? Number.parseInt(record.len, 10) : undefined;
+	return {
+		encryptQueryParam: media.encryptQueryParam,
+		key: media.key,
+		name,
+		...(size !== undefined && Number.isFinite(size) ? { size } : {}),
+	};
+}
+
 /**
  * Reads one `getupdates` batch.
  *
@@ -231,6 +315,9 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 		}
 		const items = Array.isArray(message.item_list) ? message.item_list : [];
 		const texts: string[] = [];
+		const images: WechatMediaRef[] = [];
+		const files: WechatFileRef[] = [];
+		let quoted: WechatQuote | undefined;
 		let label: string | undefined;
 		for (const item of items) {
 			if (item === null || typeof item !== "object") continue;
@@ -242,17 +329,39 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 					const text = (textItem as Record<string, unknown>).text;
 					if (typeof text === "string" && text !== "") texts.push(text);
 				}
+				quoted ??= parseQuote(entry.ref_msg);
 				continue;
 			}
-			// Anything else is media; this channel handles text only for now.
+			if (type === 2) {
+				const image = parseImageItem(entry);
+				if (image !== undefined) images.push(image);
+				else label ??= "图片（缺少 CDN 引用）";
+				continue;
+			}
+			if (type === 4) {
+				const file = parseFileItem(entry);
+				if (file !== undefined) files.push(file);
+				else label ??= "文件（缺少 CDN 引用）";
+				continue;
+			}
 			label ??= ITEM_LABELS[type] ?? `type ${type}`;
 		}
 		const text = texts.join("");
 		const botId = botIdFromRecipient(message.to_user_id);
 		// Empty would poison the caller's dedupe set for the rest of the process.
 		const key = messageId !== "" ? messageId : messageKey(message, userId, text);
-		if (text !== "") {
-			events.push({ kind: "message", messageId: key, userId, contextToken, text, botId });
+		if (text !== "" || images.length > 0 || files.length > 0) {
+			events.push({
+				kind: "message",
+				messageId: key,
+				userId,
+				contextToken,
+				text,
+				botId,
+				...(images.length > 0 ? { images } : {}),
+				...(files.length > 0 ? { files } : {}),
+				...(quoted !== undefined ? { quoted } : {}),
+			});
 			continue;
 		}
 		if (label !== undefined) events.push({ kind: "unsupported", messageId: key, userId, contextToken, label, botId });
@@ -385,6 +494,31 @@ export function buildSendTextBody(input: { to: string; contextToken: string; tex
  * carries no pixels. A caption is not part of this item: the channel sends the text
  * and the picture as two messages, in that order.
  */
+/**
+ * The body of one file reply.
+ *
+ * `len` is the plaintext size the receiver shows and checks; `mid_size` is not
+ * sent for files — the protocol puts the ciphertext length in the media object
+ * only for pictures.
+ */
+export function buildSendFileBody(input: {
+	to: string;
+	contextToken: string;
+	clientId: string;
+	media: { encryptQueryParam: string; aesKey: string };
+	fileName: string;
+	size: number;
+}): Record<string, unknown> {
+	return replyEnvelope(input, [
+		buildFileItem({
+			encryptQueryParam: input.media.encryptQueryParam,
+			aesKey: input.media.aesKey,
+			fileName: input.fileName,
+			size: input.size,
+		}),
+	]);
+}
+
 export function buildSendImageBody(input: {
 	to: string;
 	contextToken: string;

@@ -24,7 +24,7 @@ watch 触发命中后，引擎追加 `trigger.fired` 与 `[watch:<name>] …` �
 
 **飞书机器人**（可选）：配置 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 后，`steve-serve` 默认用**长连接**（WebSocket）主动连飞书接收事件——不需要公网地址、回调 URL 或 Verification Token；把飞书开放平台的事件订阅方式设为「长连接」即可。也可用 `--feishu-mode http`（或 `FEISHU_MODE=http`）切回旧的回调模式（此时需要 `FEISHU_VERIFICATION_TOKEN`，可选 `FEISHU_ENCRYPT_KEY`），进程会挂上 `POST /feishu/events`。两种方式都把飞书私聊/群聊消息映射到一条事件流并跑 worker，回答通过 Open API 回复到原消息线程（需要时 agent 可用 `send_feishu_card` 发结构化卡片）；一个 chat 固定一条流，按 `event_id` 去重，`--no-feishu` 可关闭。设置步骤见 [doc/serve.md](../doc/serve.md#飞书机器人)。 凭证只要写在 `~/.steve/.env` 里即可：`steve-serve` 启动时自己读这份文件（真实环境变量优先），控制台「网关」页保存后重启服务生效，页面会显示「未启动（保存后需重启服务）」直到重启完成。
 
-**微信 ClawBot**（可选）：先扫码登录一次——终端里跑 `steve-wechat` 扫终端里的二维码，或者在管理后台「网关 → 微信 ClawBot → 扫码登录」扫网页里的弹窗二维码，两种方式写的是同一个 `~/.steve/wechat.json`（权限 600）；之后每次 `steve-serve` 启动都会自动接上，收微信私聊消息并回复纯文本回答，`--no-wechat` 可关闭。**agent 有 shell 权限，所以默认只回答扫码的那个号**——别人给这个机器人发消息只会收到一句「只服务主人」；真要放开就在 `STEVE_WECHAT_ALLOW` 里列白名单。第一版只处理文字：图片、语音、文件会回一句「暂时只能处理文字消息」，不会静默吞掉。详见 [doc/serve.md](../doc/serve.md#微信clawbot)。
+**微信 ClawBot**（可选）：先扫码登录一次——终端里跑 `steve-wechat` 扫终端里的二维码，或者在管理后台「网关 → 微信 ClawBot → 扫码登录」扫网页里的弹窗二维码，两种方式写的是同一个 `~/.steve/wechat.json`（权限 600）；之后每次 `steve-serve` 启动都会自动接上，收微信私聊消息并回复纯文本回答，`--no-wechat` 可关闭。**agent 有 shell 权限，所以默认只回答扫码的那个号**——别人给这个机器人发消息只会收到一句「只服务主人」；真要放开就在 `STEVE_WECHAT_ALLOW` 里列白名单。支持文字、图片与文件：图片解密后交给视觉模型，文件落在 `<工作区>/inbox/wechat/<日期>/` 并写进提示词；语音、视频会回一句「暂时只能处理文字、图片和文件」，不会静默吞掉。详见 [doc/serve.md](../doc/serve.md#微信clawbot)。
 
 ## 后台服务 `steve start` / `stop` / `steve-reload`
 
