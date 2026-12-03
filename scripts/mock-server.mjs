@@ -185,6 +185,11 @@ function planToolCall(text) {
 	if (/\bweb-search\b|\u8054\u7f51\u641c\u7d22|\u641c\u4e00\u4e0b/i.test(text)) {
 		return { name: "web_search", input: { query: "steve web search", maxResults: 3 } };
 	}
+	// Long-term memory, exercised end to end by scripts/memory-test.mjs:
+	// "\u8bb0\u4f4f\uff1a..." writes one fact, "\u56de\u5fc6..." asks for matching ones back.
+	const remembered = text.match(/(?:\u8bb0\u4f4f|remember)\s*[:\uff1a]\s*(.+)/i);
+	if (remembered && remembered[1]) return { name: "remember", input: { text: remembered[1].trim() } };
+	if (/(?:\u56de\u5fc6|recall)/i.test(text)) return { name: "recall", input: { query: text } };
 	// Skills are opened by name, not by path: "打开技能 <name>" makes the mock call
 	// the `skill` tool so the two-step disclosure can be exercised offline. Checked
 	// first because the name is also what the description matches on.
@@ -403,6 +408,23 @@ createServer((req, res) => {
 				`技能目录：${system.includes("# 可用技能") ? "有" : "无"}`,
 			];
 			const quoted = `系统提示词包含${layers.join(" · ")}`;
+			const events = pathname.endsWith("/messages")
+				? anthropicText(quoted)
+				: responsesApi
+					? responseEvents(quoted)
+					: completionEvents(quoted);
+			streamEvents(res, events);
+			return;
+		}
+
+		// "回显记忆注入" quotes the injected long-term memory block back, so an
+		// end-to-end test can prove the context hook reached the provider (the
+		// block is request-only; it never appears in a stream or a trace).
+		if (/memory-context|echo-memory-context/i.test(asked)) {
+			const injected = [...list].reverse().find(
+				(message) => message.role === "user" && typeof message.content === "string" && message.content.includes("【长期记忆"),
+			);
+			const quoted = `记忆注入：${injected ? injected.content : "无"}`;
 			const events = pathname.endsWith("/messages")
 				? anthropicText(quoted)
 				: responsesApi

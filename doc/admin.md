@@ -2,11 +2,11 @@
 
 `steve-serve` 自带一个单页管理后台：不依赖额外进程、不引入前端构建，页面由服务端作为
 一个内嵌 HTML 直接返回。它面向的是**这台机器上的运维者**，用来配置模型供应商、网关、
-定时提醒、日志和服务重启。
+记忆、定时提醒、日志和服务重启。
 
 > 设计原则：后台只改**配置文件**（`~/.steve/admin.json`、`~/.steve/.env`、
-> `~/.steve/mcp.json`、`~/.steve/reminders.json`、`~/.steve/skills/`），不绕过任何
-> 功能层。**模型供应商、权限、MCP、技能、定时提醒都是热更新的**：保存即在下一步生效，
+> `~/.steve/mcp.json`、`~/.steve/reminders.json`、`~/.steve/skills/`、`~/.steve/memory/`），
+> 不绕过任何功能层。**模型供应商、权限、MCP、技能、记忆、定时提醒都是热更新的**：保存即在下一步生效，
 > 不需要重启。仍在进程启动时注册的只有网关（飞书/微信凭据）与 watch 触发器的文件，
 > 写完会提示重启，重启由服务自己的看管进程（`steve start`）或 `steve-reload` 完成。
 
@@ -341,6 +341,8 @@ DuckDuckGo，配了任一 key 就自动换成那一家。
 | GET | `/admin/api/skills` | `{ok,dir,skills:[{name,description,dir,bodyBytes,files,problem?}],problems}` |
 | GET | `/admin/api/skills/body?name=<名字>` | `{ok,name,description,body,files}`：正文与附件清单；找不到返回 404 `{ok:false,error}` |
 | POST | `/admin/api/skills/save` | `{action:"save",name,description,body}` 或 `{action:"delete",name}` → `{ok,restartRequired:false,dir,skills,problems}`；**立即生效**，名字非法 / 缺描述 / 缺正文返回 400 |
+| GET | `/admin/api/memory` | 长期记忆：`{ok,dir,file,profileFile,profile,facts:[{id,text,tags,pinned,createdAt,updatedAt}],problems}`；与模型的 `remember` / `recall` / `forget` 读写同一份文件 |
+| POST | `/admin/api/memory/save` | `{action:"save",text,tags?,pinned?,id?}` / `{action:"delete",id}` / `{action:"pin",id,pinned}` / `{action:"profile",profile}` → `{ok,restartRequired:false,…同上}`；**下一条消息生效**，空内容 / 未知 action 返回 400 |
 | GET | `/admin/api/bindings` | 会话绑定：`{ok,file,bindings:[{surface,channel,key,streamId,updatedAt,stream}],streams:[{streamId,title,…}]}`；`stream` 是日志摘要，找不到为 `null` |
 | POST | `/admin/api/bindings/save` | `{action:"new",channel,key,title?}` / `{action:"bind",surface\|channel+key,streamId}` / `{action:"unbind",surface}` → `{ok,restartRequired:false,…同上}`；非法 surface / 不存在的会话 400；**下一条消息生效** |
 | GET | `/admin/api/extensions` | pi 扩展：`{ok,dir,extraPaths,extensions:[{name,file,source,enabled,status,error?,bytes,mtimeMs,tools,commands,hooks,unsupported}]}` |

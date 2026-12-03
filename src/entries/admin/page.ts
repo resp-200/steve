@@ -634,6 +634,7 @@ pre.code {
         <a class="nav-item" href="#permissions" data-view="permissions"><span class="nav-icon" aria-hidden="true">🛡️</span><span>权限与审批</span></a>
         <a class="nav-item" href="#mcp" data-view="mcp"><span class="nav-icon" aria-hidden="true">🔌</span><span>MCP 服务</span></a>
         <a class="nav-item" href="#skills" data-view="skills"><span class="nav-icon" aria-hidden="true">🧩</span><span>技能</span></a>
+        <a class="nav-item" href="#memory" data-view="memory"><span class="nav-icon" aria-hidden="true">🧠</span><span>记忆</span></a>
         <a class="nav-item" href="#extensions" data-view="extensions"><span class="nav-icon" aria-hidden="true">🧱</span><span>扩展</span></a>
         <a class="nav-item" href="#sessions" data-view="sessions"><span class="nav-icon" aria-hidden="true">🔗</span><span>会话</span></a>
         <a class="nav-item" href="#traces" data-view="traces"><span class="nav-icon" aria-hidden="true">🧭</span><span>执行轨迹</span></a>
@@ -1131,6 +1132,81 @@ pre.code {
               <div class="form-actions">
                 <button type="submit" class="btn primary" id="skillSaveBtn">保存并立即生效</button>
                 <button type="button" class="btn ghost" id="skillResetBtn">清空</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- 记忆 -->
+      <section class="view" id="view-memory" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">记忆</h1>
+            <p class="page-desc">长期记忆是史蒂夫跨对话保留的事实和偏好。它存在 <span class="mono">~/.steve/memory</span>：模型用 remember / recall / forget 读写，聊天里也能用 <span class="mono">/memory</span>。保存后下一条消息就生效，不用重启。</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn secondary small" id="memoryReloadBtn">刷新</button>
+            <button type="button" class="btn primary small" id="memoryNewBtn">新增记忆</button>
+          </div>
+        </div>
+
+        <div class="banner warn" id="memoryProblemBanner" hidden>
+          <span aria-hidden="true">⚠️</span>
+          <span>有记忆文件读不了：<span id="memoryProblems" class="mono small"></span></span>
+        </div>
+
+        <div class="stack">
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">用户画像</div>
+                <div class="card-sub">存在 <span class="mono" id="memoryProfileFile">~/.steve/memory/profile.md</span>，每次对话都会带上。写稳定的偏好和背景，不要写密码或密钥。</div>
+              </div>
+              <span id="memoryBadge" class="badge muted">加载中</span>
+            </div>
+            <div class="field">
+              <textarea id="memoryProfile" class="mono" rows="6" placeholder="例如：我在杭州，做后端；回答尽量简短，先给结论。"></textarea>
+            </div>
+            <div class="form-actions">
+              <button type="button" class="btn primary" id="memoryProfileSave">保存画像</button>
+              <span class="hint">保存后下一条消息生效；清空并保存就是删除画像。</span>
+            </div>
+          </div>
+
+          <div class="card card-pad">
+            <div class="card-head">
+              <div>
+                <div class="card-title">记住的事</div>
+                <div class="card-sub">模型用 <span class="mono">remember</span> 写入；相关的事会自动出现在对话里，「长期」的每次都会带上。</div>
+              </div>
+            </div>
+            <div id="memoryList"><div class="empty">还没有记住任何事。点右上角「新增记忆」，或者在聊天里直接说「记住……」。</div></div>
+          </div>
+
+          <div class="card card-pad" id="memoryFormCard">
+            <div class="card-head">
+              <div>
+                <div class="card-title" id="memoryFormTitle">新增记忆</div>
+                <div class="card-sub">一次写一件事，用能独立看懂的话。标签可选，用来分类和检索。</div>
+              </div>
+            </div>
+            <form id="memoryForm" novalidate>
+              <div class="field">
+                <label for="memoryText">内容</label>
+                <textarea id="memoryText" class="mono" rows="4" placeholder="例如：用户喜欢喝美式咖啡，不加糖。"></textarea>
+              </div>
+              <div class="field">
+                <label for="memoryTags">标签</label>
+                <input id="memoryTags" type="text" class="mono" placeholder="preference, food" autocomplete="off">
+                <span class="hint">逗号分隔；可以留空。</span>
+              </div>
+              <div class="field">
+                <label class="check"><input type="checkbox" id="memoryPinned"> 长期记住（每次对话都带上）</label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary" id="memorySaveBtn">保存并立即生效</button>
+                <button type="button" class="btn ghost" id="memoryResetBtn">清空</button>
               </div>
             </form>
           </div>
@@ -1659,7 +1735,7 @@ pre.code {
 (function () {
   "use strict";
 
-  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "extensions", "sessions", "traces", "schedules", "system"];
+  var VIEWS = ["overview", "providers", "gateways", "search", "permissions", "mcp", "skills", "memory", "extensions", "sessions", "traces", "schedules", "system"];
   var TOKEN_KEY = "steve-admin-token";
   var THEME_KEY = "steve-admin-theme";
   var NEWLINE = String.fromCharCode(10);
@@ -1687,6 +1763,8 @@ pre.code {
     skills: null,
     skillDetail: null,
     editingSkill: "",
+    memory: null,
+    editingMemory: "",
     pi: null,
     piDetail: null,
     piDetailData: null,
@@ -2057,6 +2135,7 @@ pre.code {
     else if (state.current === "permissions") loadPermissions();
     else if (state.current === "mcp") loadMcp();
     else if (state.current === "skills") loadSkills();
+    else if (state.current === "memory") loadMemory();
     else if (state.current === "extensions") loadPi();
     else if (state.current === "sessions") loadSessions();
     else if (state.current === "traces") loadTraces();
@@ -3619,6 +3698,191 @@ pre.code {
     }
     var row = target.closest("[data-skill]");
     if (row) showSkill(row.getAttribute("data-skill"));
+  }
+
+  /* ---------- 记忆 ---------- */
+
+  function loadMemory() {
+    return api("/admin/api/memory").then(function (data) {
+      state.memory = data || {};
+      renderMemory();
+    }).catch(fail);
+  }
+
+  function renderMemory() {
+    var data = state.memory || {};
+    var facts = Array.isArray(data.facts) ? data.facts : [];
+    var problems = Array.isArray(data.problems) ? data.problems : [];
+    var profileFile = byId("memoryProfileFile");
+    if (profileFile && data.profileFile) profileFile.textContent = data.profileFile;
+    var profile = byId("memoryProfile");
+    if (profile) profile.value = data.profile || "";
+    var banner = byId("memoryProblemBanner");
+    var problemNode = byId("memoryProblems");
+    if (banner) banner.hidden = problems.length === 0;
+    if (problemNode) problemNode.textContent = problems.join("　");
+    var badge = byId("memoryBadge");
+    if (badge) {
+      var pinnedCount = facts.filter(function (fact) { return fact && fact.pinned; }).length;
+      badge.textContent = facts.length === 0 ? "还没有记忆" : facts.length + " 条 · 长期 " + pinnedCount;
+      badge.className = "badge " + (facts.length === 0 ? "muted" : "ok");
+    }
+    var list = byId("memoryList");
+    if (!list) return;
+    if (facts.length === 0) {
+      list.innerHTML = '<div class="empty">还没有记住任何事。点右上角「新增记忆」，或者在聊天里直接说「记住……」。</div>';
+      return;
+    }
+    var sorted = facts.slice().sort(function (left, right) {
+      if (!!left.pinned !== !!right.pinned) return left.pinned ? -1 : 1;
+      return (right.updatedAt || 0) - (left.updatedAt || 0);
+    });
+    list.innerHTML = sorted.map(function (fact) {
+      var tags = Array.isArray(fact.tags) && fact.tags.length > 0
+        ? '<span class="badge muted">' + escapeHtml(fact.tags.join(" · ")) + "</span>"
+        : "";
+      var pinned = fact.pinned ? '<span class="badge ok">长期</span>' : "";
+      var when = fact.updatedAt ? new Date(fact.updatedAt).toLocaleString() : "";
+      return '<div class="mcp-row" data-memory="' + escapeAttr(fact.id) + '">' +
+        '<div class="mcp-main">' +
+        '<div class="row"><span class="mono small">' + escapeHtml(fact.id) + "</span>" + pinned + tags +
+        '<span class="badge muted">' + escapeHtml(when) + "</span></div>" +
+        '<div class="skill-desc small">' + escapeHtml(fact.text || "") + "</div>" +
+        "</div>" +
+        '<div class="mcp-actions">' +
+        '<button type="button" class="btn ghost small" data-memory-edit="' + escapeAttr(fact.id) + '">编辑</button>' +
+        '<button type="button" class="btn ghost small" data-memory-pin="' + escapeAttr(fact.id) + '" data-memory-pinned="' + (fact.pinned ? "1" : "0") + '">' + (fact.pinned ? "取消长期" : "设为长期") + "</button>" +
+        '<button type="button" class="btn ghost small" data-memory-delete="' + escapeAttr(fact.id) + '">删除</button>' +
+        "</div></div>";
+    }).join("");
+  }
+
+  function resetMemoryForm() {
+    state.editingMemory = "";
+    var text = byId("memoryText");
+    var tags = byId("memoryTags");
+    var pinned = byId("memoryPinned");
+    if (text) text.value = "";
+    if (tags) tags.value = "";
+    if (pinned) pinned.checked = false;
+    var title = byId("memoryFormTitle");
+    if (title) title.textContent = "新增记忆";
+    var save = byId("memorySaveBtn");
+    if (save) save.textContent = "保存并立即生效";
+  }
+
+  function editMemoryFact(id) {
+    var data = state.memory || {};
+    var facts = Array.isArray(data.facts) ? data.facts : [];
+    var fact = null;
+    for (var i = 0; i < facts.length; i += 1) {
+      if (facts[i] && facts[i].id === id) fact = facts[i];
+    }
+    if (!fact) return;
+    state.editingMemory = id;
+    var text = byId("memoryText");
+    var tags = byId("memoryTags");
+    var pinned = byId("memoryPinned");
+    if (text) text.value = fact.text || "";
+    if (tags) tags.value = Array.isArray(fact.tags) ? fact.tags.join(", ") : "";
+    if (pinned) pinned.checked = !!fact.pinned;
+    var title = byId("memoryFormTitle");
+    if (title) title.textContent = "编辑 " + id;
+    var save = byId("memorySaveBtn");
+    if (save) save.textContent = "保存修改";
+    var card = byId("memoryFormCard");
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (text) text.focus();
+  }
+
+  function saveMemoryProfile() {
+    var profile = byId("memoryProfile");
+    var button = byId("memoryProfileSave");
+    if (button) button.disabled = true;
+    api("/admin/api/memory/save", { method: "POST", body: { action: "profile", profile: profile ? profile.value : "" } })
+      .then(function (data) {
+        if (data && data.ok === false) {
+          toast(data.error || "保存失败", "warn");
+          return;
+        }
+        state.memory = data || {};
+        renderMemory();
+        toast("画像已保存，下一条消息生效", "ok");
+      }).catch(fail).then(function () {
+        if (button) button.disabled = false;
+      });
+  }
+
+  function saveMemoryForm(event) {
+    if (event) event.preventDefault();
+    var text = String((byId("memoryText") || {}).value || "").trim();
+    if (text === "") {
+      toast("先写要记住的内容", "warn");
+      return;
+    }
+    var tags = String((byId("memoryTags") || {}).value || "").split(/[,，、]/).map(function (tag) {
+      return tag.trim();
+    }).filter(function (tag) { return tag !== ""; });
+    var pinned = !!(byId("memoryPinned") || {}).checked;
+    var button = byId("memorySaveBtn");
+    if (button) button.disabled = true;
+    var body = { action: "save", text: text, tags: tags, pinned: pinned };
+    if (state.editingMemory) body.id = state.editingMemory;
+    api("/admin/api/memory/save", { method: "POST", body: body })
+      .then(function (data) {
+        if (data && data.ok === false) {
+          toast(data.error || "保存失败", "warn");
+          return;
+        }
+        state.memory = data || {};
+        renderMemory();
+        resetMemoryForm();
+        toast("已保存，下一条消息生效", "ok");
+      }).catch(fail).then(function () {
+        if (button) button.disabled = false;
+      });
+  }
+
+  function deleteMemoryFact(id) {
+    if (typeof window !== "undefined" && window.confirm("删除记忆 " + id + "？删除后模型就不会再自动带上它。") === false) return;
+    api("/admin/api/memory/save", { method: "POST", body: { action: "delete", id: id } }).then(function (data) {
+      if (data && data.ok === false) {
+        toast(data.error || "删除失败", "warn");
+        return;
+      }
+      state.memory = data || {};
+      renderMemory();
+      toast("已删除 " + id, "ok");
+    }).catch(fail);
+  }
+
+  function toggleMemoryPin(id, pinned) {
+    api("/admin/api/memory/save", { method: "POST", body: { action: "pin", id: id, pinned: !pinned } }).then(function (data) {
+      if (data && data.ok === false) {
+        toast(data.error || "修改失败", "warn");
+        return;
+      }
+      state.memory = data || {};
+      renderMemory();
+      toast(pinned ? "已取消长期" : "已设为长期", "ok");
+    }).catch(fail);
+  }
+
+  function onMemoryListClick(event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    var edit = target.closest("[data-memory-edit]");
+    if (edit) {
+      editMemoryFact(edit.getAttribute("data-memory-edit"));
+      return;
+    }
+    var pin = target.closest("[data-memory-pin]");
+    if (pin) {
+      toggleMemoryPin(pin.getAttribute("data-memory-pin"), pin.getAttribute("data-memory-pinned") === "1");
+      return;
+    }
+    var remove = target.closest("[data-memory-delete]");
+    if (remove) deleteMemoryFact(remove.getAttribute("data-memory-delete"));
   }
 
   /* ---------- 扩展 ---------- */
@@ -5351,6 +5615,24 @@ pre.code {
     if (skillDeleteBtn) skillDeleteBtn.addEventListener("click", function () {
       if (state.skillDetail) removeSkill(state.skillDetail);
     });
+    var memoryReloadBtn = byId("memoryReloadBtn");
+    if (memoryReloadBtn) memoryReloadBtn.addEventListener("click", function () { loadMemory(); });
+    var memoryNewBtn = byId("memoryNewBtn");
+    if (memoryNewBtn) memoryNewBtn.addEventListener("click", function () {
+      var form = byId("memoryFormCard");
+      if (form && form.scrollIntoView) form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      resetMemoryForm();
+      var input = byId("memoryText");
+      if (input) input.focus();
+    });
+    var memoryResetBtn = byId("memoryResetBtn");
+    if (memoryResetBtn) memoryResetBtn.addEventListener("click", resetMemoryForm);
+    var memoryForm = byId("memoryForm");
+    if (memoryForm) memoryForm.addEventListener("submit", saveMemoryForm);
+    var memoryList = byId("memoryList");
+    if (memoryList) memoryList.addEventListener("click", onMemoryListClick);
+    var memoryProfileSave = byId("memoryProfileSave");
+    if (memoryProfileSave) memoryProfileSave.addEventListener("click", saveMemoryProfile);
 
     var mcpForm = byId("mcpForm");
     if (mcpForm) mcpForm.addEventListener("submit", saveMcpForm);

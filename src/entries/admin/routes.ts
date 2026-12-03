@@ -135,6 +135,33 @@ export type SkillSaveRequest =
 	| { kind: "save"; name: string; description: string; body: string }
 	| { kind: "delete"; name: string };
 
+/** One remembered fact, as the memory page draws it. */
+export interface MemoryFactView {
+	id: string;
+	text: string;
+	tags: string[];
+	pinned: boolean;
+	createdAt: number;
+	updatedAt: number;
+}
+
+/** The memory store, flattened for the page (no functions, no source objects). */
+export interface MemoryView {
+	dir: string;
+	file: string;
+	profileFile: string;
+	profile: string;
+	facts: MemoryFactView[];
+	problems: string[];
+}
+
+/** What the console asks memory to do. */
+export type MemorySaveRequest =
+	| { action: "save"; text: string; tags?: string[]; pinned?: boolean; id?: string }
+	| { action: "delete"; id: string }
+	| { action: "pin"; id: string; pinned: boolean }
+	| { action: "profile"; profile: string };
+
 export interface AdminDeps {
 	cwd: string;
 	adminPage: string;
@@ -196,6 +223,14 @@ export interface AdminDeps {
 	skillsState?: () => Promise<SkillCatalog>;
 	/** Saves or deletes one skill; returns the fresh catalog so the page redraws once. */
 	saveSkills?: (operation: SkillSaveRequest) => Promise<{ ok: true; catalog: SkillCatalog } | { ok: false; error: string }>;
+	/**
+	 * Long-term memory: facts and the user profile. The page and the model's
+	 * `remember`/`recall`/`forget` tools read and write the same files under
+	 * `~/.steve/memory`, so a fact added here is in the next prompt.
+	 */
+	memoryState?: () => Promise<MemoryView>;
+	/** Adds, updates, deletes or pins one fact, or rewrites the profile. */
+	memorySave?: (request: MemorySaveRequest) => Promise<{ ok: true; memory: MemoryView } | { ok: false; error: string }>;
 	/**
 	 * pi extensions and their load status. Absent when the entry does not host
 	 * them; the console then shows why instead of an empty list that looks broken.
@@ -422,6 +457,41 @@ function readSkillOperation(body: Record<string, unknown>): { request: SkillSave
 			body: typeof body.body === "string" ? body.body : "",
 		},
 	};
+}
+
+/** Parses the memory page's action; problems are 400s, not exceptions. */
+function readMemoryOperation(body: Record<string, unknown>): { request: MemorySaveRequest } | { error: string } {
+	const action = asString(body.action);
+	if (action === "save") {
+		const text = asString(body.text);
+		if (text === "") return { error: "text 不能为空" };
+		const rawTags = Array.isArray(body.tags)
+			? body.tags.filter((tag): tag is string => typeof tag === "string")
+			: typeof body.tags === "string"
+				? body.tags.split(/[,，、]/).map((tag) => tag.trim()).filter((tag) => tag !== "")
+				: undefined;
+		const id = asString(body.id);
+		return {
+			request: {
+				action: "save",
+				text,
+				...(rawTags !== undefined ? { tags: rawTags } : {}),
+				...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+				...(id !== "" ? { id } : {}),
+			},
+		};
+	}
+	if (action === "delete" || action === "pin") {
+		const id = asString(body.id);
+		if (id === "") return { error: "id 不能为空" };
+		if (action === "pin") return { request: { action: "pin", id, pinned: body.pinned !== false } };
+		return { request: { action: "delete", id } };
+	}
+	if (action === "profile") {
+		if (typeof body.profile !== "string") return { error: "profile 必须是字符串" };
+		return { request: { action: "profile", profile: body.profile } };
+	}
+	return { error: "action 必须是 save、delete、pin 或 profile" };
 }
 
 /** The trigger table lives next to the other global config: `~/.steve/watch.json`. */
@@ -1779,6 +1849,58 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 						: `[admin] skill ${operation.request.name} saved, the next message sees ${result.catalog.skills.length} skill(s)`,
 				);
 				exchange.json(200, { ok: true, restartRequired: false, ...result.catalog });
+			},
+		},
+		{
+			method: "GET",
+			path: `${ADMIN_API}/memory`,
+			handle: async (exchange) => {
+				if (deps.memoryState === undefined) {
+					exchange.json(200, { ok: true, unavailable: "this entry point does not manage memory", facts: [], profile: "", problems: [], dir: "", file: "", profileFile: "" });
+					return;
+				}
+				try {
+					exchange.json(200, { ok: true, ...(await deps.memoryState()), restartRequired: false });
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+				}
+			},
+		},
+		{
+			method: "POST",
+			path: `${ADMIN_API}/memory/save`,
+			handle: async (exchange) => {
+				if (deps.memorySave === undefined) {
+					fail(exchange, 503, "this entry point does not manage memory");
+					return;
+				}
+				let body: Record<string, unknown>;
+				try {
+					body = parseBody(exchange);
+				} catch (error) {
+					fail(exchange, 400, describe(error));
+					return;
+				}
+				const operation = readMemoryOperation(body);
+				if ("error" in operation) {
+					fail(exchange, 400, operation.error);
+					return;
+				}
+				let result: { ok: true; memory: MemoryView } | { ok: false; error: string };
+				try {
+					result = await deps.memorySave(operation.request);
+				} catch (error) {
+					fail(exchange, 500, describe(error));
+					return;
+				}
+				if (!result.ok) {
+					fail(exchange, 400, result.error);
+					return;
+				}
+				logger.info(
+					`[admin] memory ${operation.request.action}: ${result.memory.facts.length} fact(s), profile ${result.memory.profile.trim() === "" ? "empty" : `${result.memory.profile.length} chars`}`,
+				);
+				exchange.json(200, { ok: true, restartRequired: false, ...result.memory });
 			},
 		},
 		{
