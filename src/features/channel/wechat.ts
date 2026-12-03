@@ -9,9 +9,9 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { steveHomeDir } from "../../model/config.js";
-import { MAX_IMAGE_BYTES } from "../../model/image.js";
+import { MAX_IMAGE_BYTES, imageMimeTypeOf, type ImageInput } from "../../model/image.js";
 import {
 	buildUploadUrlRequest,
 	buildUploadUrl,
@@ -21,9 +21,14 @@ import {
 	mediaFileKey,
 	readUploadParam,
 	uploadMediaToCdn,
+	downloadMedia,
+	decodeMediaKey,
+	mediaDownloadUrl,
 	UPLOAD_URL_ENDPOINT,
+	UPLOAD_MEDIA_FILE,
 } from "../../model/wechat/media.js";
 import {
+	buildSendFileBody as buildFileBody,
 	buildSendImageBody,
 	buildSendTextBody,
 	callIlink,
@@ -38,6 +43,8 @@ import {
 	QR_STATUS_TIMEOUT_MS,
 	WechatError,
 	type WechatEvent,
+	type WechatFileRef,
+	type WechatMediaRef,
 	type WechatSession,
 } from "../../model/wechat/client.js";
 import type { Logger } from "../../types.js";
@@ -85,6 +92,12 @@ export interface WechatClient {
 	sendImage(input: { to: string; contextToken: string; filePath: string }): Promise<void>;
 	/** Shows "正在输入" while a run works. Best effort: failures are logged, not thrown. */
 	setTyping(input: { userId: string; contextToken: string; on: boolean }): Promise<void>;
+	/** Uploads a local file and sends it to the chat. */
+	sendFile(input: { to: string; contextToken: string; filePath: string }): Promise<void>;
+	/** Fetches and decrypts a picture attached to an incoming message. */
+	downloadImage(input: { ref: WechatMediaRef }): Promise<ImageInput>;
+	/** Fetches and decrypts a file attached to an incoming message. */
+	downloadFile(input: { ref: WechatFileRef }): Promise<{ name: string; bytes: Buffer }>;
 }
 
 /**
@@ -94,6 +107,12 @@ export interface WechatClient {
  * different kind of request and routinely exceeds it on a phone hotspot.
  */
 const UPLOAD_TIMEOUT_MS = 60_000;
+
+/** One media download (a phone photo is a few MB over a domestic CDN). */
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+
+/** One outbound file. 50 MB is the documented ceiling for the file channel. */
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
 /**
  * Builds the client for one logged-in session.
@@ -105,10 +124,22 @@ const UPLOAD_TIMEOUT_MS = 60_000;
  * `options.cdnBase` exists only so tests can point the upload at a local server;
  * production always uses the real CDN.
  */
-export function createWechatClient(session: WechatSession, logger?: Logger, options: { cdnBase?: string } = {}): WechatClient {
+export function createWechatClient(
+	session: WechatSession,
+	logger?: Logger,
+	options: { cdnBase?: string; fetchImpl?: typeof fetch } = {},
+): WechatClient {
 	const tickets = new Map<string, string>();
 	const base = session.baseUrl;
 	const token = session.botToken;
+
+	const download = async (ref: { encryptQueryParam: string; key: string }, fetchImpl?: typeof fetch): Promise<Buffer> =>
+		downloadMedia({
+			url: mediaDownloadUrl({ encryptedQueryParam: ref.encryptQueryParam, ...(options.cdnBase !== undefined ? { cdnBase: options.cdnBase } : {}) }),
+			key: decodeMediaKey(ref.key),
+			timeoutMs: DOWNLOAD_TIMEOUT_MS,
+			...(fetchImpl !== undefined ? { fetchImpl } : {}),
+		});
 
 	const post = async (endpoint: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> =>
 		callIlink(endpoint, payload, {
@@ -157,6 +188,52 @@ export function createWechatClient(session: WechatSession, logger?: Logger, opti
 					media: { encryptQueryParam, aesKey: aesKeyForItem(key.hex), cipherSize: ciphertext.length },
 				}),
 			);
+		},
+		async sendFile(input) {
+			clientCounter += 1;
+			const clientId = `steve-${Date.now()}-${clientCounter}`;
+			const { size } = statSync(input.filePath);
+			if (size === 0) throw new Error(`${input.filePath} is empty`);
+			if (size > MAX_FILE_BYTES) throw new Error(`${input.filePath} is ${size} bytes, above the ${MAX_FILE_BYTES}-byte limit`);
+			const raw = readFileSync(input.filePath);
+
+			const key = createMediaKey();
+			const filekey = mediaFileKey();
+			const upload = await post(
+				UPLOAD_URL_ENDPOINT,
+				buildUploadUrlRequest({ filekey, to: input.to, raw, keyHex: key.hex, mediaType: UPLOAD_MEDIA_FILE }),
+			);
+			const uploadParam = readUploadParam(upload);
+			if (uploadParam === undefined) throw new Error("getuploadurl returned no upload_param (protocol changed?)");
+			const ciphertext = encryptMedia(raw, key.key);
+			const encryptQueryParam = await uploadMediaToCdn({
+				url: buildUploadUrl({ uploadParam, filekey, ...(options.cdnBase !== undefined ? { cdnBase: options.cdnBase } : {}) }),
+				body: ciphertext,
+				timeoutMs: UPLOAD_TIMEOUT_MS,
+			});
+			await post(
+				SEND_MESSAGE_ENDPOINT,
+				buildFileBody({
+					to: input.to,
+					contextToken: input.contextToken,
+					clientId,
+					media: { encryptQueryParam, aesKey: aesKeyForItem(key.hex) },
+					fileName: basename(input.filePath),
+					size,
+				}),
+			);
+		},
+		async downloadImage(input) {
+			const bytes = await download(input.ref, options.fetchImpl);
+			const mimeType = imageMimeTypeOf(bytes);
+			if (mimeType === undefined) {
+				throw new Error("图片格式无法识别（只支持 png/jpeg/gif/webp）");
+			}
+			return { mimeType, data: bytes.toString("base64") };
+		},
+		async downloadFile(input) {
+			const bytes = await download(input.ref, options.fetchImpl);
+			return { name: input.ref.name, bytes };
 		},
 		async setTyping(input) {
 			const key = `${input.userId}`;

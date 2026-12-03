@@ -17,6 +17,10 @@
 - HTTP 回调（`--feishu`）：需要公网可达，先验证 URL（challenge），回调免 Bearer token，3 秒内 ACK。
 - 长连接（`--feishu-long`）：本机即可，靠 `appId` / `appSecret` 主动连；断线后重新发现并重连；凭证错误只尝试一次即停止（fatal），不影响 HTTP 服务。
 
+**收消息先点 OK**：飞书没有已读回执，收到消息后立即给原消息点一个 `OK` 表情（best effort，失败只记日志），让用户知道机器人已经拿到这条。
+
+**出站附件**：`send_feishu_image` 与 `send_feishu_file` 两个按次注册的工具——先 `multipart` 上传素材（图片 10 MB、文件 30 MB），拿 `image_key`/`file_key` 再发消息；同样支持 `caption`，发成功后不再补文本。
+
 **渲染是两套**：结构化回答（表格、标题、代码）走 `post`，散文走 `text`；含代码的卡片升到卡片 JSON 2.0 并把围栏拆成 `code_block` 元素，老租户拒绝 2.0（错误码 `200621`）时自动降级 1.0。
 
 **去重与映射**：按 `event_id` 去重；chat 先查 `~/.steve/bindings.json` 的绑定，没有绑定才落到
@@ -25,6 +29,12 @@ stream，但 `/new`、控制台改绑、或把两个渠道绑到同一条流都�
 [sessions.md](./sessions.md)）。
 
 **图片**：走 `messages/{id}/resources/{key}`，超过 2 MiB 按 Range 分块取回；`LLM_IMAGES=1` 才真的进 provider payload；日志里只存 `blob:<sha256>` 引用。
+
+**引用**：回复/引用某条消息时回调带 `parent_id`，用 `GET /im/v1/messages/{id}` 取回被引用消息的文本（text/post/file/image 各取一个短描述），拼成 `[引用消息] …` 放进提示词；拉不到（缺 `im:message:readonly`）只记日志，不影响这一轮。
+
+**文件**：`message_type: "file"` 的内容是 `{file_key, file_name}`，同样从 resources 端点按 `type=file` 取回，
+写到 `<工作区>/.steve-inbox/feishu/<日期>/<文件名>`（重名自动加序号），然后把路径写进这一轮的提示词——
+文件不进 provider payload，交给 agent 自己的 `read_file` / `run_command` 去读，50 MB 上限。
 
 ## 微信 ClawBot
 
@@ -43,11 +53,24 @@ stream，但 `/new`、控制台改绑、或把两个渠道绑到同一条流都�
 
 **过期与失败**：`-14` 抛 `WechatSessionExpired` 并提示重新登录；网络失败重试而不是退出。
 
+**收图**：type-2 `image_item` 的 `media.encrypt_query_param` 指向 CDN 密文，key 可能是 `image_item.aeskey`（裸 hex）
+或 `media.aes_key`（base64，可能套着一层 hex），`decodeMediaKey` 三种都认；`GET .../c2c/download?encrypted_query_param=…`
+取回后用 AES-128-ECB 解密，按文件头判 png/jpeg/gif/webp，再走和飞书同一套 `checkImages`（白名单 + 10 MB）。
+
+**收引用**：item 上的 `ref_msg` 带 `title` 与被引用 item，文字引用会拼成 `[引用消息] <原文>` 放进这一轮提示词；图片/文件引用只有标题摘要。
+
+**收文件**：type-4 `file_item` 带 `media`、`file_name`、`len`，同样解密后写到
+`<工作区>/.steve-inbox/wechat/<日期>/<文件名>`，提示词里告诉 agent 路径；和发图共用 `media.ts` 的 key/加解密实现。
+
+**发文件**：同一条链路，只是 `getuploadurl` 的 `media_type` 是 3、item 是 type-4 `file_item`（带 `file_name` 与明文 `len`，不带 `mid_size`），上限 50 MB；工具 `send_wechat_file`。
+
 **发图**：三步，最后一步才是 `sendmessage`——先向 `getuploadurl` 要一个一次性 CDN 槽位（带上明文的 md5、大小和 16 字节 hex key），本地 AES-128-ECB + PKCS7 加密后 POST 到 CDN，再用响应头 `x-encrypted-param` 拼出 type-2 图片 item。入口在微信消息触发的 run 里挂一个 `send_wechat_image` 工具（和 `send_feishu_card` 一样按次注册，只能回给这条消息的会话），发成功之后不再补发文本回复；有 `caption` 时先发文字再发图，因为协议里一条消息放一个 item。图片校验复用 `src/model/image.ts` 的白名单和 10 MB 上限，另外要求落在工作区内。
 
 ## 共同的约定
 
 - **渠道层不做业务判断**：要不要回复、回什么，全部走功能层的流与 worker；协议层只做「翻译」。
-- **图片走同一条缝**：格式白名单、10 MB 上限在 `src/model/image.ts`，命令行 / 飞书 / ACP 共用。
+- **图片走同一条缝**：格式白名单、10 MB 上限在 `src/model/image.ts`，命令行 / 飞书 / 微信 / ACP 共用。
+- **文件落工作区**：聊天里收到的文件不塞进模型上下文，而是存到 `<工作区>/.steve-inbox/<渠道>/<日期>/` 并把路径写进提示词，agent 用文件工具自己读。
+- **收件目录自动清理**：serve 启动后每 6 小时扫一次 `.steve-inbox`，删掉 14 天前的文件、顺手删空的日期/渠道目录（`src/features/channel/inbox.ts`）；单次 `readdir` 遍历，成本跟收到的文件数成正比，不常驻定时器、不留索引。
 - **审批三处可答**：控制台、飞书、微信都能回答同一个审批（`src/features/approval/broker.ts` + `src/features/approval/channels.ts`），见 [permissions.md](./permissions.md)。
 - **stdout 纪律**只约束 stdio 模式的 ACP；渠道进程的日志照常走 `~/.steve/logs`。

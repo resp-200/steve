@@ -57,6 +57,21 @@ export function modelSupportsImages(input: readonly string[] | undefined): boole
 	return input?.includes("image") ?? false;
 }
 
+/**
+ * MIME type of an image by its magic bytes.
+ *
+ * Channels that hand over raw bytes (WeChat media, uploaded files) never get to
+ * see a filename, so the provider's declared type has to come from the header.
+ */
+export function imageMimeTypeOf(bytes: Uint8Array): string | undefined {
+	const starts = (...prefix: readonly number[]): boolean => prefix.every((byte, index) => bytes[index] === byte);
+	if (starts(0x89, 0x50, 0x4e, 0x47)) return "image/png";
+	if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
+	if (starts(0x47, 0x49, 0x46, 0x38)) return "image/gif";
+	if (starts(0x52, 0x49, 0x46, 0x46) && bytes.length >= 12 && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "image/webp";
+	return undefined;
+}
+
 /** Decoded size of a base64 payload, without decoding it. */
 export function base64Bytes(data: string): number {
 	const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;

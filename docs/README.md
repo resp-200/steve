@@ -24,6 +24,7 @@
 | [serve.md](./serve.md) | 常驻服务 | `steve-serve` HTTP/SSE、watch 触发器、后台审批；`steve start/stop`、退出码 75 |
 | [channels.md](./channels.md) | 消息渠道 | 飞书机器人（回调 / 长连接 / 卡片）与微信 ClawBot |
 | [personal-agent.md](./personal-agent.md) | Personal Agent | 事件总线、运行执行器、状态折叠、按受众投影、主动 Watch（技术方案与实施记录） |
+| [personal-agent-lessons.md](./personal-agent-lessons.md) | 踩坑与解法 | 进程/配置/会话/无人值守/可观测/渠道/扩展/发布八类真实故障的根因、修法与检查清单 |
 | [decisions.md](./decisions.md) | 决策记录 | 「看起来可以更简单但没这么做」的决定：决策 / 原因 / 代价 |
 | [roadmap.md](./roadmap.md) | 接下来 | 按插件化判据排出的待办与状态 |
 

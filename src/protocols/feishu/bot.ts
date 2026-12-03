@@ -11,6 +11,8 @@
  * a local fake.
  */
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import { toCardV1, type FeishuCard } from "../../model/feishu/card.js";
 import { buildPostContent, looksLikeMarkdown, MAX_MESSAGE_CHARS, splitMessage, stripMarkdown } from "../../model/feishu/markdown.js";
 import type { Logger } from "../../types.js";
@@ -60,6 +62,12 @@ export interface FeishuMessage {
 	 * under a different `type` depending on where the picture came from.
 	 */
 	messageType?: string;
+	/** `file_key` of a file message; the bytes come back through `downloadFile`. */
+	fileKey?: string;
+	/** Original file name Feishu reports, for a readable inbox path. */
+	fileName?: string;
+	/** The message this one replies to / quotes, when Feishu reports one. */
+	parentId?: string;
 }
 
 export interface FeishuIgnored {
@@ -323,7 +331,7 @@ export function classifyFeishuPayload(payload: Record<string, unknown>, verifica
 			: undefined;
 	if (senderType !== "user") return { kind: "ignored", reason: `sender is ${senderType}` };
 	const messageType = typeof typed.message_type === "string" ? typed.message_type : "";
-	if (messageType !== "text" && messageType !== "image" && messageType !== "post") {
+	if (messageType !== "text" && messageType !== "image" && messageType !== "post" && messageType !== "file") {
 		return { kind: "ignored", reason: `unsupported message type ${String(typed.message_type)}` };
 	}
 	if (typeof typed.message_id !== "string" || typeof typed.chat_id !== "string" || typeof typed.content !== "string") {
@@ -331,12 +339,15 @@ export function classifyFeishuPayload(payload: Record<string, unknown>, verifica
 	}
 	const rich = messageType === "post" ? postContent(typed.content, typed.mentions) : undefined;
 	const imageKeys = messageType === "image" ? imageKeysFromContent(typed.content) : (rich?.imageKeys ?? []);
+	const file = messageType === "file" ? fileContent(typed.content) : undefined;
+	const parentId = typeof (message as { parent_id?: unknown }).parent_id === "string" ? (message as { parent_id: string }).parent_id : "";
 	// An image message carries no text of its own; the model gets the pictures and
 	// an empty prompt is still a usable turn, so only a text message can be empty.
 	const text = messageType === "text" ? textFromContent(typed.content, typed.mentions) : (rich?.text ?? "");
 	if (messageType === "image" && imageKeys.length === 0) return { kind: "ignored", reason: "image message has no image_key" };
 	if (messageType === "text" && text === "") return { kind: "ignored", reason: "message has no text" };
 	if (messageType === "post" && text === "" && imageKeys.length === 0) return { kind: "ignored", reason: "rich text message has no text or image" };
+	if (messageType === "file" && file === undefined) return { kind: "ignored", reason: "file message has no file_key" };
 	return {
 		kind: "message",
 		eventId,
@@ -348,7 +359,36 @@ export function classifyFeishuPayload(payload: Record<string, unknown>, verifica
 		text,
 		...(imageKeys.length > 0 ? { imageKeys } : {}),
 		messageType,
+		...(file !== undefined ? { fileKey: file.fileKey, ...(file.fileName !== undefined ? { fileName: file.fileName } : {}) } : {}),
+		...(parentId !== "" ? { parentId } : {}),
 	};
+}
+
+/** Best-effort one-line text of an arbitrary message payload. */
+function messageTextOf(msgType: string, content: string): string {
+	if (msgType === "text") return textFromContent(content, undefined);
+	if (msgType === "post") return postContent(content, undefined).text;
+	if (msgType === "file") {
+		const file = fileContent(content);
+		return file?.fileName !== undefined ? `[文件] ${file.fileName}` : "[文件]";
+	}
+	if (msgType === "image") return "[图片]";
+	return "";
+}
+
+/** One `file` message's `{file_key, file_name}` content. */
+function fileContent(content: string): { fileKey: string; fileName?: string } | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		return undefined;
+	}
+	if (parsed === null || typeof parsed !== "object") return undefined;
+	const record = parsed as Record<string, unknown>;
+	const fileKey = record.file_key;
+	if (typeof fileKey !== "string" || fileKey === "") return undefined;
+	return { fileKey, ...(typeof record.file_name === "string" && record.file_name !== "" ? { fileName: record.file_name } : {}) };
 }
 
 export interface FeishuClient {
@@ -369,6 +409,25 @@ export interface FeishuClient {
 	 * not enough to read it back.
 	 */
 	downloadImage(imageKey: string, hint: ImageSourceHint): Promise<{ mimeType: string; data: string }>;
+	/**
+	 * Fetches one `file_key` as bytes. Files are not handed to the model directly;
+	 * the caller writes them to disk and tells the agent where they are.
+	 */
+	downloadFile(fileKey: string, hint: ImageSourceHint, fileName?: string): Promise<{ name: string; bytes: Buffer }>;
+	/** Reads one message's text, for the `parent_id` of a quote. */
+	getMessageText(messageId: string): Promise<string | undefined>;
+	/** Uploads a local picture and sends it to a chat. */
+	sendImage(chatId: string, filePath: string): Promise<void>;
+	/** Uploads a local file and sends it to a chat (30 MB Feishu ceiling). */
+	sendFile(chatId: string, filePath: string): Promise<void>;
+	/**
+	 * Reacts to a message with one emoji, e.g. "OK".
+	 *
+	 * Feishu sends no read receipt; a reaction is the cheapest honest signal that
+	 * the bot has picked the message up. Best effort by contract — a reaction
+	 * failing must never take a reply down with it.
+	 */
+	addReaction(messageId: string, emojiType?: string): Promise<void>;
 }
 
 /**
@@ -525,6 +584,33 @@ export function createFeishuClient(config: FeishuConfig): FeishuClient {
 		return await pending;
 	};
 
+	/** Multipart upload: `im/v1/images` and `im/v1/files` take form data, not JSON. */
+	const uploadMultipart = async (path: string, form: FormData): Promise<Record<string, unknown>> => {
+		const token = await tenantToken();
+		let response: Response;
+		try {
+			response = await doFetch(`${base}${path}`, {
+				method: "POST",
+				headers: { Authorization: `Bearer ${token}` },
+				body: form,
+			});
+		} catch (error) {
+			throw new FeishuError(502, `cannot reach Feishu: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		const raw = await response.text();
+		let payload: Record<string, unknown>;
+		try {
+			payload = raw === "" ? {} : (JSON.parse(raw) as Record<string, unknown>);
+		} catch {
+			throw new FeishuError(502, `Feishu returned non-JSON (${response.status}): ${raw.slice(0, 200)}`);
+		}
+		const code = typeof payload.code === "number" ? payload.code : undefined;
+		if (!response.ok || (code !== undefined && code !== 0)) {
+			throw new FeishuError(502, `Feishu API ${path} failed: ${String(payload.msg ?? response.statusText)}`, code);
+		}
+		return payload;
+	};
+
 	const send = async (path: string, body: Record<string, unknown>): Promise<void> => {
 		const token = await tenantToken();
 		await request(path, {
@@ -611,6 +697,52 @@ export function createFeishuClient(config: FeishuConfig): FeishuClient {
 				return { mimeType, data: bytes.toString("base64") };
 			}
 		},
+		async sendImage(chatId, filePath) {
+			const { size } = statSync(filePath);
+			if (size === 0) throw new Error(`${filePath} is empty`);
+			if (size > 10 * 1024 * 1024) throw new Error(`${filePath} is ${size} bytes, above the 10 MB image limit`);
+			const form = new FormData();
+			form.append("image_type", "message");
+			form.append("image", new Blob([readFileSync(filePath)]), basename(filePath));
+			const uploaded = await uploadMultipart("/open-apis/im/v1/images", form);
+			const data = typeof uploaded.data === "object" && uploaded.data !== null ? (uploaded.data as Record<string, unknown>) : {};
+			const imageKey = typeof data.image_key === "string" ? data.image_key : undefined;
+			if (imageKey === undefined) throw new FeishuError(502, "Feishu image upload returned no image_key");
+			await send("/open-apis/im/v1/messages?receive_id_type=chat_id", {
+				receive_id: chatId,
+				msg_type: "image",
+				content: JSON.stringify({ image_key: imageKey }),
+			});
+			log(`feishu: image sent to ${chatId}`);
+		},
+		async sendFile(chatId, filePath) {
+			const { size } = statSync(filePath);
+			if (size === 0) throw new Error(`${filePath} is empty`);
+			if (size > 30 * 1024 * 1024) throw new Error(`${filePath} is ${size} bytes, above the 30 MB file limit`);
+			const form = new FormData();
+			form.append("file_type", "stream");
+			form.append("file_name", basename(filePath));
+			form.append("file", new Blob([readFileSync(filePath)]), basename(filePath));
+			const uploaded = await uploadMultipart("/open-apis/im/v1/files", form);
+			const data = typeof uploaded.data === "object" && uploaded.data !== null ? (uploaded.data as Record<string, unknown>) : {};
+			const fileKey = typeof data.file_key === "string" ? data.file_key : undefined;
+			if (fileKey === undefined) throw new FeishuError(502, "Feishu file upload returned no file_key");
+			await send("/open-apis/im/v1/messages?receive_id_type=chat_id", {
+				receive_id: chatId,
+				msg_type: "file",
+				content: JSON.stringify({ file_key: fileKey }),
+			});
+			log(`feishu: file sent to ${chatId}`);
+		},
+		async addReaction(messageId, emojiType = "OK") {
+			try {
+				await send(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
+					reaction_type: { emoji_type: emojiType },
+				});
+			} catch (error) {
+				log(`feishu: reaction ${emojiType} on ${messageId} failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		},
 		async replyCard(messageId, card) {
 			// Cards are not clamped: the builder caps the body, and truncating JSON
 			// would produce a card Feishu cannot parse.
@@ -627,6 +759,43 @@ export function createFeishuClient(config: FeishuConfig): FeishuClient {
 				await send(path, { msg_type: "interactive", content: JSON.stringify(v1) });
 			}
 			log(`feishu: replied with a card to message ${messageId}`);
+		},
+		async getMessageText(messageId) {
+			const token = await tenantToken();
+			// `GET /im/v1/messages/{id}` returns the message the parent id names; the
+			// caller treats a failure as "no quote" rather than a broken turn.
+			const payload = await request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
+				method: "GET",
+				headers: { Authorization: `Bearer ${token}` },
+			});
+			const data = payload.data;
+			if (data === null || typeof data !== "object") return undefined;
+			const items = (data as { items?: unknown }).items;
+			if (!Array.isArray(items) || items.length === 0) return undefined;
+			const first = items[0];
+			if (first === null || typeof first !== "object") return undefined;
+			const msgType = typeof (first as { msg_type?: unknown }).msg_type === "string" ? (first as { msg_type: string }).msg_type : "";
+			const body = (first as { body?: unknown }).body;
+			const content = body !== null && typeof body === "object" && typeof (body as { content?: unknown }).content === "string" ? (body as { content: string }).content : "";
+			const text = messageTextOf(msgType, content);
+			return text === "" ? undefined : text;
+		},
+		async downloadFile(fileKey, hint, fileName) {
+			const token = await tenantToken();
+			const url = `${base}/open-apis/im/v1/messages/${encodeURIComponent(hint.messageId)}/resources/${encodeURIComponent(fileKey)}?type=file`;
+			let response: Response;
+			try {
+				response = await doFetch(url, { method: "GET", headers: { Authorization: `Bearer ${token}` } });
+			} catch (error) {
+				throw new FeishuError(502, `cannot reach Feishu for file ${fileKey}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+			if (!response.ok) {
+				const detail = (await response.text()).slice(0, 300);
+				log(`feishu: file fetch ${url} -> ${response.status}${detail === "" ? "" : `: ${detail}`}`);
+				throw new FeishuError(502, `Feishu file ${fileKey} download failed: HTTP ${response.status}: ${detail}`);
+			}
+			const bytes = Buffer.from(await response.arrayBuffer());
+			return { name: fileName !== undefined && fileName !== "" ? fileName : "文件", bytes };
 		},
 	};
 }
