@@ -112,7 +112,7 @@ import {
 	wechatSessionPath,
 	writeWechatSession,
 } from "../features/channel/wechat.js";
-import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat/client.js";
+import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent, type WechatIncoming } from "../model/wechat/client.js";
 import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service/pidfile.js";
 import { RESTART_EXIT_CODE, runSupervised } from "./supervisor.js";
 import type { McpServerStatus, WorkspaceAccess } from "../types.js";
@@ -1281,14 +1281,36 @@ async function main(): Promise<void> {
 				cardSent = true;
 			},
 		});
-		/** Reads the quoted message's text; a quote that cannot be read must not break the turn. */
-		const feishuQuoted = async (quoted: FeishuMessage): Promise<string> => {
-			if (quoted.parentId === undefined || feishuClient === undefined) return "";
+		/** Vets quoted pictures the same way as the message's own: cap, format, model support. */
+		const quoteImages = (downloaded: { mimeType: string; data: string }[]): ImageInput[] => {
+			if (!modelSupportsImages(config.model.input)) {
+				log("feishu: quoted images skipped: the model is configured as text-only");
+				return [];
+			}
+			const checked = checkImages(downloaded.map((image, index) => ({ ...image, label: downloaded.length > 1 ? `引用里的第 ${index + 1} 张图片` : "引用里的图片" })));
+			if (!checked.ok) {
+				log(`feishu: quoted images refused: ${checked.reason}`);
+				return [];
+			}
+			return checked.images;
+		};
+
+		/**
+		 * Reads the quoted message and the reply chain behind it.
+		 *
+		 * Pictures inside the quote are fetched too: a user who quotes a screenshot
+		 * expects the model to look at it, not read "[图片]". A quote that cannot
+		 * be read must never break the turn.
+		 */
+		const feishuQuoted = async (quoted: FeishuMessage): Promise<{ text: string; images: ImageInput[] }> => {
+			if (quoted.parentId === undefined || feishuClient === undefined) return { text: "", images: [] };
 			try {
-				return (await feishuClient.getMessageText(quoted.parentId)) ?? "";
+				const context = await feishuClient.getQuotedContext(quoted.parentId);
+				const images = context.images.length === 0 ? [] : quoteImages(context.images);
+				return { text: context.text, images };
 			} catch (error) {
 				log(`feishu: quote ${quoted.parentId} not readable: ${error instanceof Error ? error.message : String(error)}`);
-				return "";
+				return { text: "", images: [] };
 			}
 		};
 
@@ -1312,7 +1334,7 @@ async function main(): Promise<void> {
 		// An image or file message has no text of its own; the attachment carries the question.
 		const spoken = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : files.note !== "" ? "请处理我发的文件。" : "";
 		const text = [
-			quote === "" ? "" : `[引用消息] ${quote}`,
+			quote.text === "" ? "" : `[引用消息] ${quote.text}`,
 			files.note === "" ? spoken : `${spoken}\n\n${files.note}`,
 		]
 			.filter((part) => part !== "")
@@ -1349,12 +1371,13 @@ async function main(): Promise<void> {
 				imageSent = true;
 			},
 		});
+		const runImages = [...pictures.images, ...quote.images];
 		const submitted = await worker.submit(
 			streamId,
 			{
 				// `/new` is handled before this point, so the input is the message.
 				text,
-				...(pictures.images.length > 0 ? { images: pictures.images } : {}),
+				...(runImages.length > 0 ? { images: runImages } : {}),
 				scene: "feishu",
 				extraTools: [cardTool, feishuImageTool, feishuFileTool],
 				onBusy: "steer",
@@ -1715,7 +1738,18 @@ async function main(): Promise<void> {
 			return;
 		}
 		const spoken = event.text !== "" ? event.text : attachments.images.length > 0 ? "请看这张图片。" : attachments.note !== "" ? "请处理我发的文件。" : "";
-		const quoted = event.quoted === undefined ? "" : `[引用消息] ${event.quoted.text ?? event.quoted.title ?? "一条消息"}`;
+		// Read the quote the way cc-connect does: title plus the quoted item, straight
+		// out of ref_msg. When the quoted message is the bot's own reply, iLink sends
+		// only an id and a timestamp — nothing to read — so say that instead of
+		// dropping the reference silently.
+		const quoted =
+			event.quoted === undefined
+				? ""
+				: event.quoted.text !== undefined && event.quoted.text !== ""
+					? `[引用消息] ${event.quoted.text}`
+					: event.quoted.title !== undefined && event.quoted.title !== ""
+						? `[引用消息] ${event.quoted.title}`
+						: "[引用消息（微信只传来引用指针，没带被引用内容）]";
 		const text = [quoted, attachments.note === "" ? spoken : `${spoken}\n\n${attachments.note}`].filter((part) => part !== "").join("\n\n");
 		const submitted = await worker.submit(
 			streamId,
@@ -1746,6 +1780,49 @@ async function main(): Promise<void> {
 		}
 		const events = await log2.read(streamId, from + 1);
 		await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: composeFeishuReply(events, terminal) });
+	};
+
+	// ClawBot splits one WeChat send into separate updates: the text and the file
+	// attached to it arrive a second apart. Submitting each on its own runs the
+	// agent twice for one intent and sends two answers, so a short window merges
+	// them before the run starts. Long enough to catch the split, short enough
+	// that a deliberate follow-up still feels like a follow-up.
+	const WECHAT_MERGE_MS = 1_200;
+	let pendingWechat: WechatIncoming | undefined;
+	let pendingWechatTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const mergeWechatEvent = (first: WechatIncoming, next: WechatIncoming): WechatIncoming => {
+		const images = [...(first.images ?? []), ...(next.images ?? [])];
+		const files = [...(first.files ?? []), ...(next.files ?? [])];
+		return {
+			...first,
+			text: [first.text, next.text].filter((part) => part !== "").join("\n"),
+			...(images.length > 0 ? { images } : {}),
+			...(files.length > 0 ? { files } : {}),
+			...(first.quoted !== undefined ? { quoted: first.quoted } : next.quoted !== undefined ? { quoted: next.quoted } : {}),
+			...(first.rawQuote !== undefined ? { rawQuote: first.rawQuote } : next.rawQuote !== undefined ? { rawQuote: next.rawQuote } : {}),
+		};
+	};
+
+	const answerWechat = (event: WechatIncoming): void => {
+		void replyToWechat(event)
+			.catch((error: unknown) => {
+				log(`wechat: could not answer ${event.messageId}: ${error instanceof Error ? error.message : String(error)}`);
+			})
+			.finally(() => {
+				if (wechatClient !== undefined) void wechatClient.setTyping({ userId: event.userId, contextToken: event.contextToken, on: false });
+			});
+	};
+
+	const scheduleWechat = (event: WechatIncoming): void => {
+		pendingWechat = pendingWechat === undefined ? event : mergeWechatEvent(pendingWechat, event);
+		if (pendingWechatTimer !== undefined) clearTimeout(pendingWechatTimer);
+		pendingWechatTimer = setTimeout(() => {
+			pendingWechatTimer = undefined;
+			const merged = pendingWechat;
+			pendingWechat = undefined;
+			if (merged !== undefined) answerWechat(merged);
+		}, WECHAT_MERGE_MS);
 	};
 
 	const handleWechatEvent = (event: WechatEvent): void => {
@@ -1804,6 +1881,11 @@ async function main(): Promise<void> {
 				const oldest = seenWechatMessages.values().next().value;
 				if (oldest !== undefined) seenWechatMessages.delete(oldest);
 			}
+		}
+		if (event.kind === "message") {
+			if (event.rawQuote !== undefined) log(`wechat: quote payload not recognised: ${event.rawQuote}`);
+			scheduleWechat(event);
+			return;
 		}
 		void replyToWechat(event)
 			.catch((error: unknown) => {

@@ -158,6 +158,75 @@ function wire() {
 	const quoted = quoteUpdate.events.find((event) => event.kind === "message");
 	check("引用消息带出被引用正文", quoted?.quoted?.text === "会议纪要初稿已完成。", JSON.stringify(quoted?.quoted));
 	check("引用消息保留自己的正文", quoted?.text === "请继续补充这一条。", String(quoted?.text));
+	/* 兼容变体：有的客户端把 ref_msg 嵌在 text_item 里 */
+	const nestedQuote = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-2",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [{ type: 1, text_item: { text: "这条呢？", ref_msg: { message_item: { type: 1, text_item: { text: "被引用的旧消息" } } } } }],
+			},
+		],
+	});
+	const nested = nestedQuote.events.find((event) => event.kind === "message");
+	check("ref_msg 嵌在 text_item 里也能读到", nested?.quoted?.text === "被引用的旧消息", JSON.stringify(nested?.quoted));
+
+	/* 认不出的引用要留下原始载荷，而不是静默丢掉 */
+	const mysteryQuote = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-3",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [{ type: 1, text_item: { text: "认得出吗" }, quote: { snapshot: "未知结构" } }],
+			},
+		],
+	});
+	const mystery = mysteryQuote.events.find((event) => event.kind === "message");
+	check("认不出的引用字段会被记下来", typeof mystery?.rawQuote === "string" && mystery.rawQuote.includes("snapshot"), String(mystery?.rawQuote));
+
+	/* 引用 bot 消息时微信只给 msg_id，没有正文：id 要留下，调用方才能回查 */
+	const refOnly = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-4",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [
+					{
+						type: 1,
+						text_item: { text: "这个引用能看到吗" },
+						ref_msg: { message_item: { type: 0, msg_id: "7534438148392364936" } },
+					},
+				],
+			},
+		],
+	});
+	const refOnlyEvent = refOnly.events.find((event) => event.kind === "message");
+	check("引用只有 msg_id 时也记下引用 id", refOnlyEvent?.quoted?.refId === "7534438148392364936", JSON.stringify(refOnlyEvent?.quoted));
+	check("引用只有 msg_id 时不编造正文", refOnlyEvent?.quoted?.text === undefined && refOnlyEvent?.quoted?.title === undefined, JSON.stringify(refOnlyEvent?.quoted));
+
+	/* 引用 bot 消息时还带 create_time_ms：没有正文时靠它按时间回查我们发过的话 */
+	const refTimed = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-5",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [{ type: 1, text_item: { text: "再引用一次" }, ref_msg: { message_item: { type: 0, msg_id: "99", create_time_ms: 1796350038000 } } }],
+			},
+		],
+	});
+	const refTimedEvent = refTimed.events.find((event) => event.kind === "message");
+	check("引用带上被引用消息的创建时间", refTimedEvent?.quoted?.refAt === 1796350038000, String(refTimedEvent?.quoted?.refAt));
+
+
+
 	check("a message without context_token is ignored, not answered", parsed.events.some((event) => event.kind === "ignored" && event.reason.includes("m5")), JSON.stringify(parsed.events));
 	check("the server cursor is returned", parsed.cursor === "buf-2");
 

@@ -373,7 +373,76 @@ function messageTextOf(msgType: string, content: string): string {
 		return file?.fileName !== undefined ? `[文件] ${file.fileName}` : "[文件]";
 	}
 	if (msgType === "image") return "[图片]";
+	if (msgType === "interactive") return cardPlainText(content);
+	if (msgType === "audio") return "[语音]";
+	if (msgType === "media") {
+		const media = fileContent(content);
+		return media?.fileName !== undefined ? `[视频] ${media.fileName}` : "[视频]";
+	}
+	if (msgType === "merge_forward") return "[合并转发]";
+	if (msgType === "sticker") return "[表情]";
+	if (msgType === "share_chat" || msgType === "share_user") return "[名片]";
 	return "";
+}
+
+/**
+ * Pulls the readable strings out of a card payload.
+ *
+ * Card JSON has two shapes in the wild (1.0 `title`/`elements`, 2.0 `body`)
+ * and both keep human text under `text`, `content` or `title`; walking the
+ * payload for those keys covers cards this bot did not author, which is the
+ * only kind that shows up in a quote.
+ */
+function cardPlainText(content: string): string {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		return "";
+	}
+	const parts: string[] = [];
+	const seen = new Set<string>();
+	const visit = (value: unknown, key: string, depth: number): void => {
+		if (depth > 8 || value === null || value === undefined) return;
+		if (typeof value === "string") {
+			const trimmed = value.trim();
+			if ((key === "text" || key === "content" || key === "title") && trimmed !== "" && !seen.has(trimmed)) {
+				seen.add(trimmed);
+				parts.push(trimmed);
+			}
+			return;
+		}
+		if (typeof value !== "object") return;
+		if (Array.isArray(value)) {
+			for (const entry of value) visit(entry, key, depth + 1);
+			return;
+		}
+		for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) visit(child, childKey, depth + 1);
+	};
+	visit(parsed, "", 0);
+	return parts.join(" ").slice(0, 800);
+}
+
+/** One message of a reply chain, as much as the read API exposes. */
+interface QuotedItem {
+	msgType: string;
+	content: string;
+	senderType: string;
+	parentId?: string;
+	imageKey?: string;
+}
+
+/** The `image_key` of an `image` message, when the content parses. */
+function imageKeyOf(content: string): string | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		return undefined;
+	}
+	if (parsed === null || typeof parsed !== "object") return undefined;
+	const key = (parsed as { image_key?: unknown }).image_key;
+	return typeof key === "string" && key !== "" ? key : undefined;
 }
 
 /** One `file` message's `{file_key, file_name}` content. */
@@ -416,6 +485,16 @@ export interface FeishuClient {
 	downloadFile(fileKey: string, hint: ImageSourceHint, fileName?: string): Promise<{ name: string; bytes: Buffer }>;
 	/** Reads one message's text, for the `parent_id` of a quote. */
 	getMessageText(messageId: string): Promise<string | undefined>;
+	/**
+	 * Reads the quoted message a `parent_id` names, plus the reply chain behind it
+	 * (up to `depth` hops, newest first, oldest-first in the result).
+	 *
+	 * Text messages become their text, rich posts their flattened text, cards
+	 * their readable strings, and pictures are downloaded so the model can look
+	 * at them. Files and videos stay names: downloading them here would be a
+	 * side effect the caller has not agreed to.
+	 */
+	getQuotedContext(messageId: string, depth?: number): Promise<{ text: string; images: { mimeType: string; data: string }[] }>;
 	/** Uploads a local picture and sends it to a chat. */
 	sendImage(chatId: string, filePath: string): Promise<void>;
 	/** Uploads a local file and sends it to a chat (30 MB Feishu ceiling). */
@@ -620,7 +699,39 @@ export function createFeishuClient(config: FeishuConfig): FeishuClient {
 		});
 	};
 
-	return {
+	/** One message of a reply chain, as much as the read API exposes. */
+	const readQuotedItem = async (messageId: string): Promise<QuotedItem | undefined> => {
+		const token = await tenantToken();
+		const payload = await request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}?card_msg_content_type=raw_card_content`, {
+			method: "GET",
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		const data = payload.data;
+		if (data === null || typeof data !== "object") return undefined;
+		const items = (data as { items?: unknown }).items;
+		if (!Array.isArray(items) || items.length === 0) return undefined;
+		const found = items.find((candidate) => {
+			return candidate !== null && typeof candidate === "object" && (candidate as { message_id?: unknown }).message_id === messageId;
+		});
+		const first: unknown = found ?? items[0];
+		if (first === null || typeof first !== "object") return undefined;
+		const item = first as Record<string, unknown>;
+		const body = item.body;
+		const content = body !== null && typeof body === "object" && typeof (body as { content?: unknown }).content === "string" ? (body as { content: string }).content : "";
+		const sender = item.sender;
+		const senderType = sender !== null && typeof sender === "object" && typeof (sender as { sender_type?: unknown }).sender_type === "string" ? (sender as { sender_type: string }).sender_type : "";
+		const parentId = typeof item.parent_id === "string" && item.parent_id !== "" ? item.parent_id : undefined;
+		const msgType = typeof item.msg_type === "string" ? item.msg_type : "";
+		return {
+			msgType,
+			content,
+			senderType,
+			...(parentId !== undefined ? { parentId } : {}),
+			...(msgType === "image" ? { imageKey: imageKeyOf(content) } : {}),
+		};
+	};
+
+	const client: FeishuClient = {
 		tenantToken,
 		async sendText(chatId, text) {
 			await sendReply(
@@ -780,6 +891,35 @@ export function createFeishuClient(config: FeishuConfig): FeishuClient {
 			const text = messageTextOf(msgType, content);
 			return text === "" ? undefined : text;
 		},
+		async getQuotedContext(messageId, depth = 5) {
+			const lines: string[] = [];
+			const images: { mimeType: string; data: string }[] = [];
+			const seen = new Set<string>();
+			let current: string | undefined = messageId;
+			while (current !== undefined && current !== "" && lines.length < depth && !seen.has(current)) {
+				seen.add(current);
+				let item: QuotedItem | undefined;
+				try {
+					item = await readQuotedItem(current);
+				} catch (error) {
+					log(`feishu: quote ${current} not readable: ${error instanceof Error ? error.message : String(error)}`);
+					item = undefined;
+				}
+				if (item === undefined) break;
+				const text = messageTextOf(item.msgType, item.content);
+				if (text !== "") lines.push(`${item.senderType === "app" ? "机器人" : "用户"}：${text}`);
+				if (item.imageKey !== undefined) {
+					try {
+						images.push(await client.downloadImage(item.imageKey, { messageId: current }));
+					} catch (error) {
+						log(`feishu: quoted image ${item.imageKey} not downloadable: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				current = item.parentId;
+			}
+			lines.reverse();
+			return { text: lines.join("\n"), images };
+		},
 		async downloadFile(fileKey, hint, fileName) {
 			const token = await tenantToken();
 			const url = `${base}/open-apis/im/v1/messages/${encodeURIComponent(hint.messageId)}/resources/${encodeURIComponent(fileKey)}?type=file`;
@@ -798,6 +938,7 @@ export function createFeishuClient(config: FeishuConfig): FeishuClient {
 			return { name: fileName !== undefined && fileName !== "" ? fileName : "文件", bytes };
 		},
 	};
+	return client;
 }
 
 /** Reads the bot credentials from the environment; undefined when disabled. */

@@ -30,7 +30,7 @@ stream，但 `/new`、控制台改绑、或把两个渠道绑到同一条流都�
 
 **图片**：走 `messages/{id}/resources/{key}`，超过 2 MiB 按 Range 分块取回；`LLM_IMAGES=1` 才真的进 provider payload；日志里只存 `blob:<sha256>` 引用。
 
-**引用**：回复/引用某条消息时回调带 `parent_id`，用 `GET /im/v1/messages/{id}` 取回被引用消息的文本（text/post/file/image 各取一个短描述），拼成 `[引用消息] …` 放进提示词；拉不到（缺 `im:message:readonly`）只记日志，不影响这一轮。
+**引用**：回复/引用某条消息时回调带 `parent_id`，沿 `parent_id` 往上最多取 5 层，拼成 `[引用消息]` + 每行 `说话人：内容` 放进提示词（和 cc-connect 同一套读法）。text/post/file/image 都认，卡片（interactive）会递归抽出 `text`/`content`/`title` 里的可读字符串；被引用的图片会下载下来随这一轮一起交给模型（与消息自带的图片同一套白名单/10 MB 校验，模型不支持图片时只跳过图片）。拉不到的层只记日志，不影响这一轮。
 
 **文件**：`message_type: "file"` 的内容是 `{file_key, file_name}`，同样从 resources 端点按 `type=file` 取回，
 写到 `<工作区>/.steve-inbox/feishu/<日期>/<文件名>`（重名自动加序号），然后把路径写进这一轮的提示词——
@@ -58,6 +58,8 @@ stream，但 `/new`、控制台改绑、或把两个渠道绑到同一条流都�
 取回后用 AES-128-ECB 解密，按文件头判 png/jpeg/gif/webp，再走和飞书同一套 `checkImages`（白名单 + 10 MB）。
 
 **收引用**：item 上的 `ref_msg` 带 `title` 与被引用 item，文字引用会拼成 `[引用消息] <原文>` 放进这一轮提示词；图片/文件引用只有标题摘要。
+引用**机器人自己的消息**时，iLink 只给被引用消息的 `msg_id` 和创建时间、不带正文（已实测），这一轮提示词会写
+`[引用消息（微信只传来引用指针，没带被引用内容）]`，让模型知道有引用、但不要假装读过原文。
 
 **收文件**：type-4 `file_item` 带 `media`、`file_name`、`len`，同样解密后写到
 `<工作区>/.steve-inbox/wechat/<日期>/<文件名>`，提示词里告诉 agent 路径；和发图共用 `media.ts` 的 key/加解密实现。

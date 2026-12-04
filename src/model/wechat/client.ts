@@ -84,6 +84,12 @@ export interface WechatIncoming extends WechatRecipient {
 	files?: WechatFileRef[];
 	/** The message this one quotes, when it is a reply. */
 	quoted?: WechatQuote;
+	/**
+	 * The raw payload of a message that looks like it quotes something but was
+	 * not recognised as one. Logged, never surfaced: it is how a protocol change
+	 * in the quote fields gets noticed instead of silently losing the reference.
+	 */
+	rawQuote?: string;
 }
 
 /** What a quoted message says, as far as quoting can carry it. */
@@ -92,6 +98,14 @@ export interface WechatQuote {
 	title?: string;
 	/** The quoted message's text when it was text. */
 	text?: string;
+	/**
+	 * The quoted message's id. A quote of a bot message carries only this: the
+	 * payload has no text and no title, so the reference is all that survives.
+	 * The caller can still resolve it against messages it has seen itself.
+	 */
+	refId?: string;
+	/** When the quoted message was created, in milliseconds. */
+	refAt?: number;
 }
 
 /** A media item's CDN reference: where the ciphertext is, and the key to it. */
@@ -242,8 +256,23 @@ function parseQuote(ref: unknown): WechatQuote | undefined {
 			if (typeof value === "string" && value !== "") text = value;
 		}
 	}
-	if (title === undefined && text === undefined) return undefined;
-	return { ...(title !== undefined ? { title } : {}), ...(text !== undefined ? { text } : {}) };
+	let refId: string | undefined;
+	let refAt: number | undefined;
+	const messageItem = record.message_item;
+	if (messageItem !== null && typeof messageItem === "object") {
+		const item = messageItem as Record<string, unknown>;
+		const id = item.msg_id;
+		if (typeof id === "string" && id !== "") refId = id;
+		const at = item.create_time_ms;
+		if (typeof at === "number" && Number.isFinite(at) && at > 0) refAt = at;
+	}
+	if (title === undefined && text === undefined && refId === undefined) return undefined;
+	return {
+		...(title !== undefined ? { title } : {}),
+		...(text !== undefined ? { text } : {}),
+		...(refId !== undefined ? { refId } : {}),
+		...(refAt !== undefined ? { refAt } : {}),
+	};
 }
 
 /** `media` object of an image or file item, as a usable reference. */
@@ -329,7 +358,8 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 					const text = (textItem as Record<string, unknown>).text;
 					if (typeof text === "string" && text !== "") texts.push(text);
 				}
-				quoted ??= parseQuote(entry.ref_msg);
+				// The spec puts ref_msg beside text_item; some builds nest it inside.
+				quoted ??= parseQuote(entry.ref_msg) ?? parseQuote((textItem as Record<string, unknown> | null)?.ref_msg);
 				continue;
 			}
 			if (type === 2) {
@@ -351,6 +381,12 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 		// Empty would poison the caller's dedupe set for the rest of the process.
 		const key = messageId !== "" ? messageId : messageKey(message, userId, text);
 		if (text !== "" || images.length > 0 || files.length > 0) {
+			// A message that mentions a reference but parsed as no quote is the only
+			// evidence a quote field was renamed; keep a trimmed copy for the log.
+			const rawQuote =
+				quoted === undefined && /"(ref_msg|refmsg|quote|quoted|refer|refer_msg|reply)"\s*:/.test(JSON.stringify(message))
+					? JSON.stringify(message).slice(0, 3_000)
+					: undefined;
 			events.push({
 				kind: "message",
 				messageId: key,
@@ -361,6 +397,7 @@ export function readUpdates(payload: Record<string, unknown>): { cursor?: string
 				...(images.length > 0 ? { images } : {}),
 				...(files.length > 0 ? { files } : {}),
 				...(quoted !== undefined ? { quoted } : {}),
+				...(rawQuote !== undefined ? { rawQuote } : {}),
 			});
 			continue;
 		}
