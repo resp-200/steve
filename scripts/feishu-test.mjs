@@ -201,10 +201,22 @@ function startFakeFeishu() {
 				reply(200, { code: 0, msg: "ok", tenant_access_token: TENANT_TOKEN, expire: 7200 });
 				return;
 			}
-			const quotedMatch = request.method === "GET" && request.url !== undefined ? /^\/open-apis\/im\/v1\/messages\/([^/?]+)$/.exec(request.url) : null;
+			const quotedMatch = request.method === "GET" && request.url !== undefined ? /^\/open-apis\/im\/v1\/messages\/([^/?]+)(?:\?.*)?$/.exec(request.url) : null;
 			if (quotedMatch !== null) {
 				const id = decodeURIComponent(quotedMatch[1]);
-				reply(200, { code: 0, msg: "ok", data: { items: [{ message_id: id, msg_type: "text", body: { content: JSON.stringify({ text: "会议纪要初稿已完成。" }) } }] } });
+				// A reply chain and every kind a quote can carry: text, a card, an image.
+				const quotedItems = {
+					om_parent_1: { msg_type: "text", parent_id: "om_grand_1", sender: { sender_type: "user" }, body: { content: JSON.stringify({ text: "会议纪要初稿已完成。" }) } },
+					om_grand_1: { msg_type: "text", sender: { sender_type: "user" }, body: { content: JSON.stringify({ text: "先对齐一下议程" }) } },
+					om_card_1: { msg_type: "interactive", sender: { sender_type: "app" }, body: { content: JSON.stringify({ title: "构建结果", elements: [[{ tag: "text", text: "三个测试全部通过" }]] }) } },
+					om_img_1: { msg_type: "image", sender: { sender_type: "user" }, body: { content: JSON.stringify({ image_key: "img_quote" }) } },
+				};
+				const item = quotedItems[id];
+				if (item === undefined) {
+					reply(200, { code: 230001, msg: "message not found" });
+					return;
+				}
+				reply(200, { code: 0, msg: "ok", data: { items: [{ message_id: id, ...item }] } });
 				return;
 			}
 			if (request.url !== undefined && /^\/open-apis\/im\/v1\/messages\/[^/]+\/reply$/.test(request.url)) {
@@ -1051,6 +1063,25 @@ try {
 	const quoteUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter((event) => event?.type === "user.message" && String(event.text).includes("[引用消息]")).at(-1);
 	check("引用消息：被引用的正文进了提示词", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("会议纪要初稿已完成。"), String(quoteUserMessage?.text).slice(0, 200));
 	check("引用消息：自己的正文也还在", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("按这个继续"), String(quoteUserMessage?.text).slice(0, 200));
+	check("引用消息：回复链上一句也在", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("先对齐一下议程"), String(quoteUserMessage?.text).slice(0, 260));
+	check("引用消息：链上标了说话人", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("用户：会议纪要初稿已完成。"), String(quoteUserMessage?.text).slice(0, 260));
+
+	// 引用一张卡片：卡片 JSON 里的文字要能被读出来（否则只会剩一个空引用）。
+	const beforeCardQuote = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_quote_card_1", text: "这张卡片说了啥", parentId: "om_card_1" }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeCardQuote, { label: "card quote reply", timeout: 8_000 });
+	const cardQuoteUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter((event) => event?.type === "user.message" && String(event.text).includes("这张卡片说了啥")).at(-1);
+	check("引用卡片：卡片文字进了提示词", typeof cardQuoteUserMessage?.text === "string" && cardQuoteUserMessage.text.includes("三个测试全部通过"), String(cardQuoteUserMessage?.text).slice(0, 200));
+	check("引用卡片：标成机器人说的", typeof cardQuoteUserMessage?.text === "string" && cardQuoteUserMessage.text.includes("机器人："), String(cardQuoteUserMessage?.text).slice(0, 200));
+
+	// 引用一张图片：图片要下载下来随引用一起交给模型，而不是只留一个「[图片]」。
+	fakeFeishu.images.set("img_quote", { mimeType: "image/png", bytes: Buffer.alloc(900, 4) });
+	const beforeImageQuote = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_quote_image_1", text: "这张图里是什么", parentId: "om_img_1" }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeImageQuote, { label: "image quote reply", timeout: 8_000 });
+	const imageQuoteUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter((event) => event?.type === "user.message" && String(event.text).includes("这张图里是什么")).at(-1);
+	check("引用图片：图片随引用一起发给模型", Array.isArray(imageQuoteUserMessage?.images) && imageQuoteUserMessage.images.length === 1, JSON.stringify(imageQuoteUserMessage?.images)?.slice(0, 120));
+	check("引用图片：提示词里有引用标记", typeof imageQuoteUserMessage?.text === "string" && imageQuoteUserMessage.text.includes("[引用消息]"), String(imageQuoteUserMessage?.text).slice(0, 160));
 
 	// A rich-text message carries the caption *and* the picture; both must survive
 	// parsing, or the model sees a question with no picture or a picture with no
