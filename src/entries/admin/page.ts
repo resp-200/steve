@@ -1510,15 +1510,38 @@ pre.code {
                 <th>下次触发</th>
                 <th>推送目标</th>
                 <th>上次结果</th>
+                <th>执行记录</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody id="scheduleRows">
-              <tr><td colspan="6"><div class="loading">加载中…</div></td></tr>
+              <tr><td colspan="7"><div class="loading">加载中…</div></td></tr>
             </tbody>
           </table>
         </div>
         <div class="hint-line" id="scheduleFile">配置文件：~/.steve/reminders.json</div>
+
+        <div class="card card-pad mt" id="scheduleRunsCard" hidden>
+          <div class="card-head">
+            <div>
+              <div class="card-title" id="scheduleRunsTitle">执行记录</div>
+              <div class="card-sub">每次跑完都会留一条：做了什么、用了哪些工具、写了哪些文件、是否推送成功。</div>
+            </div>
+            <button type="button" class="btn ghost small" id="scheduleRunsClose">关闭</button>
+          </div>
+          <div id="scheduleRunsBody"></div>
+        </div>
+
+        <div class="card card-pad mt" id="scheduleRunTraceCard" hidden>
+          <div class="card-head">
+            <div>
+              <div class="card-title" id="scheduleRunTraceTitle">执行轨迹</div>
+              <div class="card-sub">这一次运行里模型收到的提示词、每轮输出、调用的工具和结果。</div>
+            </div>
+            <button type="button" class="btn ghost small" id="scheduleRunTraceClose">关闭</button>
+          </div>
+          <div id="scheduleRunTraceBody"></div>
+        </div>
 
         <div class="card card-pad mt" id="scheduleFormCard" hidden>
           <form id="scheduleForm" novalidate>
@@ -1549,10 +1572,29 @@ pre.code {
                 <label for="sc-prompt">到点要做的事</label>
                 <textarea id="sc-prompt" placeholder="例如：整理今天的工作进展，并给出明天的建议。"></textarea>
               </div>
+              <div class="field full">
+                <label for="sc-plan">计划工具（一行一个，可留空）</label>
+                <textarea id="sc-plan" class="mono" rows="3" placeholder="write&#10;edit&#10;run_command"></textarea>
+                <span class="hint">执行时所有工具都可用、不会弹审批；这里只是记下这次任务预期用哪些工具，方便之后看执行记录。</span>
+              </div>
+              <div class="field">
+                <label for="sc-deliver">推送方式</label>
+                <select id="sc-deliver">
+                  <option value="none">静默执行（只留执行记录）</option>
+                  <option value="feishu">飞书</option>
+                  <option value="wechat">微信</option>
+                </select>
+                <span class="hint">选「静默执行」时结果不推送，处理范围和生成的文件会出现在下面的执行记录里。</span>
+              </div>
+              <div class="field">
+                <label for="sc-key">会话 ID（推送到聊天时必填）</label>
+                <input id="sc-key" type="text" class="mono" placeholder="飞书 chat_id 或微信 user id" autocomplete="off">
+                <span class="hint">推送到聊天时要填对方的会话 ID；不填或选静默都不会推送。</span>
+              </div>
             </div>
             <div class="form-actions">
-              <button type="submit" class="btn primary" id="scheduleSaveBtn">保存提醒</button>
-              <span class="muted small">保存即生效；点完这一步就到的提醒，会在下一分钟触发。</span>
+              <button type="submit" class="btn primary" id="scheduleSaveBtn">保存</button>
+              <span class="muted small">保存即生效；到点直接执行，不会再要求审批，做了什么会写进执行记录。</span>
             </div>
           </form>
         </div>
@@ -4929,7 +4971,7 @@ pre.code {
     var rows = byId("scheduleRows");
     if (!rows) return;
     if (!state.schedules.length) {
-      rows.innerHTML = '<tr><td colspan="6"><div class="empty">还没有提醒。可以直接对 steve 说「10 分钟后提醒我开会」，或者点右上角「新增提醒」。</div></td></tr>';
+      rows.innerHTML = '<tr><td colspan="7"><div class="empty">还没有提醒。可以直接对 steve 说「10 分钟后提醒我开会」，或者点右上角「新增提醒」。</div></td></tr>';
       return;
     }
     var html = "";
@@ -4939,19 +4981,140 @@ pre.code {
       var actions = "";
       actions += '<button type="button" class="btn secondary small" data-act="edit" data-name="' + escapeHtml(name) + '">编辑</button>';
       actions += '<button type="button" class="btn danger small" data-act="delete" data-name="' + escapeHtml(name) + '">删除</button>';
-      var channel = schedule.channel === "feishu" ? "飞书" : schedule.channel === "wechat" ? "微信" : "控制台";
-      var result = schedule.lastError ? badge("失败", "danger") : schedule.lastFiredAt ? badge("已送出", "ok") : '<span class="muted small">尚未触发</span>';
+      var channelLabel =
+        schedule.deliver === "surface"
+          ? schedule.channel === "feishu"
+            ? "飞书"
+            : "微信"
+          : "静默";
+      var channelTone = schedule.deliver === "surface" ? "ok" : "info";
+      var result = schedule.lastError ? badge("失败", "danger") : schedule.lastFiredAt ? badge("已执行", "ok") : '<span class="muted small">尚未触发</span>';
       if (schedule.lastFiredAt) result += ' <span class="muted small">' + escapeHtml(formatClock(schedule.lastFiredAt)) + "</span>";
+      var runs = Array.isArray(schedule.runs) ? schedule.runs : [];
+      var lastRun = runs.length ? runs[0] : null;
+      var runsCell = "";
+      if (lastRun) {
+        runsCell += badge(runStatusText(lastRun.status), runStatusTone(lastRun.status));
+        runsCell += ' <span class="muted small">' + escapeHtml(formatClock(lastRun.at)) + "</span>";
+        var filesCount = Array.isArray(lastRun.files) ? lastRun.files.length : 0;
+        if (filesCount) runsCell += ' <span class="muted small">· ' + filesCount + " 个文件</span>";
+        if (lastRun.summary) runsCell += '<div class="muted small trace-clip">' + escapeHtml(String(lastRun.summary).split(NEWLINE)[0]) + "</div>";
+      } else {
+        runsCell = '<span class="muted small">还没有执行记录</span>';
+      }
+      actions += '<button type="button" class="btn secondary small" data-act="runs" data-name="' + escapeHtml(name) + '">记录</button>';
       html += "<tr>";
       html += '<td class="cell-strong">' + escapeHtml(display(schedule.prompt || name)) + '<div class="muted small cell-mono">' + escapeHtml(name) + "</div></td>";
       html += '<td class="cell-mono">' + escapeHtml(reminderWhen(schedule)) + "</td>";
       html += '<td class="cell-mono">' + escapeHtml(formatClock(schedule.nextAt)) + "</td>";
-      html += "<td>" + badge(channel, schedule.channel === "console" ? "info" : "ok") + "</td>";
+      html += "<td>" + badge(channelLabel, channelTone) + "</td>";
       html += "<td>" + result + (schedule.lastError ? '<div class="muted small">' + escapeHtml(String(schedule.lastError)) + "</div>" : "") + "</td>";
+      html += "<td>" + runsCell + "</td>";
       html += '<td><div class="cell-actions">' + actions + "</div></td>";
       html += "</tr>";
     }
     rows.innerHTML = html;
+  }
+
+  function runStatusText(status) {
+    if (status === "delivered") return "已推送";
+    if (status === "failed") return "失败";
+    return "静默完成";
+  }
+
+  function runStatusTone(status) {
+    if (status === "delivered") return "ok";
+    if (status === "failed") return "danger";
+    return "info";
+  }
+
+  /** The whole point of a silent task: what it did, which files it touched. */
+  function openScheduleRuns(name) {
+    var schedule = findSchedule(name);
+    var card = byId("scheduleRunsCard");
+    if (!schedule || !card) return;
+    card.hidden = false;
+    var title = byId("scheduleRunsTitle");
+    if (title) title.textContent = "执行记录 · " + name;
+    var body = byId("scheduleRunsBody");
+    if (!body) return;
+    var runs = Array.isArray(schedule.runs) ? schedule.runs : [];
+    if (!runs.length) {
+      body.innerHTML = '<div class="empty">还没有执行记录。到点跑过一次之后，这里会写清楚它做了什么、用了哪些工具、写了哪些文件。</div>';
+    } else {
+      var html = '<div class="stack">';
+      for (var index = 0; index < runs.length; index++) {
+        var run = runs[index] || {};
+        html += '<div class="card card-pad">';
+        html += '<div class="row">' + badge(runStatusText(run.status), runStatusTone(run.status));
+        html += ' <span class="muted small">' + escapeHtml(formatClock(run.at)) + "</span></div>";
+        if (run.summary) html += '<div class="trace-run-output" style="white-space:pre-wrap">' + escapeHtml(String(run.summary)) + "</div>";
+        if (Array.isArray(run.tools) && run.tools.length) {
+          html += '<div class="muted small mt">工具：' + escapeHtml(run.tools.join("、")) + "</div>";
+        }
+        if (Array.isArray(run.files) && run.files.length) {
+          html += '<div class="mt"><div class="muted small">写过的文件</div><ul class="plain-list mono small">';
+          for (var f = 0; f < run.files.length; f++) html += "<li>" + escapeHtml(String(run.files[f])) + "</li>";
+          html += "</ul></div>";
+        }
+        if (run.detail) html += '<div class="muted small">投递：' + escapeHtml(String(run.detail)) + "</div>";
+        if (run.error) html += '<div class="small" style="color:var(--danger)">错误：' + escapeHtml(String(run.error)) + "</div>";
+        if (run.runId) {
+          html += '<div class="row mt"><button type="button" class="btn ghost small" data-run-trace="1" data-name="' +
+            escapeHtml(String(name)) + '" data-runid="' + escapeHtml(String(run.runId)) + '" data-stream="' +
+            escapeHtml(String(run.streamId || "reminder-" + name)) + '">查看执行轨迹</button></div>';
+        }
+        html += "</div>";
+      }
+      html += "</div>";
+      body.innerHTML = html;
+    }
+    try {
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (scrollError) {
+      /* 忽略 */
+    }
+  }
+
+  function closeScheduleRuns() {
+    var card = byId("scheduleRunsCard");
+    if (card) card.hidden = true;
+  }
+
+  // A run record keeps its stream and runId, so the page can open the same
+  // trace view the trace tab uses for one run: prompt, turns, tools, results.
+  function openScheduleRunTrace(name, runId, streamId) {
+    var card = byId("scheduleRunTraceCard");
+    var body = byId("scheduleRunTraceBody");
+    var title = byId("scheduleRunTraceTitle");
+    if (!card || !body) return;
+    card.hidden = false;
+    if (title) title.textContent = "执行轨迹 · " + name;
+    body.innerHTML = '<div class="loading">加载中…</div>';
+    var url = "/admin/api/traces?streamId=" + encodeURIComponent(streamId) +
+      "&runId=" + encodeURIComponent(runId) + "&reveal=1";
+    api(url).then(function (data) {
+      var runs = Array.isArray(data.background) ? data.background.slice() : [];
+      if (!runs.length) {
+        var requests = Array.isArray(data.requests) ? data.requests : [];
+        for (var index = 0; index < requests.length; index += 1) {
+          runs = runs.concat(Array.isArray(requests[index].runs) ? requests[index].runs : []);
+        }
+      }
+      if (!runs.length) {
+        body.innerHTML = '<div class="empty">这次运行没有留下轨迹。</div>';
+        return;
+      }
+      body.innerHTML = renderTraceRun(runs[0]);
+    }).catch(function (error) {
+      body.innerHTML = '<div class="banner danger"><span aria-hidden="true">⚠️</span><span>' +
+        escapeHtml(String(error && error.message ? error.message : error)) + "</span></div>";
+    });
+    try {
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (scrollError) {
+      /* 忽略 */
+    }
   }
 
   function onScheduleRowClick(event) {
@@ -4962,6 +5125,8 @@ pre.code {
     if (action === "edit") {
       var schedule = findSchedule(name);
       if (schedule) openScheduleForm(schedule);
+    } else if (action === "runs") {
+      openScheduleRuns(name);
     } else if (action === "delete") {
       deleteSchedule(name);
     } else if (action === "run") {
@@ -4989,6 +5154,12 @@ pre.code {
     if (timezoneInput) timezoneInput.value = schedule ? String(schedule.timezone || "") : "";
     var promptInput = byId("sc-prompt");
     if (promptInput) promptInput.value = schedule ? String(schedule.prompt || "") : "";
+    var planInput = byId("sc-plan");
+    if (planInput) planInput.value = schedule && Array.isArray(schedule.plan) ? schedule.plan.join(NEWLINE) : "";
+    var deliverInput = byId("sc-deliver");
+    if (deliverInput) deliverInput.value = schedule && schedule.deliver === "surface" ? String(schedule.channel || "feishu") : "none";
+    var keyInput = byId("sc-key");
+    if (keyInput) keyInput.value = schedule && schedule.deliver === "surface" ? String(schedule.key || "") : "";
     try {
       card.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (scrollError) {
@@ -5019,7 +5190,25 @@ pre.code {
       toast("请填写到点要做的事", "error");
       return;
     }
+    var plan = valueOf("sc-plan")
+      .split(NEWLINE)
+      .map(function (line) {
+        return line.trim();
+      })
+      .filter(function (line) {
+        return line.length > 0;
+      });
+    var deliver = valueOf("sc-deliver") || "none";
+    var key = valueOf("sc-key").trim();
+    if (deliver !== "none" && !key) {
+      toast("推送到聊天要填会话 ID；想静默执行就把推送方式换成「静默执行」", "error");
+      return;
+    }
+    // Scheduled tasks run with every tool allowed; the plan line is kept as a
+    // note of what this task is expected to use, not as a permission gate.
     var body = { name: name, cron: cron, prompt: prompt };
+    if (plan.length > 0) body.plan = plan;
+    if (deliver !== "none") body.deliverTo = { channel: deliver, key: key };
     var timezone = valueOf("sc-timezone").trim();
     if (timezone) body.timezone = timezone;
     var button = byId("scheduleSaveBtn");
@@ -5531,6 +5720,23 @@ pre.code {
     });
     var scheduleRows = byId("scheduleRows");
     if (scheduleRows) scheduleRows.addEventListener("click", onScheduleRowClick);
+    var scheduleRunsClose = byId("scheduleRunsClose");
+    if (scheduleRunsClose) scheduleRunsClose.addEventListener("click", closeScheduleRuns);
+    var scheduleRunsBodyEl = byId("scheduleRunsBody");
+    if (scheduleRunsBodyEl) scheduleRunsBodyEl.addEventListener("click", function (event) {
+      var button = event.target && event.target.closest ? event.target.closest("[data-run-trace]") : null;
+      if (!button) return;
+      openScheduleRunTrace(
+        button.getAttribute("data-name") || "",
+        button.getAttribute("data-runid") || "",
+        button.getAttribute("data-stream") || "",
+      );
+    });
+    var scheduleRunTraceClose = byId("scheduleRunTraceClose");
+    if (scheduleRunTraceClose) scheduleRunTraceClose.addEventListener("click", function () {
+      var card = byId("scheduleRunTraceCard");
+      if (card) card.hidden = true;
+    });
 
     var permForm = byId("permForm");
     if (permForm) permForm.addEventListener("submit", function (event) {

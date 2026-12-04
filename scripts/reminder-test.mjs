@@ -87,6 +87,16 @@ async function stop(state) {
 	await waitFor(() => state.exited, { timeout: 5000, label: `${state.label} to exit after SIGKILL` }).catch(() => undefined);
 }
 
+/** A closed port refuses the connection; that is how a restart knows the old socket is gone. */
+async function portClosed(port) {
+	try {
+		await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) });
+		return false;
+	} catch {
+		return true;
+	}
+}
+
 async function request(method, path, { body, port = SERVE_PORT } = {}) {
 	// A just-restarted server refuses the first connection for a few hundred ms;
 	// that is a startup race, not a failed check.
@@ -146,8 +156,17 @@ async function boot(label) {
 		env: { ...env, LLM_API_KEY: "sk-test", LLM_MODEL_ID: "mock-model", LLM_BASE_URL: `http://127.0.0.1:${MOCK_PORT}/v1` },
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	const up = await waitFor(() => (/listening on/.test(state.stdout + state.stderr) ? true : undefined), { timeout: 25_000, label: `${label} to listen` }).catch(() => undefined);
-	if (!up) throw new Error(`${label} never listened on ${SERVE_PORT}: ${(state.stderr || state.stdout).slice(-400)}`);
+	// Startup is allowed a wide budget: CI runners are slow and this boot follows
+	// a kill, so the failure must say whether the process died or merely crawled.
+	const up = await waitFor(() => (/listening on/.test(state.stdout + state.stderr) ? true : undefined), {
+		timeout: 60_000,
+		interval: 100,
+		label: `${label} to listen`,
+	}).catch(() => undefined);
+	if (!up) {
+		const tail = (state.stderr || state.stdout).split("\n").filter((line) => line !== "").slice(-12).join(" | ");
+		throw new Error(`${label} never listened on ${SERVE_PORT} (exited=${state.exited} code=${state.code}): ${tail}`);
+	}
 	return state;
 }
 
@@ -253,6 +272,10 @@ try {
 
 	const firstPid = serve.child.pid;
 	await stop(serve);
+	// The exit event and the socket release are not the same moment. Booting while
+	// the old listener still holds 8977 would make the new serve fail to bind, so
+	// wait until the port actually refuses a connection.
+	await waitFor(() => portClosed(SERVE_PORT), { timeout: 10_000, interval: 100, label: `port ${SERVE_PORT} to be released` }).catch(() => undefined);
 	serve = await boot("serve again");
 	check("重启后服务起来了", !serve.exited && serve.child.pid !== firstPid, `pid ${firstPid} -> ${serve.child.pid}`);
 	const afterRestart = await request("GET", "/admin/api/schedules");

@@ -1,5 +1,5 @@
 /**
- * Outbound media for the WeChat channel (model layer).
+ * Media for the WeChat channel (model layer), in both directions.
  *
  * A picture reaches WeChat in four steps, and only the last of them is
  * `sendmessage`: ask `getuploadurl` for a one-shot CDN slot, encrypt the file with
@@ -7,7 +7,7 @@
  * image item. Everything that can be decided offline lives here, so the single
  * live step (the byte upload) is all a test has to fake.
  */
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 
 /** Where uploaded media lives. The client may override it so tests hit a local server. */
 export const MEDIA_CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -83,13 +83,15 @@ export interface UploadUrlRequestInput {
 	to: string;
 	raw: Buffer;
 	keyHex: string;
+	/** `1` picture (default), `3` file. */
+	mediaType?: number;
 }
 
 /** Body of `POST /ilink/bot/getuploadurl`. */
 export function buildUploadUrlRequest(input: UploadUrlRequestInput): Record<string, unknown> {
 	return {
 		filekey: input.filekey,
-		media_type: UPLOAD_MEDIA_IMAGE,
+		media_type: input.mediaType ?? UPLOAD_MEDIA_IMAGE,
 		to_user_id: input.to,
 		rawsize: input.raw.length,
 		rawfilemd5: rawFileMd5(input.raw),
@@ -140,6 +142,35 @@ export function buildImageItem(input: ImageItemInput): Record<string, unknown> {
 	};
 }
 
+/** `media_type` of `getuploadurl` for a plain file. */
+export const UPLOAD_MEDIA_FILE = 3;
+
+/** `MessageItem.type` of a file. */
+export const ITEM_FILE = 4;
+
+export interface FileItemInput {
+	encryptQueryParam: string;
+	aesKey: string;
+	fileName: string;
+	size: number;
+}
+
+/** `item_list` entry that makes the sent message a file. */
+export function buildFileItem(input: FileItemInput): Record<string, unknown> {
+	return {
+		type: ITEM_FILE,
+		file_item: {
+			media: {
+				encrypt_query_param: input.encryptQueryParam,
+				aes_key: input.aesKey,
+				encrypt_type: 1,
+			},
+			file_name: input.fileName,
+			len: input.size,
+		},
+	};
+}
+
 export interface CdnUpload {
 	url: string;
 	body: Buffer;
@@ -174,6 +205,76 @@ export async function uploadMediaToCdn(upload: CdnUpload): Promise<string> {
 			throw new Error("CDN upload returned no x-encrypted-param header");
 		}
 		return param;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** CDN path that serves the ciphertext an `encrypt_query_param` points at. */
+export const MEDIA_DOWNLOAD_PATH = "download";
+
+/** Download URL for a media item's `encrypt_query_param`. */
+export function mediaDownloadUrl(input: { encryptedQueryParam: string; cdnBase?: string }): string {
+	const base = input.cdnBase ?? MEDIA_CDN_BASE;
+	if (input.encryptedQueryParam === "") {
+		throw new Error("media download needs an encrypt_query_param");
+	}
+	return `${base}/${MEDIA_DOWNLOAD_PATH}?encrypted_query_param=${encodeURIComponent(input.encryptedQueryParam)}`;
+}
+
+const HEX32 = /^[0-9a-fA-F]{32}$/;
+
+/**
+ * Turn a media item's key field into the 16 bytes AES expects.
+ *
+ * The field's encoding is not consistent across senders: plain base64 of the 16
+ * raw bytes, base64 of the 32-character hex string, and (on images) a bare hex
+ * string all appear in the wild. Trying base64 first then hex covers all three
+ * without guessing from length alone.
+ */
+export function decodeMediaKey(encoded: string): Buffer {
+	const trimmed = encoded.trim();
+	if (trimmed === "") {
+		throw new Error("media key is empty");
+	}
+	const base64 = Buffer.from(trimmed, "base64");
+	if (base64.length === 32) {
+		const text = base64.toString("utf8");
+		if (HEX32.test(text)) return Buffer.from(text, "hex");
+	}
+	if (base64.length === 16) return base64;
+	if (HEX32.test(trimmed)) return Buffer.from(trimmed, "hex");
+	throw new Error(`media key is not a 16-byte key: ${trimmed.slice(0, 8)}…`);
+}
+
+/** AES-128-ECB decrypt with PKCS7 padding, the inverse of `encryptMedia`. */
+export function decryptMedia(ciphertext: Buffer, key: Buffer): Buffer {
+	if (key.length !== 16) {
+		throw new Error(`media key must be 16 bytes, got ${key.length}`);
+	}
+	const decipher = createDecipheriv("aes-128-ecb", key, null);
+	return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+export interface CdnDownload {
+	url: string;
+	key: Buffer;
+	timeoutMs: number;
+	fetchImpl?: typeof fetch;
+}
+
+/** Fetch and decrypt one media blob. */
+export async function downloadMedia(download: CdnDownload): Promise<Buffer> {
+	const fetchImpl = download.fetchImpl ?? fetch;
+	const abort = new AbortController();
+	const timer = setTimeout(() => abort.abort(), download.timeoutMs);
+	try {
+		const response = await fetchImpl(download.url, { signal: abort.signal });
+		if (!response.ok) {
+			const detail = (await response.text()).slice(0, 200);
+			throw new Error(`CDN download HTTP ${response.status}: ${detail}`);
+		}
+		return decryptMedia(Buffer.from(await response.arrayBuffer()), download.key);
 	} finally {
 		clearTimeout(timer);
 	}

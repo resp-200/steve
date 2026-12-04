@@ -13,7 +13,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { streamIdForChat } from "../dist/protocols/feishu/bot.js";
+import { createFeishuClient, streamIdForChat } from "../dist/protocols/feishu/bot.js";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const VERSION = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
@@ -68,6 +68,23 @@ function describe(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Wait for a reply whose raw content contains `marker`, counting only replies
+ * added at or after `from`.
+ *
+ * A command's reply is not necessarily the next new reply: the greeting for the
+ * message before it can land after that run settled, so waiting for "any new
+ * reply" reads the old one and the assertion fails with someone else's text.
+ * The marker makes the wait unambiguous.
+ */
+async function waitReplyContaining(from, marker, label) {
+	const found = await waitFor(
+		() => fakeFeishu.replies.slice(from).find((reply) => String(reply.body.content ?? "").includes(marker)),
+		{ label },
+	).catch(() => undefined);
+	return found === undefined ? "" : String(found.body.content ?? "");
+}
+
 function start(label, command, args, options) {
 	const child = spawn(command, args, options);
 	const state = { child, stderr: "", stdout: "", exited: false, code: null };
@@ -115,6 +132,10 @@ function startFakeFeishu() {
 	const replies = [];
 	const tokenCalls = [];
 	const endpointCalls = [];
+	/** Uploads and sends made through the Open API (not replies). */
+	const uploads = [];
+	const sends = [];
+	const reactions = [];
 	/** One HTTP response for the image-download endpoint; tests replace it. */
 	const images = new Map();
 	const imageRequests = [];
@@ -130,12 +151,35 @@ function startFakeFeishu() {
 		const chunks = [];
 		request.on("data", (chunk) => chunks.push(chunk));
 		request.on("end", () => {
-			const body = Buffer.concat(chunks).toString("utf8");
+			const raw = Buffer.concat(chunks);
+			const contentType = String(request.headers["content-type"] ?? "");
+			const multipart = contentType.startsWith("multipart/form-data");
+			const body = multipart ? "" : raw.toString("utf8");
 			const parsed = body === "" ? {} : JSON.parse(body);
 			const reply = (status, payload) => {
 				response.writeHead(status, { "content-type": "application/json" });
 				response.end(JSON.stringify(payload));
 			};
+			if (multipart && (request.url === "/open-apis/im/v1/images" || request.url === "/open-apis/im/v1/files")) {
+				uploads.push({ path: request.url, contentType, bytes: raw.length, text: raw.toString("latin1") });
+				reply(200, {
+					code: 0,
+					msg: "ok",
+					data: request.url === "/open-apis/im/v1/images" ? { image_key: "img_key_test_1" } : { file_key: "file_key_test_1" },
+				});
+				return;
+			}
+			if (request.method === "POST" && request.url === "/open-apis/im/v1/messages?receive_id_type=chat_id") {
+				sends.push({ body: parsed, authorization: request.headers.authorization });
+				reply(200, { code: 0, msg: "ok", data: { message_id: "om_sent_test" } });
+				return;
+			}
+			const reactionMatch = request.method === "POST" && request.url !== undefined ? /^\/open-apis\/im\/v1\/messages\/([^/?]+)\/reactions$/.exec(request.url) : null;
+			if (reactionMatch !== null) {
+				reactions.push({ messageId: decodeURIComponent(reactionMatch[1]), body: parsed });
+				reply(200, { code: 0, msg: "ok", data: {} });
+				return;
+			}
 			if (request.url === "/callback/ws/endpoint") {
 				endpointCalls.push({ body: parsed, headers: { locale: request.headers.locale, "user-agent": request.headers["user-agent"] } });
 				if (parsed.AppID === FATAL_APP_ID) {
@@ -155,6 +199,24 @@ function startFakeFeishu() {
 			if (request.url === "/open-apis/auth/v3/tenant_access_token/internal") {
 				tokenCalls.push({ body: parsed });
 				reply(200, { code: 0, msg: "ok", tenant_access_token: TENANT_TOKEN, expire: 7200 });
+				return;
+			}
+			const quotedMatch = request.method === "GET" && request.url !== undefined ? /^\/open-apis\/im\/v1\/messages\/([^/?]+)(?:\?.*)?$/.exec(request.url) : null;
+			if (quotedMatch !== null) {
+				const id = decodeURIComponent(quotedMatch[1]);
+				// A reply chain and every kind a quote can carry: text, a card, an image.
+				const quotedItems = {
+					om_parent_1: { msg_type: "text", parent_id: "om_grand_1", sender: { sender_type: "user" }, body: { content: JSON.stringify({ text: "会议纪要初稿已完成。" }) } },
+					om_grand_1: { msg_type: "text", sender: { sender_type: "user" }, body: { content: JSON.stringify({ text: "先对齐一下议程" }) } },
+					om_card_1: { msg_type: "interactive", sender: { sender_type: "app" }, body: { content: JSON.stringify({ title: "构建结果", elements: [[{ tag: "text", text: "三个测试全部通过" }]] }) } },
+					om_img_1: { msg_type: "image", sender: { sender_type: "user" }, body: { content: JSON.stringify({ image_key: "img_quote" }) } },
+				};
+				const item = quotedItems[id];
+				if (item === undefined) {
+					reply(200, { code: 230001, msg: "message not found" });
+					return;
+				}
+				reply(200, { code: 0, msg: "ok", data: { items: [{ message_id: id, ...item }] } });
 				return;
 			}
 			if (request.url !== undefined && /^\/open-apis\/im\/v1\/messages\/[^/]+\/reply$/.test(request.url)) {
@@ -221,6 +283,9 @@ function startFakeFeishu() {
 				replies,
 				tokenCalls,
 				endpointCalls,
+				uploads,
+				sends,
+				reactions,
 				images,
 				imageRequests,
 				imageQueries,
@@ -264,7 +329,7 @@ async function postCallback(port, payload, headers = callbackHeaders()) {
 	return { status: response.status, text, ms: Date.now() - startedAt };
 }
 
-function messageEvent({ eventId = "evt_feishu_1", chatId = CHAT_ID, text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN, content } = {}) {
+function messageEvent({ eventId = "evt_feishu_1", chatId = CHAT_ID, text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN, content, parentId, chatType = "p2p" } = {}) {
 	return {
 		schema: "2.0",
 		header: { event_id: eventId, event_type: "im.message.receive_v1", token, create_time: String(Date.now()), app_id: APP_ID, tenant_key: "tenant" },
@@ -273,10 +338,11 @@ function messageEvent({ eventId = "evt_feishu_1", chatId = CHAT_ID, text = "你�
 			message: {
 				message_id: MESSAGE_ID,
 				chat_id: chatId,
-				chat_type: "p2p",
+				chat_type: chatType,
 				message_type: messageType,
 				content: content !== undefined ? JSON.stringify(content) : JSON.stringify({ text }),
 				create_time: String(Date.now()),
+				...(parentId !== undefined ? { parent_id: parentId } : {}),
 			},
 		},
 	};
@@ -393,6 +459,38 @@ try {
 	check("回复携带 tenant_access_token", reply.authorization === `Bearer ${TENANT_TOKEN}`, String(reply.authorization));
 	check("回复文本是 agent 的回答", replyText.includes(REPLY_TEXT), replyText);
 	check("tenant token 只换取一次", fakeFeishu.tokenCalls.length === 1, `${fakeFeishu.tokenCalls.length} calls`);
+
+	// B0. 出站附件与「已读」表情：上传素材 → 发消息，全程走 Open API。
+	{
+		const api = createFeishuClient({ appId: APP_ID, appSecret: APP_SECRET, apiBase: `http://127.0.0.1:${FEISHU_PORT}` });
+		const attachDir = mkdtempSync(join(tmpdir(), "steve-feishu-send-"));
+		try {
+			const png = join(attachDir, "chart.png");
+			writeFileSync(png, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
+			await api.sendImage(CHAT_ID, png);
+			const imageUpload = fakeFeishu.uploads.at(-1);
+			check("图片先上传再发送", imageUpload?.path === "/open-apis/im/v1/images", String(imageUpload?.path));
+			check("上传带上文件名", imageUpload?.text.includes("chart.png") === true);
+			const imageSend = fakeFeishu.sends.at(-1);
+			check("图片消息只带 image_key", imageSend?.body?.msg_type === "image" && JSON.parse(imageSend.body.content).image_key === "img_key_test_1", JSON.stringify(imageSend?.body));
+
+			const doc = join(attachDir, "report.pdf");
+			writeFileSync(doc, Buffer.alloc(1024, 1));
+			await api.sendFile(CHAT_ID, doc);
+			const fileUpload = fakeFeishu.uploads.at(-1);
+			check("文件上传走 files 端点", fileUpload?.path === "/open-apis/im/v1/files", String(fileUpload?.path));
+			check("文件上传声明 stream 与文件名", fileUpload?.text.includes("file_type") === true && fileUpload.text.includes("report.pdf") === true);
+			const fileSend = fakeFeishu.sends.at(-1);
+			check("文件消息只带 file_key", fileSend?.body?.msg_type === "file" && JSON.parse(fileSend.body.content).file_key === "file_key_test_1", JSON.stringify(fileSend?.body));
+
+			await api.addReaction(MESSAGE_ID);
+			const reaction = fakeFeishu.reactions.at(-1);
+			check("收到消息先点 OK 表情", reaction?.messageId === MESSAGE_ID && reaction.body.reaction_type.emoji_type === "OK", JSON.stringify(reaction));
+		} finally {
+			rmSync(attachDir, { recursive: true, force: true });
+		}
+	}
+
 
 	const streamId = streamIdForChat(CHAT_ID);
 	const events = readStreamEvents(streamsDir, streamId);
@@ -566,10 +664,10 @@ try {
 
 	const repliesBeforeNew = fakeFeishu.replies.length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_new", chatId: BIND_CHAT, text: "/new" }));
-	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeNew ? fakeFeishu.replies : false), { label: "/new reply" });
+	const newReplyRaw = await waitReplyContaining(repliesBeforeNew, "已新开会话", "/new reply");
 	let newReplyText = "";
 	try {
-		newReplyText = String(JSON.parse(fakeFeishu.replies.at(-1).body.content).text);
+		newReplyText = String(JSON.parse(newReplyRaw).text);
 	} catch {
 		// checked below
 	}
@@ -584,20 +682,30 @@ try {
 	check("下一条消息进新会话", readStreamEvents(streamsDir, newStreamId).length > newEventsBefore);
 	check("旧会话不再收到新消息", readStreamEvents(streamsDir, bindBase).filter((event) => event.type === "user.message").length === 1);
 
+	// C2b. 群聊：同一个 bot 在群里也各聊各的，一个群一个 session。
+	const GROUP_CHAT = "oc_feishu_group_chat";
+	const groupStream = streamIdForChat(GROUP_CHAT);
+	check("群聊的会话 id 与私聊不同", groupStream !== streamIdForChat(CHAT_ID), groupStream);
+	const repliesBeforeGroup = fakeFeishu.replies.length;
+	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_group_1", chatId: GROUP_CHAT, text: "群里的问题", chatType: "group" }));
+	await waitFor(() => fakeFeishu.replies.length > repliesBeforeGroup, { label: "group reply", timeout: 8_000 }).catch(() => undefined);
+	const groupMessages = readStreamEvents(streamsDir, groupStream).filter((event) => event?.type === "user.message");
+	check("群聊消息进它自己的 stream", groupMessages.length === 1 && groupMessages[0].text.includes("群里的问题"), JSON.stringify(groupMessages.map((event) => event.text)));
+	check("私聊 stream 不会被群聊消息污染", !readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).some((event) => event?.type === "user.message" && String(event.text).includes("群里的问题")));
+
 	const repliesBeforeSessions = fakeFeishu.replies.length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_sessions", chatId: BIND_CHAT, text: "/sessions" }));
-	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeSessions ? fakeFeishu.replies : false), { label: "/sessions reply" });
 	// 列表带换行，飞书那边会按 markdown 发成 post，正文不再在 content.text 里。
-	const sessionsRaw = String(fakeFeishu.replies.at(-1).body.content ?? "");
+	const sessionsRaw = await waitReplyContaining(repliesBeforeSessions, "当前", "/sessions reply");
 	check("/sessions 列出当前会话", sessionsRaw.includes(newStreamId) && sessionsRaw.includes("当前"), sessionsRaw.slice(0, 200));
 
 	const repliesBeforeResume = fakeFeishu.replies.length;
 	const baseRuns = readStreamEvents(streamsDir, bindBase).filter((event) => event.type === "run.settled").length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_resume", chatId: BIND_CHAT, text: `/resume ${bindBase}` }));
-	await waitFor(() => (fakeFeishu.replies.length > repliesBeforeResume ? fakeFeishu.replies : false), { label: "/resume reply" });
+	const resumeRaw = await waitReplyContaining(repliesBeforeResume, "已切回会话", "/resume reply");
 	let resumeText = "";
 	try {
-		resumeText = String(JSON.parse(fakeFeishu.replies.at(-1).body.content).text);
+		resumeText = String(JSON.parse(resumeRaw).text);
 	} catch {
 		// checked below
 	}
@@ -924,6 +1032,56 @@ try {
 		typeof userMessage?.text === "string" && userMessage.text !== "",
 		String(userMessage?.text),
 	);
+
+	// A file message is not handed to the model as bytes: it is downloaded and
+	// written into the workspace, so the agent can open it with its own tools.
+	fakeFeishu.images.set("file_pdf", { mimeType: "application/pdf", bytes: Buffer.from("%PDF-1.4 报价单测试内容") });
+	const beforeFileReplies = fakeFeishu.replies.length;
+	const fileSeen = await postCallback(
+		VISION_SERVE_PORT,
+		messageEvent({ eventId: "evt_feishu_file_1", messageType: "file", content: { file_key: "file_pdf", file_name: "报价单.pdf" } }),
+	);
+	check("文件消息：回调 200", fileSeen.status === 200, `status ${fileSeen.status}`);
+	await waitFor(async () => fakeFeishu.replies.length > beforeFileReplies, { label: "file reply", timeout: 8_000 });
+	const fileRequest = fakeFeishu.imageRequests.filter((request) => request.key === "file_pdf").at(-1);
+	check("文件消息：走 resources 端点且 type=file", fileRequest?.kind === "file", JSON.stringify(fileRequest));
+	const inboxRoot = join(visionWorkspace, ".steve-inbox", "feishu");
+	const inboxFiles = existsSync(inboxRoot) ? readdirSync(inboxRoot, { recursive: true }).filter((name) => String(name).endsWith("报价单.pdf")) : [];
+	check("文件消息：文件写进了工作区 inbox", inboxFiles.length === 1, JSON.stringify(inboxFiles));
+	const savedBytes = inboxFiles.length === 1 ? readFileSync(join(inboxRoot, String(inboxFiles[0]))) : Buffer.alloc(0);
+	check("文件消息：落盘内容与下载字节一致", savedBytes.equals(Buffer.from("%PDF-1.4 报价单测试内容")), `${savedBytes.length} bytes`);
+	const fileUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter((event) => event?.type === "user.message" && String(event.text).includes("已保存到")).at(-1);
+	check("文件消息：提示词里告诉 agent 文件在哪", typeof fileUserMessage?.text === "string" && fileUserMessage.text.includes(".steve-inbox/feishu"), String(fileUserMessage?.text).slice(0, 200));
+
+	// 引用消息：parent_id 指向被引用的那条，serve 拉一次正文，拼进提示词。
+	const beforeQuoteReplies = fakeFeishu.replies.length;
+	await postCallback(
+		VISION_SERVE_PORT,
+		messageEvent({ eventId: "evt_feishu_quote_1", text: "按这个继续", parentId: "om_parent_1" }),
+	);
+	await waitFor(async () => fakeFeishu.replies.length > beforeQuoteReplies, { label: "quote reply", timeout: 8_000 });
+	const quoteUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter((event) => event?.type === "user.message" && String(event.text).includes("[引用消息]")).at(-1);
+	check("引用消息：被引用的正文进了提示词", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("会议纪要初稿已完成。"), String(quoteUserMessage?.text).slice(0, 200));
+	check("引用消息：自己的正文也还在", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("按这个继续"), String(quoteUserMessage?.text).slice(0, 200));
+	check("引用消息：回复链上一句也在", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("先对齐一下议程"), String(quoteUserMessage?.text).slice(0, 260));
+	check("引用消息：链上标了说话人", typeof quoteUserMessage?.text === "string" && quoteUserMessage.text.includes("用户：会议纪要初稿已完成。"), String(quoteUserMessage?.text).slice(0, 260));
+
+	// 引用一张卡片：卡片 JSON 里的文字要能被读出来（否则只会剩一个空引用）。
+	const beforeCardQuote = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_quote_card_1", text: "这张卡片说了啥", parentId: "om_card_1" }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeCardQuote, { label: "card quote reply", timeout: 8_000 });
+	const cardQuoteUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter((event) => event?.type === "user.message" && String(event.text).includes("这张卡片说了啥")).at(-1);
+	check("引用卡片：卡片文字进了提示词", typeof cardQuoteUserMessage?.text === "string" && cardQuoteUserMessage.text.includes("三个测试全部通过"), String(cardQuoteUserMessage?.text).slice(0, 200));
+	check("引用卡片：标成机器人说的", typeof cardQuoteUserMessage?.text === "string" && cardQuoteUserMessage.text.includes("机器人："), String(cardQuoteUserMessage?.text).slice(0, 200));
+
+	// 引用一张图片：图片要下载下来随引用一起交给模型，而不是只留一个「[图片]」。
+	fakeFeishu.images.set("img_quote", { mimeType: "image/png", bytes: Buffer.alloc(900, 4) });
+	const beforeImageQuote = fakeFeishu.replies.length;
+	await postCallback(VISION_SERVE_PORT, messageEvent({ eventId: "evt_feishu_quote_image_1", text: "这张图里是什么", parentId: "om_img_1" }));
+	await waitFor(async () => fakeFeishu.replies.length > beforeImageQuote, { label: "image quote reply", timeout: 8_000 });
+	const imageQuoteUserMessage = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).filter((event) => event?.type === "user.message" && String(event.text).includes("这张图里是什么")).at(-1);
+	check("引用图片：图片随引用一起发给模型", Array.isArray(imageQuoteUserMessage?.images) && imageQuoteUserMessage.images.length === 1, JSON.stringify(imageQuoteUserMessage?.images)?.slice(0, 120));
+	check("引用图片：提示词里有引用标记", typeof imageQuoteUserMessage?.text === "string" && imageQuoteUserMessage.text.includes("[引用消息]"), String(imageQuoteUserMessage?.text).slice(0, 160));
 
 	// A rich-text message carries the caption *and* the picture; both must survive
 	// parsing, or the model sees a question with no picture or a picture with no

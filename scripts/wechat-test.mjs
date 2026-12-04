@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, sessionWithBotId, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, buildSendImageBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat/client.js";
-import { aesKeyForItem, buildUploadUrlRequest, mediaCipherSize, UPLOAD_MEDIA_IMAGE } from "../dist/model/wechat/media.js";
+import { aesKeyForItem, buildUploadUrlRequest, decodeMediaKey, decryptMedia, encryptMedia, mediaCipherSize, mediaDownloadUrl, UPLOAD_MEDIA_IMAGE } from "../dist/model/wechat/media.js";
 import { clearWechatSession, createWechatClient, loginWechat, pollWechat, readWechatSession, WechatSessionExpired, writeWechatSession } from "../dist/features/channel/wechat.js";
 import { encodeQr, qrPainter, renderQr, renderQrPng } from "../dist/features/channel/qr.js";
 
@@ -57,6 +57,16 @@ function wire() {
 	check("the image reply has exactly one type-2 item", Array.isArray(imageItems) && imageItems.length === 1 && imageItems[0].type === 2, JSON.stringify(imageItems));
 	check("the image item carries the opaque query param", imageItems[0].image_item.media.encrypt_query_param === "q" && imageItems[0].image_item.media.encrypt_type === 1, JSON.stringify(imageItems[0]));
 	check("the image item wraps the hex key as base64 text", imageItems[0].image_item.media.aes_key === Buffer.from("a".repeat(32), "utf8").toString("base64"), imageItems[0].image_item.media.aes_key);
+
+	/* media coming in: the three key encodings in the wild, and decrypt(encrypt(x)) */
+	const rawKey = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+	check("a bare 32-char hex key decodes to 16 bytes", decodeMediaKey("00112233445566778899aabbccddeeff").equals(rawKey));
+	check("base64 of the hex text decodes to the same key", decodeMediaKey(Buffer.from("00112233445566778899aabbccddeeff", "utf8").toString("base64")).equals(rawKey));
+	check("base64 of the raw bytes decodes to the same key", decodeMediaKey(rawKey.toString("base64")).equals(rawKey));
+	const cipher = encryptMedia(png, rawKey);
+	check("decrypting a ciphertext returns the original bytes", decryptMedia(cipher, rawKey).equals(png), `${cipher.length} bytes`);
+	const downloadUrl = mediaDownloadUrl({ encryptedQueryParam: "a b/c", cdnBase: "http://example.test/c2c" });
+	check("a download url carries the query param encoded", downloadUrl === "http://example.test/c2c/download?encrypted_query_param=a%20b%2Fc", downloadUrl);
 
 	const parsed = readUpdates({
 		get_updates_buf: "buf-2",
@@ -105,7 +115,118 @@ function wire() {
 	check("mirror messages from @im.bot are dropped", !parsed.events.some((event) => "messageId" in event && event.messageId === "m6"));
 	check("a text message becomes a message event", parsed.events.some((event) => event.kind === "message" && event.text === "在吗" && event.userId === "wxid_a"));
 	check("multiple text items in one message are joined", parsed.events.some((event) => event.kind === "message" && event.text === "一二"));
-	check("media becomes an unsupported event naming the kind", parsed.events.some((event) => event.kind === "unsupported" && event.label === "图片"), JSON.stringify(parsed.events));
+	check("an image item without a CDN reference is reported as unsupported", parsed.events.some((event) => event.kind === "unsupported" && event.label.includes("图片")), JSON.stringify(parsed.events));
+
+	/* a picture and a file with real references become attachments on the event */
+	const mediaUpdate = readUpdates({
+		msgs: [
+			{
+				message_id: "m-media-1",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [
+					{ type: 2, image_item: { media: { encrypt_query_param: "q-image", aes_key: "a2V5" }, aeskey: "00112233445566778899aabbccddeeff" } },
+					{ type: 4, file_item: { media: { encrypt_query_param: "q-file", aes_key: "a2V5" }, file_name: "报价单.pdf", len: "12" } },
+				],
+			},
+		],
+	});
+	const mediaEvent = mediaUpdate.events.find((event) => event.kind === "message");
+	check("an image item becomes an image ref", mediaEvent?.images?.length === 1 && mediaEvent.images[0].encryptQueryParam === "q-image", JSON.stringify(mediaEvent?.images));
+	check("the image's hex aeskey wins over media.aes_key", mediaEvent?.images?.[0]?.key === "00112233445566778899aabbccddeeff", String(mediaEvent?.images?.[0]?.key));
+	check("a file item becomes a file ref with its name and size", mediaEvent?.files?.length === 1 && mediaEvent.files[0].name === "报价单.pdf" && mediaEvent.files[0].size === 12, JSON.stringify(mediaEvent?.files));
+
+	/* 引用消息：ref_msg 挂在 item 上，被引用的正文要跟着正文一起交给模型 */
+	const quoteUpdate = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-1",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [
+					{
+						type: 1,
+						text_item: { text: "请继续补充这一条。" },
+						ref_msg: { title: "引用了一条消息", message_item: { type: 1, text_item: { text: "会议纪要初稿已完成。" } } },
+					},
+				],
+			},
+		],
+	});
+	const quoted = quoteUpdate.events.find((event) => event.kind === "message");
+	check("引用消息带出被引用正文", quoted?.quoted?.text === "会议纪要初稿已完成。", JSON.stringify(quoted?.quoted));
+	check("引用消息保留自己的正文", quoted?.text === "请继续补充这一条。", String(quoted?.text));
+	/* 兼容变体：有的客户端把 ref_msg 嵌在 text_item 里 */
+	const nestedQuote = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-2",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [{ type: 1, text_item: { text: "这条呢？", ref_msg: { message_item: { type: 1, text_item: { text: "被引用的旧消息" } } } } }],
+			},
+		],
+	});
+	const nested = nestedQuote.events.find((event) => event.kind === "message");
+	check("ref_msg 嵌在 text_item 里也能读到", nested?.quoted?.text === "被引用的旧消息", JSON.stringify(nested?.quoted));
+
+	/* 认不出的引用要留下原始载荷，而不是静默丢掉 */
+	const mysteryQuote = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-3",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [{ type: 1, text_item: { text: "认得出吗" }, quote: { snapshot: "未知结构" } }],
+			},
+		],
+	});
+	const mystery = mysteryQuote.events.find((event) => event.kind === "message");
+	check("认不出的引用字段会被记下来", typeof mystery?.rawQuote === "string" && mystery.rawQuote.includes("snapshot"), String(mystery?.rawQuote));
+
+	/* 引用 bot 消息时微信只给 msg_id，没有正文：id 要留下，调用方才能回查 */
+	const refOnly = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-4",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [
+					{
+						type: 1,
+						text_item: { text: "这个引用能看到吗" },
+						ref_msg: { message_item: { type: 0, msg_id: "7534438148392364936" } },
+					},
+				],
+			},
+		],
+	});
+	const refOnlyEvent = refOnly.events.find((event) => event.kind === "message");
+	check("引用只有 msg_id 时也记下引用 id", refOnlyEvent?.quoted?.refId === "7534438148392364936", JSON.stringify(refOnlyEvent?.quoted));
+	check("引用只有 msg_id 时不编造正文", refOnlyEvent?.quoted?.text === undefined && refOnlyEvent?.quoted?.title === undefined, JSON.stringify(refOnlyEvent?.quoted));
+
+	/* 引用 bot 消息时还带 create_time_ms：没有正文时靠它按时间回查我们发过的话 */
+	const refTimed = readUpdates({
+		msgs: [
+			{
+				message_id: "m-quote-5",
+				from_user_id: "wxid_a",
+				context_token: "ctx-1",
+				to_user_id: "bot-1@im.bot",
+				item_list: [{ type: 1, text_item: { text: "再引用一次" }, ref_msg: { message_item: { type: 0, msg_id: "99", create_time_ms: 1796350038000 } } }],
+			},
+		],
+	});
+	const refTimedEvent = refTimed.events.find((event) => event.kind === "message");
+	check("引用带上被引用消息的创建时间", refTimedEvent?.quoted?.refAt === 1796350038000, String(refTimedEvent?.quoted?.refAt));
+
+
+
 	check("a message without context_token is ignored, not answered", parsed.events.some((event) => event.kind === "ignored" && event.reason.includes("m5")), JSON.stringify(parsed.events));
 	check("the server cursor is returned", parsed.cursor === "buf-2");
 
@@ -205,6 +326,14 @@ async function withFakeIlink(run, { confirmed = { bot_token: "bot-token-1", bot_
 					response.writeHead(200, { "x-encrypted-param": "enc-param-1" });
 					response.end();
 					return;
+				case "/c2c/download": {
+					// One encrypted picture, keyed the way a real CDN blob is.
+					const key = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+					const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+					response.writeHead(200, { "Content-Type": "application/octet-stream" });
+					response.end(encryptMedia(png, key));
+					return;
+				}
 				case "/c2c/noheader/upload":
 					// A 2xx that forgot the header: the reply cannot be turned into an item.
 					response.writeHead(200);
@@ -435,12 +564,30 @@ async function againstFakeServer() {
 			const decrypted = Buffer.concat([decipher.update(cdnCall?.bodyBytes ?? Buffer.alloc(0)), decipher.final()]);
 			check("the CDN body decrypts back to the file", decrypted.equals(png), `${decrypted.length} bytes`);
 
+			/* the other direction: a picture the user sent, decrypted for the model */
+			const incoming = await pictures.downloadImage({ ref: { encryptQueryParam: "enc-param-1", key: "00112233445566778899aabbccddeeff" } });
+			check("an incoming picture downloads through the CDN and decrypts", incoming.mimeType === "image/png" && Buffer.from(incoming.data, "base64").equals(png), `${incoming.mimeType} ${incoming.data.length}`);
+			const downloadCall = requests.filter((item) => item.path === "/c2c/download").at(-1);
+			check("the download asks for the message's query param", downloadCall?.query.encrypted_query_param === "enc-param-1", JSON.stringify(downloadCall?.query));
+
 			const imageSend = requests.filter((item) => item.path === "/ilink/bot/sendmessage").at(-1);
 			const imageItem = imageSend?.body?.msg?.item_list?.[0];
 			check("the picture is sent as a type-2 item", imageItem?.type === 2 && imageSend?.body?.msg?.context_token === "ctx-9", JSON.stringify(imageItem));
 			check("the image item references the CDN blob", imageItem?.image_item?.media?.encrypt_query_param === "enc-param-1" && imageItem?.image_item?.media?.encrypt_type === 1, JSON.stringify(imageItem));
 			check("the image item wraps the hex key in base64", imageItem?.image_item?.media?.aes_key === aesKeyForItem(uploadCall?.body?.aeskey ?? ""), String(imageItem?.image_item?.media?.aes_key));
 			check("the image item declares the ciphertext size", imageItem?.image_item?.mid_size === expectedCipher, String(imageItem?.image_item?.mid_size));
+
+			/* files: same CDN path, media_type 3 and a type-4 item */
+			const document = join(dir, "报价单.pdf");
+			writeFileSync(document, Buffer.alloc(2048, 7));
+			await pictures.sendFile({ to: "wxid_owner", contextToken: "ctx-9", filePath: document });
+			const fileUpload = requests.filter((item) => item.path === "/ilink/bot/getuploadurl").at(-1);
+			check("a file asks for a CDN slot as media type 3", fileUpload?.body?.media_type === 3, JSON.stringify(fileUpload?.body));
+			const fileSend = requests.filter((item) => item.path === "/ilink/bot/sendmessage").at(-1);
+			const fileItem = fileSend?.body?.msg?.item_list?.[0];
+			check("the file is sent as a type-4 item", fileItem?.type === 4 && fileItem?.file_item?.file_name === "报价单.pdf", JSON.stringify(fileItem));
+			check("the file item declares its plaintext size", fileItem?.file_item?.len === 2048, JSON.stringify(fileItem?.file_item));
+			check("the file item references the CDN blob", typeof fileItem?.file_item?.media?.encrypt_query_param === "string" && fileItem.file_item.media.encrypt_query_param !== "", JSON.stringify(fileItem?.file_item?.media));
 
 			// Three ways this step fails, and each has to say which one it was.
 			const failure = async (path, cdnBase) => {

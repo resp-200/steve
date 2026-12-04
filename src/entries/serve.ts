@@ -10,8 +10,8 @@
 import { randomUUID } from "node:crypto";
 import { compactionEventFor } from "../features/context/compaction.js";
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { createApprovalGate } from "../features/policy/approval.js";
@@ -47,12 +47,14 @@ import { DEFAULT_POLICIES, project, type Audience, type ProjectionHooks } from "
 import { snapshotEnvironment } from "../features/environment.js";
 import {
 	REMINDERS_FILE,
+	appendReminderRun,
 	describeReminder,
 	describeReminders,
 	noteReminderOutcome,
 	parseReminderInput,
 	readReminders,
 	reminderCounts,
+	reminderRunsOf,
 	readReminderSentence,
 	reminderTrigger,
 	removeReminder,
@@ -66,6 +68,8 @@ import { nextCronTime, parseCron } from "../features/trigger/schedule.js";
 import type { StreamEvent } from "../features/events.js";
 import { createSendCardTool } from "../features/tools/feishu-card.js";
 import { createSendWechatImageTool } from "../features/tools/wechat-image.js";
+import { createSendFileTool } from "../features/tools/send-file.js";
+import { startInboxJanitor } from "../features/channel/inbox.js";
 import { createRunWorker, type RunTerminal, type RunWorker } from "../features/agent/worker.js";
 import { createStreamLog, isStreamId, type StreamLog } from "../features/session/stream-log.js";
 import { STREAM_HISTORY_FILE, createStreamHistory } from "../features/channel/stream-history.js";
@@ -118,7 +122,7 @@ import {
 	wechatSessionPath,
 	writeWechatSession,
 } from "../features/channel/wechat.js";
-import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent } from "../model/wechat/client.js";
+import { parseAllowList, sessionWithBotId, wechatAllowed, wechatStreamId, type WechatEvent, type WechatIncoming } from "../model/wechat/client.js";
 import { formatServiceRecord, readServiceRecord, servicePidFile } from "../features/service/pidfile.js";
 import { RESTART_EXIT_CODE, runSupervised } from "./supervisor.js";
 import type { McpServerStatus, WorkspaceAccess } from "../types.js";
@@ -540,6 +544,33 @@ async function main(): Promise<void> {
 	 */
 	const knownChats = new Map<string, { id: string; at: number }>();
 	const knownWechat = new Map<string, { userId: string; contextToken: string; at: number }>();
+	// WeChat can only be sent a message with the context token of a real inbound
+	// message. Keep the last one per chat on disk so a reminder that fires after
+	// a restart still has somewhere to go.
+	const WECHAT_CONTEXT_FILE = join(steveHomeDir(), "wechat-context.json");
+	try {
+		const saved = JSON.parse(readFileSync(WECHAT_CONTEXT_FILE, "utf8")) as Record<
+			string,
+			{ contextToken?: unknown; at?: unknown }
+		>;
+		for (const [userId, entry] of Object.entries(saved)) {
+			if (typeof entry?.contextToken !== "string" || entry.contextToken === "") continue;
+			knownWechat.set(userId, { userId, contextToken: entry.contextToken, at: Number(entry.at) || 0 });
+		}
+	} catch {
+		// No saved token yet, or it is unreadable: delivery falls back to the one
+		// stored on the reminder itself.
+	}
+	const rememberWechatToken = (userId: string, contextToken: string): void => {
+		knownWechat.set(userId, { userId, contextToken, at: Date.now() });
+		try {
+			const saved: Record<string, { contextToken: string; at: number }> = {};
+			for (const [id, entry] of knownWechat) saved[id] = { contextToken: entry.contextToken, at: entry.at };
+			writeFileSync(WECHAT_CONTEXT_FILE, JSON.stringify(saved), { mode: 0o600 });
+		} catch {
+			// Best effort: a lost file only means delivery falls back to old tokens.
+		}
+	};
 	const approvalRoutes = new ApprovalRoutes();
 	/**
 	 * Denies every request still waiting. Called on shutdown so a run that was
@@ -855,6 +886,9 @@ async function main(): Promise<void> {
 		},
 		logger: log,
 		concurrency: "serial",
+		// One run at a time per chat, but a scheduled task does not have to wait for
+		// somebody else's long run to finish before it can start.
+		maxConcurrent: Math.max(1, Number.parseInt(process.env.STEVE_RUN_CONCURRENCY ?? "2", 10) || 2),
 		approvals: async (context, request) => {
 			const gate = createApprovalGate({ log: log2, streamId: context.streamId, runId: context.runId, logger: log });
 			try {
@@ -914,6 +948,53 @@ async function main(): Promise<void> {
 			}
 		}
 		return checkImages(downloaded);
+	};
+
+	/**
+	 * Writes an attachment into the workspace so the agent can read it.
+	 *
+	 * The file lives under `<workspace>/.steve-inbox/<channel>/<date>/`, not under
+	 * `~/.steve`: the agent's file tools are rooted at the workspace, and a file
+	 * it cannot open is not a file it received.
+	 */
+	const saveInboundFile = async (channel: "wechat" | "feishu", name: string, bytes: Buffer): Promise<string> => {
+		const limit = 50 * 1024 * 1024;
+		if (bytes.length > limit) {
+			throw new Error(`${name} 有 ${Math.round(bytes.length / 1024 / 1024)} MB，超过 50 MB 上限`);
+		}
+		const stem = basename(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").slice(0, 120) || "文件";
+		const extension = extname(stem);
+		const base = extension === "" ? stem : stem.slice(0, -extension.length);
+		const directory = join(cwd, ".steve-inbox", channel, new Date().toISOString().slice(0, 10));
+		mkdirSync(directory, { recursive: true });
+		let target = join(directory, stem);
+		for (let suffix = 2; existsSync(target); suffix += 1) {
+			target = join(directory, `${base}-${suffix}${extension}`);
+		}
+		writeFileSync(target, bytes, { mode: 0o600 });
+		return relative(cwd, target);
+	};
+
+	// Old attachments are pruned in the background: one walk every six hours,
+	// files older than two weeks. Nothing waits on it.
+	startInboxJanitor({
+		root: join(cwd, ".steve-inbox"),
+		onSweep: (sweep) => log(`inbox: pruned ${sweep.files} file(s), ${sweep.directories} folder(s), ${Math.round(sweep.bytes / 1024)} KB`),
+	});
+
+	/** Downloads the files a Feishu message carried and saves them for the agent. */
+	const feishuFilesNote = async (message: FeishuMessage): Promise<{ ok: true; note: string } | { ok: false; reason: string }> => {
+		if (message.fileKey === undefined) return { ok: true, note: "" };
+		if (feishuClient === undefined) return { ok: false, reason: "文件处理还没准备好，请稍后再发。" };
+		try {
+			const downloaded = await feishuClient.downloadFile(message.fileKey, { messageId: message.messageId }, message.fileName);
+			const path = await saveInboundFile("feishu", downloaded.name, downloaded.bytes);
+			return { ok: true, note: `用户发来文件：${downloaded.name}，已保存到 ${path}，可以用 read_file 读取。` };
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			log(`feishu: file download failed for ${message.messageId}: ${detail}`);
+			return { ok: false, reason: `文件下载失败：${detail}` };
+		}
 	};
 
 	/**
@@ -1203,28 +1284,112 @@ async function main(): Promise<void> {
 		// A card is a reply too: once the model sent one, the run must not also post
 		// the same content as text. The flag lives per run, not per chat.
 		let cardSent = false;
+		let imageSent = false;
 		const cardTool = createSendCardTool({
 			reply: async (card) => await feishuClient.replyCard(message.messageId, card),
 			onSent: () => {
 				cardSent = true;
 			},
 		});
+		/** Vets quoted pictures the same way as the message's own: cap, format, model support. */
+		const quoteImages = (downloaded: { mimeType: string; data: string }[]): ImageInput[] => {
+			if (!modelSupportsImages(config.model.input)) {
+				log("feishu: quoted images skipped: the model is configured as text-only");
+				return [];
+			}
+			const checked = checkImages(downloaded.map((image, index) => ({ ...image, label: downloaded.length > 1 ? `引用里的第 ${index + 1} 张图片` : "引用里的图片" })));
+			if (!checked.ok) {
+				log(`feishu: quoted images refused: ${checked.reason}`);
+				return [];
+			}
+			return checked.images;
+		};
+
+		/**
+		 * Reads the quoted message and the reply chain behind it.
+		 *
+		 * Pictures inside the quote are fetched too: a user who quotes a screenshot
+		 * expects the model to look at it, not read "[图片]". A quote that cannot
+		 * be read must never break the turn.
+		 */
+		const feishuQuoted = async (quoted: FeishuMessage): Promise<{ text: string; images: ImageInput[] }> => {
+			if (quoted.parentId === undefined || feishuClient === undefined) return { text: "", images: [] };
+			try {
+				const context = await feishuClient.getQuotedContext(quoted.parentId);
+				const images = context.images.length === 0 ? [] : quoteImages(context.images);
+				return { text: context.text, images };
+			} catch (error) {
+				log(`feishu: quote ${quoted.parentId} not readable: ${error instanceof Error ? error.message : String(error)}`);
+				return { text: "", images: [] };
+			}
+		};
+
+		// Feishu shows no read receipt; an OK reaction is the cheapest honest signal
+		// that the bot has the message. It must never slow the answer down.
+		void feishuClient.addReaction(message.messageId);
+
 		const pictures = await feishuImages(message);
 		if (!pictures.ok) {
 			log(`feishu: refused message ${message.messageId}: ${pictures.reason}`);
 			await feishuClient.replyText(message.messageId, pictures.reason);
 			return;
 		}
-		// An image message has no text of its own; the pictures carry the question.
-		const text = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : "";
+		const files = await feishuFilesNote(message);
+		if (!files.ok) {
+			log(`feishu: refused file ${message.messageId}: ${files.reason}`);
+			await feishuClient.replyText(message.messageId, files.reason);
+			return;
+		}
+		const quote = await feishuQuoted(message);
+		// An image or file message has no text of its own; the attachment carries the question.
+		const spoken = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : files.note !== "" ? "请处理我发的文件。" : "";
+		const text = [
+			quote.text === "" ? "" : `[引用消息] ${quote.text}`,
+			files.note === "" ? spoken : `${spoken}\n\n${files.note}`,
+		]
+			.filter((part) => part !== "")
+			.join("\n\n");
+		let fileSent = false;
+		const feishuFileTool = createSendFileTool({
+			name: "send_feishu_file",
+			label: "Send Feishu file",
+			description:
+				"Send a file from this machine to the Feishu chat you are talking in. Use it when the user asked for a document, report, script or archive, and the file already exists in the workspace. The path must be inside the workspace and the file at most 30 MB. Put the sentence you want them to read in `caption`; after this tool succeeds, do not repeat that sentence as text.",
+			cwd,
+			roots: workspace.roots,
+			maxBytes: 30 * 1024 * 1024,
+			send: async (file) => {
+				if (file.caption !== undefined) await feishuClient.sendText(message.messageId, file.caption);
+				await feishuClient.sendFile(message.chatId, file.path);
+			},
+			onSent: () => {
+				fileSent = true;
+			},
+		});
+		const feishuImageTool = createSendWechatImageTool({
+			name: "send_feishu_image",
+			label: "Send Feishu image",
+			description:
+				"Send a picture file from this machine to the Feishu chat you are talking in. Use it when the user asked for an image, or when a chart, screenshot or report file on disk is the answer. The path must be inside the workspace and the file must be png/jpg/gif/webp and at most 10 MB. Put the sentence you want them to read in `caption`; after this tool succeeds, do not repeat the same thing as text.",
+			cwd,
+			roots: workspace.roots,
+			send: async (image) => {
+				if (image.caption !== undefined) await feishuClient.sendText(message.messageId, image.caption);
+				await feishuClient.sendImage(message.chatId, image.path);
+			},
+			onSent: () => {
+				imageSent = true;
+			},
+		});
+		const runImages = [...pictures.images, ...quote.images];
 		const submitted = await worker.submit(
 			streamId,
 			{
 				// `/new` is handled before this point, so the input is the message.
 				text,
-				...(pictures.images.length > 0 ? { images: pictures.images } : {}),
+				...(runImages.length > 0 ? { images: runImages } : {}),
 				scene: "feishu",
-				extraTools: [cardTool],
+				extraTools: [cardTool, feishuImageTool, feishuFileTool],
 				onBusy: "steer",
 			},
 			"foreground",
@@ -1246,6 +1411,13 @@ async function main(): Promise<void> {
 			// The card answered the question; a failure after it still needs saying.
 			if (terminal.status === "failed") {
 				await feishuClient.replyText(message.messageId, `⚠️ ${visionNote ?? terminal.error}`);
+			}
+			return;
+		}
+		if (imageSent || fileSent) {
+			// The attachment was the answer; a text copy would say it twice.
+			if (terminal.status === "failed") {
+				await feishuClient.replyText(message.messageId, `⚠️ ${visionNote ?? terminal.error ?? "执行失败"}`);
 			}
 			return;
 		}
@@ -1437,9 +1609,53 @@ async function main(): Promise<void> {
 		},
 		wechat: async (delivery, text) => {
 			if (wechatClient === undefined) throw new Error("wechat is not on");
-			if (delivery.contextToken === undefined) throw new Error("no context token for that conversation (it has expired; message the bot once)");
-			await wechatClient.sendText({ to: delivery.key, contextToken: delivery.contextToken, text });
+			// The token saved when the reminder was created goes stale; the one from
+			// the latest inbound message is the one WeChat still accepts.
+			const contextToken = knownWechat.get(delivery.key)?.contextToken ?? delivery.contextToken;
+			if (contextToken === undefined) {
+				throw new Error("no context token for that chat yet (message the bot once to refresh it)");
+			}
+			await wechatClient.sendText({ to: delivery.key, contextToken, text });
 		},
+	};
+
+	/**
+	 * Downloads the pictures and files a WeChat message carried.
+	 *
+	 * Pictures go into the turn itself (the model looks at them); files are saved
+	 * into the workspace and announced in the prompt, because a file is only
+	 * useful to the agent when it can open it with its own tools.
+	 */
+	const wechatAttachments = async (
+		event: Extract<WechatEvent, { kind: "message" }>,
+	): Promise<{ ok: true; images: ImageInput[]; note: string } | { ok: false; reason: string }> => {
+		const client = wechatClient;
+		if (client === undefined) return { ok: false, reason: "微信还没准备好，请稍后再发。" };
+		const references = event.images ?? [];
+		const files = event.files ?? [];
+		if (references.length === 0 && files.length === 0) return { ok: true, images: [], note: "" };
+		if (references.length > 0 && !modelSupportsImages(config.model.input)) {
+			return { ok: false, reason: "当前模型被设置为不支持图片（供应商里关掉了「支持图片」），这张图没有发给模型。确认该模型能看图的话，把这个开关打开再发一次。" };
+		}
+		const notes: string[] = [];
+		const images: ImageInput[] = [];
+		try {
+			for (const ref of references) {
+				images.push(await client.downloadImage({ ref }));
+			}
+			for (const ref of files) {
+				const downloaded = await client.downloadFile({ ref });
+				const path = await saveInboundFile("wechat", downloaded.name, downloaded.bytes);
+				notes.push(`用户发来文件：${downloaded.name}，已保存到 ${path}，可以用 read_file 读取。`);
+			}
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			log(`wechat: attachment download failed for ${event.messageId}: ${detail}`);
+			return { ok: false, reason: `附件下载失败：${detail}` };
+		}
+		const checked = images.length === 0 ? { ok: true as const, images: [] as ImageInput[] } : checkImages(images);
+		if (!checked.ok) return checked;
+		return { ok: true, images: checked.images, note: notes.join("\n") };
 	};
 
 	const replyToWechat = async (event: WechatEvent): Promise<void> => {
@@ -1453,12 +1669,12 @@ async function main(): Promise<void> {
 			// The channel is text-only for now, and saying so beats silence: a user
 			// who sent a photo would otherwise conclude the bot is broken.
 			log(`wechat: unsupported ${event.label} from ${event.userId}`);
-			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `暂时只能处理文字消息，这条${event.label}没有处理。` });
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `暂时只能处理文字、图片和文件，这条${event.label}没有处理。` });
 			return;
 		}
 		// ClawBot can only be replied to with the context token of a message that
 		// arrived, so remembering it is what makes an unprompted message possible.
-		knownWechat.set(event.userId, { userId: event.userId, contextToken: event.contextToken, at: Date.now() });
+		rememberWechatToken(event.userId, event.contextToken);
 		const sessionReply = await handleChatSessionCommand("wechat", event.userId, event.text);
 		if (sessionReply !== undefined) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: sessionReply });
@@ -1488,6 +1704,7 @@ async function main(): Promise<void> {
 		// A run started by a WeChat message can answer with a picture. The tool closes
 		// over this conversation's context token, so it has no way to post elsewhere.
 		let imageSent = false;
+		let fileSent = false;
 		const imageTool = createSendWechatImageTool({
 			cwd,
 			roots: workspace.roots,
@@ -1504,7 +1721,57 @@ async function main(): Promise<void> {
 				imageSent = true;
 			},
 		});
-		const submitted = await worker.submit(streamId, { text: event.text, scene: "wechat", onBusy: "steer", extraTools: [imageTool] }, "foreground");
+		const wechatFileTool = createSendFileTool({
+			name: "send_wechat_file",
+			label: "Send WeChat file",
+			description:
+				"Send any file from this machine (PDF, Word, Excel, zip, code…) to the user you are chatting with on WeChat. The path must be inside the workspace and the file at most 50 MB. Put the sentence you want them to read in `caption`; after this tool succeeds, do not repeat the same thing as text.",
+			cwd,
+			roots: workspace.roots,
+			maxBytes: 50 * 1024 * 1024,
+			send: async (file) => {
+				const client = wechatClient;
+				if (client === undefined) throw new Error("wechat is not on");
+				if (file.caption !== undefined && file.caption.trim() !== "") {
+					await client.sendText({ to: event.userId, contextToken: event.contextToken, text: file.caption });
+				}
+				await client.sendFile({ to: event.userId, contextToken: event.contextToken, filePath: file.path });
+			},
+			onSent: () => {
+				fileSent = true;
+			},
+		});
+		const attachments = await wechatAttachments(event);
+		if (!attachments.ok) {
+			log(`wechat: refused message ${event.messageId}: ${attachments.reason}`);
+			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: attachments.reason });
+			return;
+		}
+		const spoken = event.text !== "" ? event.text : attachments.images.length > 0 ? "请看这张图片。" : attachments.note !== "" ? "请处理我发的文件。" : "";
+		// Read the quote the way cc-connect does: title plus the quoted item, straight
+		// out of ref_msg. When the quoted message is the bot's own reply, iLink sends
+		// only an id and a timestamp — nothing to read — so say that instead of
+		// dropping the reference silently.
+		const quoted =
+			event.quoted === undefined
+				? ""
+				: event.quoted.text !== undefined && event.quoted.text !== ""
+					? `[引用消息] ${event.quoted.text}`
+					: event.quoted.title !== undefined && event.quoted.title !== ""
+						? `[引用消息] ${event.quoted.title}`
+						: "[引用消息（微信只传来引用指针，没带被引用内容）]";
+		const text = [quoted, attachments.note === "" ? spoken : `${spoken}\n\n${attachments.note}`].filter((part) => part !== "").join("\n\n");
+		const submitted = await worker.submit(
+			streamId,
+			{
+				text,
+				...(attachments.images.length > 0 ? { images: attachments.images } : {}),
+				scene: "wechat",
+				onBusy: "steer",
+				extraTools: [imageTool, wechatFileTool],
+			},
+			"foreground",
+		);
 		if (!submitted.accepted) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `现在不能开始执行：${submitted.reason ?? "busy"}` });
 			return;
@@ -1513,8 +1780,8 @@ async function main(): Promise<void> {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已经补进正在处理的这轮里了。" });
 		}
 		const terminal = await worker.wait(submitted.runId);
-		if (imageSent) {
-			// The picture was the answer; a text copy of it would be a second message
+		if (imageSent || fileSent) {
+			// The attachment was the answer; a text copy of it would be a second message
 			// saying the same thing. A failed run still owes an explanation.
 			if (terminal.status === "failed") {
 				await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `⚠️ ${terminal.error ?? "执行失败"}` });
@@ -1523,6 +1790,49 @@ async function main(): Promise<void> {
 		}
 		const events = await log2.read(streamId, from + 1);
 		await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: composeFeishuReply(events, terminal) });
+	};
+
+	// ClawBot splits one WeChat send into separate updates: the text and the file
+	// attached to it arrive a second apart. Submitting each on its own runs the
+	// agent twice for one intent and sends two answers, so a short window merges
+	// them before the run starts. Long enough to catch the split, short enough
+	// that a deliberate follow-up still feels like a follow-up.
+	const WECHAT_MERGE_MS = 1_200;
+	let pendingWechat: WechatIncoming | undefined;
+	let pendingWechatTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const mergeWechatEvent = (first: WechatIncoming, next: WechatIncoming): WechatIncoming => {
+		const images = [...(first.images ?? []), ...(next.images ?? [])];
+		const files = [...(first.files ?? []), ...(next.files ?? [])];
+		return {
+			...first,
+			text: [first.text, next.text].filter((part) => part !== "").join("\n"),
+			...(images.length > 0 ? { images } : {}),
+			...(files.length > 0 ? { files } : {}),
+			...(first.quoted !== undefined ? { quoted: first.quoted } : next.quoted !== undefined ? { quoted: next.quoted } : {}),
+			...(first.rawQuote !== undefined ? { rawQuote: first.rawQuote } : next.rawQuote !== undefined ? { rawQuote: next.rawQuote } : {}),
+		};
+	};
+
+	const answerWechat = (event: WechatIncoming): void => {
+		void replyToWechat(event)
+			.catch((error: unknown) => {
+				log(`wechat: could not answer ${event.messageId}: ${error instanceof Error ? error.message : String(error)}`);
+			})
+			.finally(() => {
+				if (wechatClient !== undefined) void wechatClient.setTyping({ userId: event.userId, contextToken: event.contextToken, on: false });
+			});
+	};
+
+	const scheduleWechat = (event: WechatIncoming): void => {
+		pendingWechat = pendingWechat === undefined ? event : mergeWechatEvent(pendingWechat, event);
+		if (pendingWechatTimer !== undefined) clearTimeout(pendingWechatTimer);
+		pendingWechatTimer = setTimeout(() => {
+			pendingWechatTimer = undefined;
+			const merged = pendingWechat;
+			pendingWechat = undefined;
+			if (merged !== undefined) answerWechat(merged);
+		}, WECHAT_MERGE_MS);
 	};
 
 	const handleWechatEvent = (event: WechatEvent): void => {
@@ -1582,6 +1892,11 @@ async function main(): Promise<void> {
 				if (oldest !== undefined) seenWechatMessages.delete(oldest);
 			}
 		}
+		if (event.kind === "message") {
+			if (event.rawQuote !== undefined) log(`wechat: quote payload not recognised: ${event.rawQuote}`);
+			scheduleWechat(event);
+			return;
+		}
 		void replyToWechat(event)
 			.catch((error: unknown) => {
 				log(`wechat: could not answer ${event.kind === "ignored" ? "event" : event.messageId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1623,7 +1938,10 @@ async function main(): Promise<void> {
 	// that was started normally had no scheduler at all. Reminders need it
 	// always, so it is always created; the plugin triggers are still gated by the
 	// flag because they can come from anywhere the workspace names.
-	const claims = new Set<number>();
+	// Keyed by stream, not by sequence alone: every stream numbers its events
+	// from 1, so a bare sequence would let one reminder's fired message claim the
+	// same position in a different reminder's stream and swallow its run.
+	const claims = new Set<string>();
 	const triggerUnsubscribes: (() => void)[] = [];
 	const subscribedTargets = new Set<string>();
 	// A reminder fires through whichever engine is here, so `--no-watch` no longer
@@ -1665,24 +1983,95 @@ async function main(): Promise<void> {
 	 * Starts the run a fired trigger asked for, and delivers its answer back where
 	 * the trigger came from. `delivery` is only set for reminders.
 	 */
-	const startWatchRun = async (registration: TriggerRegistration, event: StreamEvent): Promise<void> => {
+	/**
+	 * What a finished run touched, read from its events: the tools it used and
+	 * the files it said it wrote. The model's own closing text is the summary —
+	 * asking it again in a second turn would cost more than it tells anyone.
+	 */
+	const describeFinishedRun = (events: readonly StreamEvent[]): { tools: string[]; files: string[]; failedTools: number } => {
+		const tools: string[] = [];
+		const files: string[] = [];
+		const failedIds = new Set<string>();
+		// Any tool the runner marked as an error means the task did not do what it
+		// was approved to do — a blocked write lands here, not in "completed".
+		for (const event of events) if (event.type === "tool_end" && event.isError === true) failedIds.add(String(event.id ?? ""));
+		for (const event of events) {
+			if (event.type !== "tool_start") continue;
+			const name = String(event.name ?? "");
+			if (name !== "" && !tools.includes(name)) tools.push(name);
+			// "write" is the built-in name; write_file/edit_file are what MCP and the
+			// coding preset expose for the same act.
+			if (!/^(write|edit|write_file|edit_file|apply_patch)$/.test(name)) continue;
+			const args = event.args as { path?: unknown; file_path?: unknown } | undefined;
+			const path = typeof args?.path === "string" ? args.path : typeof args?.file_path === "string" ? args.file_path : "";
+			if (path !== "" && !files.includes(path)) files.push(path);
+		}
+		return { tools, files, failedTools: failedIds.size };
+	};
+
+	const startWatchRun = async (
+		registration: TriggerRegistration,
+		event: StreamEvent,
+		options: { append?: boolean } = {},
+	): Promise<void> => {
 		const streamId = event.streamId;
 		const reminder = reminderByName.get(registration.name);
 		const text = event.type === "user.message" ? event.text : "";
-		const submitted = await worker.submit(streamId, { text, append: false }, registration.mode);
-		if (reminder === undefined) return;
+		// A reminder's plan was approved when it was created, and it is a closed
+		// whitelist: an empty plan still means "no tools", never "ask someone".
+		// Plugin and webhook triggers have no plan, so they keep the host's normal
+		// approval path.
+		// Scheduled tasks run headless: every tool is allowed, and what the run did
+		// is captured in its record and trace instead of being approved in advance.
+		const submitted = await worker.submit(
+			streamId,
+			{ text, append: options.append === true, ...(reminder !== undefined ? { approvedTools: "*" as const } : {}) },
+			registration.mode,
+		);
 		if (!submitted.accepted) {
 			const detail = `could not start the run: ${submitted.reason ?? "busy"}`;
+			if (reminder === undefined) {
+				log(`[watch ${registration.name}] ${detail}`);
+				return;
+			}
 			log(`[reminder ${reminder.name}] ${detail}`);
 			await noteReminderOutcome(reminder.name, { error: detail });
+			await appendReminderRun({ name: reminder.name, at: Date.now(), status: "failed", summary: "", files: [], tools: [], error: detail, streamId, from: event.seq });
 			return;
 		}
 		const terminal = await worker.wait(submitted.runId);
+		// Plugin triggers end here: their own delivery is already wired elsewhere.
+		if (reminder === undefined) return;
 		const events = await log2.read(streamId, event.seq + 1);
 		const body = composeFeishuReply(events, terminal);
-		const outcome = await deliverReminder(reminder, body, reminderDeliverers);
-		log(`[reminder ${reminder.name}] ${terminal.status} · ${outcome.delivered ? "delivered" : "NOT delivered"} (${outcome.detail})`);
-		await noteReminderOutcome(reminder.name, outcome.delivered ? { firedAt: Date.now() } : { firedAt: Date.now(), error: outcome.detail });
+		const { tools, files, failedTools } = describeFinishedRun(events);
+		const surface = reminder.deliverTo.channel === "feishu" || reminder.deliverTo.channel === "wechat";
+		// Silent tasks (console/local) keep their answer on the stream; only the
+		// record below reaches a person.
+		const outcome = surface
+			? await deliverReminder(reminder, body, reminderDeliverers)
+			: { delivered: true, channel: reminder.deliverTo.channel, detail: `kept on stream ${reminder.deliverTo.key}` };
+		const failed = terminal.status !== "settled" || failedTools > 0;
+		const status: "delivered" | "kept" | "failed" = failed ? "failed" : surface ? (outcome.delivered ? "delivered" : "failed") : "kept";
+		const summary = body.trim().slice(0, 2_000);
+		log(`[reminder ${reminder.name}] ${terminal.status} · ${status} (${outcome.detail}) · ${files.length} file(s)`);
+		await appendReminderRun({
+			name: reminder.name,
+			at: Date.now(),
+			status,
+			summary,
+			files,
+			tools,
+			detail: outcome.detail,
+			streamId,
+			runId: submitted.runId,
+			from: event.seq,
+			...(failed && terminal.status === "failed" ? { error: terminal.error } : {}),
+		});
+		await noteReminderOutcome(
+			reminder.name,
+			status === "failed" ? { firedAt: Date.now(), error: failed ? terminal.status : outcome.detail } : { firedAt: Date.now() },
+		);
 	};
 
 	/**
@@ -1693,18 +2082,21 @@ async function main(): Promise<void> {
 	 * the stream exists as soon as the run starts, and the engine registers the
 	 * trigger a moment later.
 	 */
-	const subscribeTarget = (registration: TriggerRegistration): void => {
+	const subscribeTarget = async (registration: TriggerRegistration): Promise<void> => {
 		if (typeof registration.targetStream !== "string") return;
 		const streamId = registration.targetStream;
 		if (subscribedTargets.has(streamId)) return;
 		subscribedTargets.add(streamId);
-		void log2.read(streamId).then((events) => {
+		{
+			const events = await log2.read(streamId);
 			const from = (events.at(-1)?.seq ?? 0) + 1;
 			const unsubscribe = log2.subscribe(streamId, from, (event) => {
 				if (event.type !== "user.message") return;
+				if ((event as { manual?: boolean }).manual === true) return;
 				if (!String(event.text).startsWith("[watch:")) return;
-				if (claims.has(event.seq)) return;
-				claims.add(event.seq);
+				const claim = streamId + ":" + event.seq;
+				if (claims.has(claim)) return;
+				claims.add(claim);
 				const name = /^\[watch:([^\]]+)\]/.exec(String(event.text))?.[1] ?? "";
 				const reminder = reminderByName.get(name);
 				const owner: TriggerRegistration | undefined =
@@ -1718,7 +2110,7 @@ async function main(): Promise<void> {
 				});
 			});
 			triggerUnsubscribes.push(unsubscribe);
-		});
+		}
 	};
 
 	/** Arms every registered trigger; called once and again after a reminder save. */
@@ -1734,7 +2126,7 @@ async function main(): Promise<void> {
 				continue;
 			}
 			armed.add(registration.name);
-			subscribeTarget(registration);
+			void subscribeTarget(registration);
 		}
 	};
 
@@ -2054,26 +2446,71 @@ async function main(): Promise<void> {
 				// so a reminder typed here fires on the next minute, not the next boot.
 				remindersState: async () => {
 					const snapshot = await readReminders();
-					return {
-						file: snapshot.file,
-						problems: snapshot.problems,
-						counts: reminderCounts(snapshot.reminders),
-						reminders: snapshot.reminders.map((reminder) => ({
+					const reminders = await Promise.all(
+						snapshot.reminders.map(async (reminder) => ({
 							name: reminder.name,
 							kind: reminder.kind,
 							cron: reminder.cron,
 							timezone: reminder.timezone,
 							prompt: reminder.prompt,
 							...(reminder.at !== undefined ? { at: reminder.at } : {}),
-							targetStream: reminder.targetStream,
+							targetStream: reminder.targetStream ?? `reminder-${reminder.name}`,
+							plan: reminder.plan ?? [],
 							channel: reminder.deliverTo.channel,
 							key: reminder.deliverTo.key,
+							deliver:
+								(reminder.deliverTo.channel === "feishu" || reminder.deliverTo.channel === "wechat"
+									? "surface"
+									: "none") as "surface" | "none",
 							...(reminder.lastFiredAt !== undefined ? { lastFiredAt: reminder.lastFiredAt } : {}),
 							...(reminder.lastError !== undefined ? { lastError: reminder.lastError } : {}),
 							nextAt: nextReminderAt(reminder),
 							description: describeReminder(reminder),
+							// The record is the whole point of a silent task: without it the
+							// page can only say "it fired", not "it did this".
+							runs: await reminderRunsOf(reminder.name, 20),
 						})),
+					);
+					return {
+						file: snapshot.file,
+						problems: snapshot.problems,
+						counts: reminderCounts(snapshot.reminders),
+						reminders,
 					};
+				},
+				runReminder: async (name: string) => {
+					const reminder = reminderByName.get(name);
+					if (reminder === undefined) return { ok: false as const, error: `unknown schedule "${name}"` };
+					const registration = reminderTrigger(reminder);
+					const streamId = reminder.targetStream ?? `reminder-${reminder.name}`;
+					// The run needs the prompt in its transcript, but this message must not
+					// be mistaken for an engine fire: the subscription only starts runs for
+					// "[watch:...]", so a manual trigger writes "[manual:...]" and starts
+					// the run here, exactly once, with the plan approved.
+					const appended = await log2.append(streamId, [
+						{
+							type: "user.message",
+							text: reminder.prompt,
+							ts: Date.now(),
+							// Marks a console "run now": the subscription starts runs for
+							// "[watch:...]" only, so this message must not look like one.
+							manual: true,
+						} as unknown as StreamEvent,
+					]);
+					const event = appended.events[0];
+					if (event === undefined) return { ok: false as const, error: "could not write the trigger message" };
+					void startWatchRun(registration, event).catch((error: unknown) => {
+						log(`[reminder ${reminder.name}] manual run failed: ${error instanceof Error ? error.message : String(error)}`);
+					});
+					// The run starts asynchronously; the console wants to show its id.
+					const deadline = Date.now() + 5_000;
+					let runId: string | undefined;
+					while (runId === undefined && Date.now() < deadline) {
+						const started = (await log2.read(streamId, event.seq + 1)).find((entry) => entry.type === "run.started");
+						runId = typeof started?.runId === "string" ? started.runId : undefined;
+						if (runId === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
+					}
+					return { ok: true as const, streamId, ...(runId !== undefined ? { runId } : {}) };
 				},
 				saveReminder: async (operation) => {
 					if (operation.action === "delete") {
@@ -2083,22 +2520,24 @@ async function main(): Promise<void> {
 						await reloadReminders("console delete");
 						return { ok: true as const };
 					}
+					const existing = (await readReminders()).reminders.find((reminder) => reminder.name === operation.name);
+					// The console is one form for every reminder: a new one keeps its
+					// answer on the stream unless the person points it at a chat, and
+					// editing keeps whatever the old one did.
+					const requestedDelivery = operation.deliverTo ?? existing?.deliverTo ?? { channel: "console", key: `reminder-${operation.name}` };
+					const liveToken = requestedDelivery.channel === "wechat" ? knownWechat.get(requestedDelivery.key)?.contextToken : undefined;
 					const built = parseReminderInput({
 						name: operation.name,
 						prompt: operation.prompt ?? "",
 						cron: operation.cron ?? "",
 						...(operation.timezone !== undefined ? { timezone: operation.timezone } : {}),
-						// The console shows one form for every reminder, so a new one starts
-						// on the console tab and can be pointed at a chat later.
-						deliverTo: { channel: "console", key: `reminder-${operation.name}` },
+						deliverTo: liveToken !== undefined ? { ...requestedDelivery, contextToken: liveToken } : requestedDelivery,
+						...(operation.plan !== undefined ? { plan: operation.plan } : existing?.plan !== undefined ? { plan: existing.plan } : {}),
 					});
 					if (built.reminder === undefined) return { ok: false as const, error: built.problem ?? "这条提醒不成立" };
-					// Keep the delivery of an existing reminder: editing the text of a
-					// reminder set from Feishu must not silently move it to the console.
-					const existing = (await readReminders()).reminders.find((reminder) => reminder.name === operation.name);
 					await addReminder({
 						...built.reminder,
-						...(existing !== undefined ? { deliverTo: existing.deliverTo, targetStream: existing.targetStream, createdAt: existing.createdAt } : {}),
+						...(existing !== undefined ? { createdAt: existing.createdAt } : {}),
 					});
 					remindersStamp = remindersStampOf();
 					await reloadReminders("console save");
