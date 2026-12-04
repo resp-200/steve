@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * `steve-reload` — the entry the restart button runs.
  *
