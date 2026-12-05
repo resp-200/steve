@@ -621,6 +621,113 @@ pre.code {
 #refreshGlyph { display: inline-flex; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* ---------- 液态玻璃（原型） ---------- */
+/*
+ * 近似 Apple Liquid Glass：半透明底 + backdrop blur + 镜面高光 + 边缘渐变。
+ * 只给顶栏、侧栏、卡片、弹窗和登录卡；表格行与列表项不加，避免合成开销。
+ */
+:root {
+  --glass-blur: 22px;
+  --glass-sat: 180%;
+  --glass-bg-chrome: linear-gradient(180deg, rgba(255,255,255,.62), rgba(255,255,255,.36));
+  --glass-bg-card: linear-gradient(135deg, rgba(255,255,255,.52), rgba(255,255,255,.22));
+  --glass-bg-strong: linear-gradient(135deg, rgba(255,255,255,.88), rgba(255,255,255,.70));
+  --glass-border: rgba(255,255,255,.60);
+  --glass-highlight: rgba(255,255,255,.86);
+  --glass-highlight-opacity: .62;
+  --glass-shadow: 0 18px 44px rgba(28,28,27,.10), inset 0 1px 0 rgba(255,255,255,.80), inset 0 -1px 0 rgba(0,0,0,.04);
+  --mesh-1: rgba(42,92,74,.16);
+  --mesh-2: rgba(84,116,176,.12);
+  --mesh-3: rgba(178,140,92,.10);
+}
+[data-theme="dark"] {
+  --glass-bg-chrome: linear-gradient(180deg, rgba(38,41,39,.62), rgba(24,27,25,.42));
+  --glass-bg-card: linear-gradient(135deg, rgba(40,44,42,.48), rgba(24,27,26,.28));
+  --glass-bg-strong: linear-gradient(135deg, rgba(36,39,37,.90), rgba(24,27,25,.76));
+  --glass-border: rgba(255,255,255,.16);
+  --glass-highlight: rgba(255,255,255,.24);
+  --glass-highlight-opacity: .48;
+  --glass-shadow: 0 20px 52px rgba(0,0,0,.48), inset 0 1px 0 rgba(255,255,255,.14), inset 0 -1px 0 rgba(0,0,0,.34);
+  --mesh-1: rgba(116,181,152,.14);
+  --mesh-2: rgba(107,159,208,.12);
+  --mesh-3: rgba(210,166,82,.10);
+}
+body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(55% 45% at 12% 8%, var(--mesh-1), transparent 70%),
+    radial-gradient(50% 55% at 88% 12%, var(--mesh-2), transparent 70%),
+    radial-gradient(45% 50% at 50% 95%, var(--mesh-3), transparent 70%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='72' height='72'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.12'/%3E%3C/svg%3E");
+  background-attachment: fixed;
+  background-size: auto, auto, auto, 72px 72px;
+}
+.topbar, .sidebar, .modal, .login-card, .card {
+  background: var(--glass-bg-card);
+  box-shadow: var(--glass-shadow);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+}
+.topbar, .sidebar {
+  background: var(--glass-bg-chrome);
+  border-color: var(--glass-border);
+  -webkit-backdrop-filter: blur(24px) saturate(190%);
+  backdrop-filter: blur(24px) saturate(190%);
+}
+.modal, .login-card { background: var(--glass-bg-strong); border-color: transparent; }
+.card { border-color: transparent; }
+.card, .modal, .login-card { position: relative; }
+.topbar::before, .modal::before, .login-card::before, .card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background:
+    radial-gradient(130% 90% at var(--mx, 30%) var(--my, -10%), var(--glass-highlight), transparent 58%),
+    linear-gradient(180deg, rgba(255,255,255,.16), transparent 42%);
+  opacity: var(--glass-highlight-opacity);
+  pointer-events: none;
+  mix-blend-mode: screen;
+}
+.modal::after, .login-card::after, .card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(135deg, rgba(255,255,255,.85), rgba(255,255,255,.08) 36%, rgba(0,0,0,.06) 68%, rgba(255,255,255,.48));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: .65;
+  pointer-events: none;
+}
+[data-theme="dark"] .modal::after,
+[data-theme="dark"] .login-card::after,
+[data-theme="dark"] .card::after {
+  background: linear-gradient(135deg, rgba(255,255,255,.26), rgba(255,255,255,.04) 36%, rgba(0,0,0,.30) 68%, rgba(255,255,255,.12));
+  opacity: .55;
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .topbar, .sidebar, .modal, .login-card, .card { background: var(--bg-elevated); }
+  .topbar::before, .modal::before, .login-card::before, .card::before,
+  .modal::after, .login-card::after, .card::after { display: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .topbar, .sidebar, .modal, .login-card, .card {
+    background: var(--bg-elevated);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .topbar::before, .modal::before, .login-card::before, .card::before,
+  .modal::after, .login-card::after, .card::after { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .topbar::before, .modal::before, .login-card::before, .card::before { display: none; }
+}
+
 /* ---------- 移动端 ---------- */
 @media (max-width: 880px) {
   .nav-toggle { display: inline-grid; }
@@ -5974,6 +6081,32 @@ pre.code {
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible" && state.token) pollOverview();
     });
+
+    // One delegated listener drives the specular highlight on every glass
+    // surface, including cards rendered after this wiring runs.
+    var glassFrame = 0;
+    var glassTarget = null;
+    var glassX = 0;
+    var glassY = 0;
+    document.addEventListener("pointermove", function (event) {
+      var target = event.target;
+      if (!target || !target.closest) return;
+      var surface = target.closest(".topbar, .modal, .login-card, .card");
+      if (!surface) return;
+      glassTarget = surface;
+      glassX = event.clientX;
+      glassY = event.clientY;
+      if (glassFrame) return;
+      glassFrame = window.requestAnimationFrame(function () {
+        glassFrame = 0;
+        var el = glassTarget;
+        if (!el) return;
+        var rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return;
+        el.style.setProperty("--mx", ((glassX - rect.left) / rect.width * 100) + "%");
+        el.style.setProperty("--my", ((glassY - rect.top) / rect.height * 100) + "%");
+      });
+    }, { passive: true });
   }
 
   function boot() {
