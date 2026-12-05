@@ -17,6 +17,7 @@
 | 5a | 技能的项目级来源（仓库里的 `.steve/skills`，与 `~/.steve/skills` 合并、仓库优先） | 个人技能已可用（[skills.md](./skills.md)），项目级技能还没做；多来源优先级要想清楚再动手 | 待定 |
 | 6 | 能力补齐：MCP `http` 传输、`session/fork`、`session/resume` | 功能缺口，不涉及分层 | 待定 |
 | 6a | 事件 → 研判 → 工单 → 执行器那一层（superagent 的 Eval / Ticket / Mandate / Subscription） | 它解决的是「多人、多来源、长期工单」的复杂度；个人 agent 只要「插话即生效、发完能走、结果会回来」，后者已做（`submit({onBusy:"steer"})` 折进进行中的运行 + [traces.md](./traces.md) 轨迹）。等真的出现多来源并行任务再谈 | 明确的未做 |
+| 6b | 长期记忆：`~/.steve/memory` 的画像与事实、`remember` / `recall` / `forget`、自动注入、`/memory` 与控制台 | Personal Agent 的 P0：没有跨会话事实与偏好，每次 `/new` 都从零开始 | ✅ 已做（[memory.md](./memory.md)） |
 | 7 | 真机验证：Windows | 平台语义已补齐（glob 根目录换回原生分隔符、MCP `taskkill /T`、`verify` 的 `npm.cmd`/`STEVE_HOME`/`taskkill`、`steve start/stop` 的 pidfile 与 `taskkill /T`），跨平台一节仍标注"未在真机验证" | 待真机 |
 
 不做清单（避免反复讨论）：权限闸门、路径收敛、截断、会话存储、MCP 客户端实现、ACP 客户端工具 —— 见「决策记录」的理由。

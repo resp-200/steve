@@ -9,7 +9,7 @@ steve 是一个最小但完整的流式对话 Agent，直接基于 `@earendil-wo
 一个最小但完整的流式对话 Agent：直接基于 **`@earendil-works/pi-agent-core`**（Agent 循环 / 状态 / 工具 / 事件）与 **`@earendil-works/pi-ai`**（各家模型 API 的统一流式适配层）编写，**不依赖 `pi-coding-agent`**。
 
 - 终端里流式输出文本与思考过程（thinking）
-- 自带 9 个工具：6 个本地工具（读/写/改/搜/跑命令，写与执行要批准）+ 2 个联网工具（见下）+ 1 个演示工具（当前时间），支持并行工具调用
+- 自带 16 个工具：6 个本地工具（读/写/改/搜/跑命令，写与执行要批准）+ 2 个联网工具（见下）+ 技能工具 + 3 个提醒工具 + 3 个记忆工具（记住/回忆/忘记）+ 1 个演示工具（当前时间），支持并行工具调用
 - 开箱即用的联网能力：`web_search`（无 key 走 DuckDuckGo，配 key 换成 Tavily / Exa / Brave）与 `web_fetch`；内网地址一律拒绝
 - 支持三种线上协议，切换只改 `.env`：
   `anthropic-messages`、`openai-completions`、`openai-responses`
@@ -26,7 +26,7 @@ steve 是一个最小但完整的流式对话 Agent，直接基于 `@earendil-wo
 | --- | --- | --- |
 | L1 入口 | `src/entries/` | 进程入口：CLI（REPL / 单次提问 / slash 命令）、常驻服务 `serve.ts`、后台服务启停（`service.ts` / `supervisor.ts` / `reload.ts`）、微信登录，以及管理后台（`admin/routes.ts` + 内嵌单文件页面 `admin/page.ts`） |
 | L2 协议 | `src/protocols/` | ACP 服务端（`acp/`：传输、方法处理、`session/update` 映射、由客户端执行的工具）、HTTP/SSE 基础层（`http/`：路由、JSON、SSE 帧、token）与飞书机器人（`feishu/`：HTTP 回调解析/签名/加密、长连接 WebSocket + protobuf 帧、Open API 客户端） |
-| L3 功能 | `src/features/` | 按模块分子目录：`agent/`（运行时、装配、归一化、重试、运行执行器）、`session/`（事件日志、折叠、投影、存储、会话策略）、`config/`（配置读取与热更新）、`policy/`（权限）、`approval/`（人工审批）、`context/`（上下文压缩）、`mcp/`、`skill/`（技能目录与 `skill` 工具）、`tools/`、`web/`（联网）、`trigger/`（主动触发）、`channel/`（微信与二维码）、`service/`（pidfile）；契约与公共设施（`contract.ts` / `events.ts` / `environment.ts` / `logging.ts`）留在根部 |
+| L3 功能 | `src/features/` | 按模块分子目录：`agent/`（运行时、装配、归一化、重试、运行执行器）、`session/`（事件日志、折叠、投影、存储、会话策略）、`config/`（配置读取与热更新）、`policy/`（权限）、`approval/`（人工审批）、`context/`（上下文压缩）、`mcp/`、`skill/`（技能目录与 `skill` 工具）、`memory/`（长期记忆的存储与检索）、`tools/`、`web/`（联网）、`trigger/`（主动触发）、`channel/`（微信与二维码）、`service/`（pidfile）；契约与公共设施（`contract.ts` / `events.ts` / `environment.ts` / `logging.ts`）留在根部 |
 | L3′ 拓展 | `src/extensions/` | 插件宿主 + **内置插件**（会话命令就住在这里）；一切能力都通过插件贡献 |
 | L4 内核 | `src/kernel/` | **唯一**装配 pi-agent-core `Agent` 的地方：streamFn、上下文净化、thinking 等级、hooks |
 | L5 模型 | `src/model/` | pi-ai 对接：`.env` / `AppConfig`、`Model` 构造、`StreamFn`（协议路由 + 鉴权 + 错误编码进流） |
@@ -95,6 +95,8 @@ features/mcp/                   MCP
 features/skill/                 技能（按需加载的操作手册）
   catalog.ts                    扫描 ~/.steve/skills：front matter、正文与附件、系统提示片段、读写校验
   tool.ts                       `skill` 工具的 schema 与结果形状（名字找不到就抛错，附件按名字读）
+features/memory/                长期记忆
+  store.ts                      ~/.steve/memory 的画像与事实：原子读写、去重、关键词/标签检索、注入块
 features/tools/                 工具
   local-tools.ts                本地工具（read_file / glob / grep / write_file / edit_file / run_command）
   annotations.ts                工具声明（permission / metadata / describe）的注册表
@@ -117,6 +119,7 @@ features/channel/               聊天渠道的作法（协议细节在 model/�
 features/service/pidfile.ts     pidfile 协议（按端口、首行记录 + 次行 pid）与跨平台停进程
 
 ── L3′ 拓展（extensions/）─────────────────────────────────────────────
+src/extensions/builtin/memory.ts  长期记忆插件：remember / recall / forget、/memory、context 注入
 src/extensions/api.ts           插件契约：on / registerTool / registerCommand / registerMcpServer / registerTrigger / ctx
 src/extensions/host.ts          插件宿主：发现、加载、钩子链、错误隔离
 src/extensions/discovery.ts     插件发现与 STEVE_EXTENSIONS / STEVE_DISCOVERY 的解析

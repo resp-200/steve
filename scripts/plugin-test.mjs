@@ -19,6 +19,10 @@ import { AcpHttpClient } from "../web/acp-http-client.js";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const scratchHome = mkdtempSync(join(tmpdir(), "steve-home-")); // isolate ~/.steve for spawned agents
+// `STEVE_HOME` wins over `HOME`/`USERPROFILE` inside steve, and Windows does not
+// use `HOME` for `homedir()` — setting it once isolates both the in-process host
+// and every spawned agent on every platform.
+process.env.STEVE_HOME = join(scratchHome, ".steve");
 const MOCK_PORT = Number(process.env.MOCK_PORT ?? 8898);
 const ACP_PORT = Number(process.env.PLUGIN_TEST_PORT ?? 8893);
 

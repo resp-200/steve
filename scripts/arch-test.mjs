@@ -204,6 +204,9 @@ const CAPABILITY_IMPORTERS = {
 		owners: ["extensions/builtin/web-tools.ts"],
 		internal: ["features/search-providers.ts", "features/search-config.ts"],
 	},
+	// Nested capabilities are matched by module path, not by basename: memory is
+	// a directory (`features/memory/`), and only its plugin may reach inside it.
+	"memory": { owners: ["extensions/builtin/memory.ts"], internal: ["features/memory/store.ts"] },
 };
 const capabilityLeaks = [];
 for (const { full, rel } of files) {
@@ -311,9 +314,15 @@ for (const { full, rel } of files) {
 		if (rel.startsWith("extensions/") && targetDir === "features") {
 			// 契约文件随便用；能力实现只允许被它自己的插件引用（local-tools 这类豁免）。
 			const targetName = targetRel.split("/").pop().replace(/\.ts$/, "");
+			const targetPath = targetRel.replace(/\.ts$/, "");
+			// Flat capabilities (`features/web/web-tools.ts`) are keyed by basename;
+			// nested ones (`features/memory/store.ts`) by the module directory.
+			const capability = Object.keys(CAPABILITY_IMPORTERS).find(
+				(name) => targetName === name || targetPath === `features/${name}` || targetPath.startsWith(`features/${name}/`),
+			);
 			const allowed =
 				CONTRACTS_FOR_EXTENSIONS.has(targetRel.split("/").pop()) ||
-				(CAPABILITY_IMPORTERS[targetName]?.owners.includes(rel) ?? false);
+				(capability !== undefined && CAPABILITY_IMPORTERS[capability].owners.includes(rel));
 			if (!allowed) badLateralToFeatures.push(`${rel} → ${targetRel}`);
 		}
 	}

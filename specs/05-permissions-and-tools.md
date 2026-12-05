@@ -17,7 +17,8 @@
 ## 3. 权限等级
 
 - `permission: "auto"` **只给只读且无副作用**的工具（如 `web_search` / `web_fetch`）：查资料不改本机任何东西，每次都弹窗只会让模型不敢查。
-- 只要工具有副作用，就必须声明 `permission: "ask"` **并实现 `describe`**。
+- **例外：只写 `~/.steve/` 下该能力自己的状态文件**（提醒的 `reminders.json`、记忆的 `~/.steve/memory`）不算工作区副作用，可以 `auto`；不能借这个例外碰用户文件、其他能力的存储或外部服务。
+- 只要工具有工作区或外部副作用，就必须声明 `permission: "ask"` **并实现 `describe`**。
 - `auto` 不等于无约束：`web_fetch` 仍然自己做 SSRF 与大小时长限制。
 - MCP 工具一律先问权限（它们能做的事和 server 一样多）。
 
@@ -41,7 +42,7 @@
 
 ## 7. 新增一个有副作用的工具时，自检清单
 
-- [ ] 声明了 `permission: "ask"` 与 `describe`（有 diff 就给 diff）
+- [ ] 有工作区/外部副作用（不是只写 `~/.steve/` 自己的状态）→ 声明 `permission: "ask"` 与 `describe`（有 diff 就给 diff）
 - [ ] 所有失败分支走 `throw`，没有把错误塞进 `content`
 - [ ] 涉及路径 → 走统一的收敛函数，不自己拼 `resolve()`
 - [ ] 有网络请求 → 限大小、限时长、防 SSRF

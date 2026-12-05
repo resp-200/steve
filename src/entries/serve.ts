@@ -39,6 +39,7 @@ import {
 	writeSkill,
 	type SkillCatalog,
 } from "../features/skill/catalog.js";
+import { forgetFact, readMemory, rememberFact, setPinned, writeProfile } from "../features/memory/store.js";
 import { assembleAgent } from "../features/agent/assembly.js";
 import type { AgentTool } from "../features/contract.js";
 import { createLogger, defaultLogDir, isLogLevel, type LogLevel } from "../features/logging.js";
@@ -87,7 +88,16 @@ import {
 import { envFileCandidates, loadEnvFiles, steveHomeDir, type AppConfig } from "../model/config.js";
 import { VERSION } from "../model/version.js";
 import { ADMIN_PAGE } from "./admin/page.js";
-import { ADMIN_PAGE_PATHS, createAdminRoutes, type PiExtensionSaveRequest, type PiExtensionView, type SessionAdminView, type SessionSaveRequest } from "./admin/routes.js";
+import {
+	ADMIN_PAGE_PATHS,
+	createAdminRoutes,
+	type MemorySaveRequest,
+	type MemoryView,
+	type PiExtensionSaveRequest,
+	type PiExtensionView,
+	type SessionAdminView,
+	type SessionSaveRequest,
+} from "./admin/routes.js";
 import { startHttpServer, type HttpExchange, type HttpRoute } from "../protocols/http/events.js";
 import {
 	classifyFeishuPayload,
@@ -2395,6 +2405,22 @@ async function main(): Promise<void> {
 		},
 	];
 
+	/**
+	 * The console's view of memory. Read on demand: a fact added by a run a second
+	 * ago must be visible here, and a fact saved here must be in the next prompt.
+	 */
+	const memoryView = async (): Promise<MemoryView> => {
+		const snapshot = await readMemory();
+		return {
+			dir: snapshot.dir,
+			file: snapshot.file,
+			profileFile: snapshot.profileFile,
+			profile: snapshot.profile,
+			facts: snapshot.facts,
+			problems: snapshot.problems,
+		};
+	};
+
 	if (parsed.admin) {
 		routes.push(
 			...createAdminRoutes({
@@ -2571,6 +2597,31 @@ async function main(): Promise<void> {
 					refreshSkills("console save");
 					skillsStampOf();
 					return { ok: true as const, catalog: skillCatalog };
+				},
+				// Memory: the page edits the same files the model's tools use, so a
+				// remembered fact is in the next prompt without a restart — and a
+				// fact deleted here is gone from the next prompt too.
+				memoryState: memoryView,
+				memorySave: async (request: MemorySaveRequest) => {
+					try {
+						if (request.action === "save") {
+							await rememberFact({
+								text: request.text,
+								...(request.tags !== undefined ? { tags: request.tags } : {}),
+								...(request.pinned !== undefined ? { pinned: request.pinned } : {}),
+								...(request.id !== undefined ? { id: request.id } : {}),
+							});
+						} else if (request.action === "delete") {
+							await forgetFact({ id: request.id });
+						} else if (request.action === "pin") {
+							await setPinned(request.id, request.pinned);
+						} else {
+							await writeProfile(request.profile);
+						}
+						return { ok: true as const, memory: await memoryView() };
+					} catch (error) {
+						return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+					}
 				},
 				// The console's view of the model, read on demand: saving a provider has
 				// to show up immediately, and "nothing configured yet" is a state the

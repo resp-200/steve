@@ -37,7 +37,7 @@ LLM_API_KEY=mock LLM_MODEL_ID=mock LLM_BASE_URL=http://127.0.0.1:8899/anthropic 
 | 4 | **`@agentclientprotocol/sdk` 只在 `protocols/`**；协议层不认识具体工具名 | [specs/01](./specs/01-architecture-layers.md) |
 | 5 | **能力实现只能被它自己的插件 import**；入口层不实现插件命令（不许 `case "/new"`） | [specs/01](./specs/01-architecture-layers.md) |
 | 6 | **`StreamFn` 永不 throw**（错误编码进流）；**工具失败一律 throw**（不许把错误塞进 `content`） | [specs/04](./specs/04-error-handling.md) · [specs/05](./specs/05-permissions-and-tools.md) |
-| 7 | **有副作用的工具必须 `permission: "ask"` + 实现 `describe`**；`auto` 只给只读无副作用 | [specs/05](./specs/05-permissions-and-tools.md) |
+| 7 | **有副作用的工具必须 `permission: "ask"` + 实现 `describe`**；`auto` 只给只读无副作用（只写 `~/.steve/` 下能力自己的状态文件除外） | [specs/05](./specs/05-permissions-and-tools.md) |
 | 8 | **安全边界（路径收敛 / 截断 / SSRF / 毁灭性命令）在核心，插件只能加约束** | [specs/05](./specs/05-permissions-and-tools.md) · [specs/06](./specs/06-security-and-hygiene.md) |
 | 9 | **不新增运行时依赖**（白名单外必须先证明标准库不够）；**不依赖 `pi-coding-agent`** | [specs/03](./specs/03-naming-and-style.md) |
 | 10 | **版本号只有 `package.json` 一处**；`.env` / `.steve/` 永不入库；公开文件无内网域名 / key / 真名 / 家目录路径 | [specs/06](./specs/06-security-and-hygiene.md) · [specs/08](./specs/08-git-and-release.md) |

@@ -152,6 +152,7 @@ run("MCP 热加载（mcp-hot）", "node", ["scripts/mcp-hot-test.mjs"]);
 run("技能（skill）", "node", ["scripts/skill-test.mjs"]);
 run("定时提醒（reminder）", "node", ["scripts/reminder-test.mjs"]);
 run("定时任务计划与执行记录（reminder plan）", "node", ["scripts/reminder-plan-test.mjs"]);
+run("长期记忆（memory）", "node", ["scripts/memory-test.mjs"]);
 run("执行轨迹（trace）", "node", ["scripts/trace-test.mjs"]);
 
 if (!fast) {

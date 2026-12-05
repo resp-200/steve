@@ -48,6 +48,7 @@ import { webTools } from "./builtin/web-tools.js";
 import { mcpConfig } from "./builtin/mcp-config.js";
 import { watchConfig } from "./builtin/watch-config.js";
 import { reminderTools } from "./builtin/reminder-tools.js";
+import { memory } from "./builtin/memory.js";
 import { sessionCommands } from "./builtin/session-commands.js";
 import { discoverExtensionFiles, discoveryEnabled, pluginPaths } from "./discovery.js";
 import type { PiModelDescriptor } from "./pi/adapter.js";
@@ -202,6 +203,7 @@ export async function loadExtensions(options: ExtensionHostOptions): Promise<Ext
 					{ label: "builtin:mcp-config", factory: mcpConfig as PluginFactory },
 					{ label: "builtin:watch-config", factory: watchConfig as PluginFactory },
 					{ label: "builtin:reminder-tools", factory: reminderTools as PluginFactory },
+					{ label: "builtin:memory", factory: memory as PluginFactory },
 				]),
 	];
 
