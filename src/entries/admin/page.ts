@@ -281,6 +281,15 @@ button { cursor: pointer; }
 .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .card-title { font-size: 14px; font-weight: 600; }
 .card-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 3px; }
+/* 网关：每个渠道一张可折叠卡片，默认收起，只留标题与状态徽章 */
+.gw-card > summary { list-style: none; cursor: pointer; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.gw-card > summary::-webkit-details-marker { display: none; }
+.gw-card > summary::marker { content: ""; }
+.gw-card > summary:hover .card-title { color: var(--primary); }
+.gw-summary-text { min-width: 0; }
+.gw-chevron { flex: none; width: 8px; height: 8px; margin: 7px 2px 0 0; border-right: 1.5px solid var(--text-muted); border-bottom: 1.5px solid var(--text-muted); transform: rotate(-45deg); transition: transform .15s ease; }
+.gw-card[open] > summary .gw-chevron { transform: rotate(45deg); }
+.gw-body { margin-top: 16px; }
 .mt { margin-top: 16px; }
 .stack { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
 .muted { color: var(--text-muted); }
@@ -1089,13 +1098,15 @@ body {
             <p class="page-desc">把事件流接入聊天网关。飞书机器人默认使用<b>长连接</b>接收事件，不需要公网回调地址；也可以切换为 HTTP 回调（<span class="mono">/feishu/events</span>，需要公网可访问地址）。</p>
           </div>
         </div>
-        <div class="card card-pad">
-          <div class="card-head">
-            <div>
+        <details class="card card-pad gw-card">
+          <summary class="gw-summary">
+            <div class="gw-summary-text">
               <div class="card-title">飞书机器人 <span id="feishuStatus"></span></div>
-              <div class="card-sub">配置变更保存后需重启服务生效；留空的字段表示保持不变。</div>
+              <div class="card-sub">默认折叠，点开再改；保存后需重启服务生效，留空的字段表示保持不变。</div>
             </div>
-          </div>
+            <span class="gw-chevron" aria-hidden="true"></span>
+          </summary>
+          <div class="gw-body">
           <div class="kv-list" id="feishuDetails">
             <div class="loading">加载中…</div>
           </div>
@@ -1135,14 +1146,17 @@ body {
               <span class="muted small">保存后需重启服务生效。</span>
             </div>
           </form>
-        </div>
-        <div class="card card-pad mt">
-          <div class="card-head">
-            <div>
-              <div class="card-title">微信 ClawBot <span id="wechatStatus"></span></div>
-              <div class="card-sub">用手机微信扫码登录，登录记录写在 <span class="mono" id="wechatFile">~/.steve/wechat.json</span>；保存后需重启服务生效。默认只有扫码的那个号能让它做事。</div>
-            </div>
           </div>
+        </details>
+        <details class="card card-pad gw-card mt">
+          <summary class="gw-summary">
+            <div class="gw-summary-text">
+              <div class="card-title">微信 ClawBot <span id="wechatStatus"></span></div>
+              <div class="card-sub">默认折叠，点开再扫码；登录记录写在 <span class="mono" id="wechatFile">~/.steve/wechat.json</span>，保存后需重启服务生效。默认只有扫码的那个号能让它做事。</div>
+            </div>
+            <span class="gw-chevron" aria-hidden="true"></span>
+          </summary>
+          <div class="gw-body">
           <div class="kv-list" id="wechatDetails">
             <div class="loading">加载中…</div>
           </div>
@@ -1151,7 +1165,8 @@ body {
             <button type="button" class="btn secondary" id="wechatLogoutBtn">退出登录</button>
             <span class="muted small" id="wechatHint">登录用的是 ClawBot 官方二维码；扫码后本机保存 token。</span>
           </div>
-        </div>
+          </div>
+        </details>
         <div class="planned-grid">
           <div class="planned">
             <h3>企业微信</h3>
