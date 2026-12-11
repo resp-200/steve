@@ -1,114 +1,114 @@
 {
-	"name": "@zhyoung/steve",
-	"version": "0.1.22",
-	"type": "module",
-	"description": "steve — a minimal streaming chat agent + ACP server built on @earendil-works/pi-agent-core and @earendil-works/pi-ai",
-	"license": "MIT",
-	"author": "zhyoung",
-	"repository": {
-		"type": "git",
-		"url": "git+https://github.com/resp-200/steve.git"
-	},
-	"homepage": "https://github.com/resp-200/steve#readme",
-	"bugs": "https://github.com/resp-200/steve/issues",
-	"keywords": [
-		"agent",
-		"acp",
-		"agent-client-protocol",
-		"llm",
-		"cli",
-		"mcp"
-	],
-	"engines": {
-		"node": ">=22.19.0"
-	},
-	"bin": {
-		"steve": "dist/entries/cli.js",
-		"steve-acp": "dist/protocols/acp/main.js",
-		"steve-acp-serve": "scripts/steve-acp-serve.mjs",
-		"steve-serve": "dist/entries/serve.js",
-		"steve-reload": "dist/entries/reload.js",
-		"steve-wechat": "dist/entries/wechat-login.js"
-	},
-	"files": [
-		"dist",
-		"scripts/steve-acp-serve.mjs",
-		"web",
-		"test-acp-jsonrpc.html",
-		"mcp.example.json",
-		".env.example",
-		"README.md",
-		"LICENSE"
-	],
-	"publishConfig": {
-		"access": "public",
-		"registry": "https://registry.npmjs.org/"
-	},
-	"scripts": {
-		"prepublishOnly": "npm run build",
-		"dev": "tsx src/entries/cli.ts",
-		"mock": "node scripts/mock-server.mjs",
-		"acp": "node dist/protocols/acp/main.js",
-		"acp:dev": "tsx src/protocols/acp/main.ts",
-		"acp:client": "node scripts/acp-client.mjs",
-		"acp:probe": "node scripts/acp-http-probe.mjs",
-		"acp:ui-test": "node scripts/acp-ui-test.mjs",
-		"acp:serve": "node scripts/steve-acp-serve.mjs",
-		"serve": "node dist/entries/serve.js",
-		"serve:dev": "tsx src/entries/serve.ts",
-		"plugins:test": "node scripts/plugin-test.mjs",
-		"bindings:test": "node scripts/bindings-test.mjs",
-		"pi:test": "node scripts/pi-extensions-test.mjs",
-		"tools:test": "node scripts/local-tools-test.mjs",
-		"web:test": "node scripts/web-tools-test.mjs",
-		"sessions:test": "node scripts/session-test.mjs",
-		"streams:test": "node scripts/stream-log-test.mjs",
-		"folds:test": "node scripts/state-fold-test.mjs",
-		"compaction:test": "node scripts/compaction-test.mjs",
-		"triggers:test": "node scripts/trigger-test.mjs",
-		"serve:test": "node scripts/serve-test.mjs",
-		"service:test": "node scripts/service-test.mjs",
-		"live-config:test": "node scripts/live-config-test.mjs",
-		"permission:test": "node scripts/permission-test.mjs",
-		"feishu:test": "node scripts/feishu-test.mjs",
-		"admin:test": "node scripts/admin-test.mjs",
-		"admin:ui-test": "node scripts/admin-ui-test.mjs",
-		"projections:test": "node scripts/projection-test.mjs",
-		"environments:test": "node scripts/environment-test.mjs",
-		"workers:test": "node scripts/worker-test.mjs",
-		"config:test": "node scripts/config-test.mjs",
-		"prompt:test": "node scripts/prompt-test.mjs && node scripts/prompt-hot-test.mjs",
-		"headers:test": "node scripts/request-headers-test.mjs",
-		"feishu-card:test": "node scripts/feishu-card-test.mjs && node scripts/feishu-card-tool-test.mjs",
-		"feishu-markdown:test": "node scripts/feishu-markdown-test.mjs",
-		"image:test": "node scripts/image-test.mjs",
-		"wechat:test": "node scripts/wechat-test.mjs",
-		"mcp:test": "node scripts/mcp-test.mjs",
-		"mcp-hot:test": "node scripts/mcp-hot-test.mjs",
-		"skill:test": "node scripts/skill-test.mjs",
-		"reminder:test": "node scripts/reminder-test.mjs",
-		"memory:test": "node scripts/memory-test.mjs",
-		"trace:test": "node scripts/trace-test.mjs",
-		"arch:test": "node scripts/arch-test.mjs",
-		"verify": "node scripts/verify.mjs",
-		"start": "node dist/entries/cli.js",
-		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
-		"build": "npm run clean && tsc -p tsconfig.json",
-		"typecheck": "tsc -p tsconfig.json --noEmit",
-		"acp:ui-sync": "node scripts/sync-ui-client.mjs",
-		"verify:ci": "node scripts/verify.mjs --fast"
-	},
-	"dependencies": {
-		"@agentclientprotocol/sdk": "^1.4.0",
-		"@earendil-works/pi-agent-core": "^0.85.1",
-		"@earendil-works/pi-ai": "^0.85.1"
-	},
-	"devDependencies": {
-		"@types/node": "^22.19.0",
-		"tsx": "^4.20.0",
-		"typescript": "^5.9.0"
-	},
-	"optionalDependencies": {
-		"ws": "^8.18.0"
-	}
+  "name": "@zhyoung/steve",
+  "version": "0.1.23",
+  "type": "module",
+  "description": "steve — a minimal streaming chat agent + ACP server built on @earendil-works/pi-agent-core and @earendil-works/pi-ai",
+  "license": "MIT",
+  "author": "zhyoung",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/resp-200/steve.git"
+  },
+  "homepage": "https://github.com/resp-200/steve#readme",
+  "bugs": "https://github.com/resp-200/steve/issues",
+  "keywords": [
+    "agent",
+    "acp",
+    "agent-client-protocol",
+    "llm",
+    "cli",
+    "mcp"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "steve": "dist/entries/cli.js",
+    "steve-acp": "dist/protocols/acp/main.js",
+    "steve-acp-serve": "scripts/steve-acp-serve.mjs",
+    "steve-serve": "dist/entries/serve.js",
+    "steve-reload": "dist/entries/reload.js",
+    "steve-wechat": "dist/entries/wechat-login.js"
+  },
+  "files": [
+    "dist",
+    "scripts/steve-acp-serve.mjs",
+    "web",
+    "test-acp-jsonrpc.html",
+    "mcp.example.json",
+    ".env.example",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "prepublishOnly": "npm run build",
+    "dev": "tsx src/entries/cli.ts",
+    "mock": "node scripts/mock-server.mjs",
+    "acp": "node dist/protocols/acp/main.js",
+    "acp:dev": "tsx src/protocols/acp/main.ts",
+    "acp:client": "node scripts/acp-client.mjs",
+    "acp:probe": "node scripts/acp-http-probe.mjs",
+    "acp:ui-test": "node scripts/acp-ui-test.mjs",
+    "acp:serve": "node scripts/steve-acp-serve.mjs",
+    "serve": "node dist/entries/serve.js",
+    "serve:dev": "tsx src/entries/serve.ts",
+    "plugins:test": "node scripts/plugin-test.mjs",
+    "bindings:test": "node scripts/bindings-test.mjs",
+    "pi:test": "node scripts/pi-extensions-test.mjs",
+    "tools:test": "node scripts/local-tools-test.mjs",
+    "web:test": "node scripts/web-tools-test.mjs",
+    "sessions:test": "node scripts/session-test.mjs",
+    "streams:test": "node scripts/stream-log-test.mjs",
+    "folds:test": "node scripts/state-fold-test.mjs",
+    "compaction:test": "node scripts/compaction-test.mjs",
+    "triggers:test": "node scripts/trigger-test.mjs",
+    "serve:test": "node scripts/serve-test.mjs",
+    "service:test": "node scripts/service-test.mjs",
+    "live-config:test": "node scripts/live-config-test.mjs",
+    "permission:test": "node scripts/permission-test.mjs",
+    "feishu:test": "node scripts/feishu-test.mjs",
+    "admin:test": "node scripts/admin-test.mjs",
+    "admin:ui-test": "node scripts/admin-ui-test.mjs",
+    "projections:test": "node scripts/projection-test.mjs",
+    "environments:test": "node scripts/environment-test.mjs",
+    "workers:test": "node scripts/worker-test.mjs",
+    "config:test": "node scripts/config-test.mjs",
+    "prompt:test": "node scripts/prompt-test.mjs && node scripts/prompt-hot-test.mjs",
+    "headers:test": "node scripts/request-headers-test.mjs",
+    "feishu-card:test": "node scripts/feishu-card-test.mjs && node scripts/feishu-card-tool-test.mjs",
+    "feishu-markdown:test": "node scripts/feishu-markdown-test.mjs",
+    "image:test": "node scripts/image-test.mjs",
+    "wechat:test": "node scripts/wechat-test.mjs",
+    "mcp:test": "node scripts/mcp-test.mjs",
+    "mcp-hot:test": "node scripts/mcp-hot-test.mjs",
+    "skill:test": "node scripts/skill-test.mjs",
+    "reminder:test": "node scripts/reminder-test.mjs",
+    "memory:test": "node scripts/memory-test.mjs",
+    "trace:test": "node scripts/trace-test.mjs",
+    "arch:test": "node scripts/arch-test.mjs",
+    "verify": "node scripts/verify.mjs",
+    "start": "node dist/entries/cli.js",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "acp:ui-sync": "node scripts/sync-ui-client.mjs",
+    "verify:ci": "node scripts/verify.mjs --fast"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^1.4.0",
+    "@earendil-works/pi-agent-core": "^0.85.1",
+    "@earendil-works/pi-ai": "^0.85.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  },
+  "optionalDependencies": {
+    "ws": "^8.18.0"
+  }
 }
