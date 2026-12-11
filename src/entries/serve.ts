@@ -8,6 +8,7 @@
  * same event vocabulary the CLI and ACP speak, so the views stay consistent.
  */
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { compactionEventFor } from "../features/context/compaction.js";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, watchFile, unwatchFile, writeFileSync, type FSWatcher } from "node:fs";
@@ -1027,6 +1028,15 @@ async function main(): Promise<void> {
 	 * also why the tools can stay a built-in plugin with no knowledge of channels.
 	 */
 	let currentDelivery: { channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string } | undefined;
+	/**
+	 * The delivery of the run being executed, not of the last chat that spoke.
+	 *
+	 * Two channels are served by one process, so a single "current" variable is a
+	 * last-writer-wins race: a Feishu message arriving mid-run made a reminder set
+	 * in WeChat answer in Feishu. A run therefore carries its own delivery through
+	 * async context, and the global is only the fallback for callers with no run.
+	 */
+	const runDelivery = new AsyncLocalStorage<{ channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string }>();
 	const deliveries = new Map<string, { channel: "feishu" | "wechat" | "console"; key: string; contextToken?: string; at: number }>();
 	const DELIVERY_TTL_MS = 7 * 24 * 60 * 60_000;
 	/** The channel a reminder should answer on for a given conversation key. */
@@ -1382,17 +1392,19 @@ async function main(): Promise<void> {
 			},
 		});
 		const runImages = [...pictures.images, ...quote.images];
-		const submitted = await worker.submit(
-			streamId,
-			{
-				// `/new` is handled before this point, so the input is the message.
-				text,
-				...(runImages.length > 0 ? { images: runImages } : {}),
-				scene: "feishu",
-				extraTools: [cardTool, feishuImageTool, feishuFileTool],
-				onBusy: "steer",
-			},
-			"foreground",
+		const submitted = await runDelivery.run({ channel: "feishu", key: message.chatId }, () =>
+			worker.submit(
+				streamId,
+				{
+					// `/new` is handled before this point, so the input is the message.
+					text,
+					...(runImages.length > 0 ? { images: runImages } : {}),
+					scene: "feishu",
+					extraTools: [cardTool, feishuImageTool, feishuFileTool],
+					onBusy: "steer",
+				},
+				"foreground",
+			),
 		);
 		if (!submitted.accepted) {
 			await feishuClient.replyText(message.messageId, `现在不能开始执行：${submitted.reason ?? "busy"}`);
@@ -1761,16 +1773,18 @@ async function main(): Promise<void> {
 						? `[引用消息] ${event.quoted.title}`
 						: "[引用消息（微信只传来引用指针，没带被引用内容）]";
 		const text = [quoted, attachments.note === "" ? spoken : `${spoken}\n\n${attachments.note}`].filter((part) => part !== "").join("\n\n");
-		const submitted = await worker.submit(
-			streamId,
-			{
-				text,
-				...(attachments.images.length > 0 ? { images: attachments.images } : {}),
-				scene: "wechat",
-				onBusy: "steer",
-				extraTools: [imageTool, wechatFileTool],
-			},
-			"foreground",
+		const submitted = await runDelivery.run({ channel: "wechat", key: event.userId, contextToken: event.contextToken }, () =>
+			worker.submit(
+				streamId,
+				{
+					text,
+					...(attachments.images.length > 0 ? { images: attachments.images } : {}),
+					scene: "wechat",
+					onBusy: "steer",
+					extraTools: [imageTool, wechatFileTool],
+				},
+				"foreground",
+			),
 		);
 		if (!submitted.accepted) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: `现在不能开始执行：${submitted.reason ?? "busy"}` });
@@ -2264,6 +2278,8 @@ async function main(): Promise<void> {
 					return;
 				}
 				const images = Array.isArray(body.images) ? (body.images as { mimeType: string; data: string }[]) : undefined;
+				// Narrowing does not survive into the callback below, so keep the text here.
+				const consoleText = body.text;
 				// A slash command is answered here, not by a run: sending `/mcp` to the
 				// model would spend a turn on a table the plugin already knows, and on a
 				// machine with no provider it would fail outright.
@@ -2294,10 +2310,12 @@ async function main(): Promise<void> {
 					exchange.json(202, { runId: `command-${appended.first}`, command: true, reply: reminderReply });
 					return;
 				}
-				const submitted = await worker.submit(
-					streamId,
-					{ text: body.text, ...(images !== undefined ? { images } : {}), ...(body.onBusy === "new" ? { onBusy: "new" as const } : {}) },
-					"foreground",
+				const submitted = await runDelivery.run({ channel: "console", key: streamId }, () =>
+					worker.submit(
+						streamId,
+						{ text: consoleText, ...(images !== undefined ? { images } : {}), ...(body.onBusy === "new" ? { onBusy: "new" as const } : {}) },
+						"foreground",
+					),
 				);
 				if (!submitted.accepted) {
 					exchange.json(400, { error: submitted.reason ?? "not accepted" });
@@ -2689,7 +2707,7 @@ async function main(): Promise<void> {
 			return mcpStatuses;
 		},
 		get delivery() {
-			return currentDelivery;
+			return runDelivery.getStore() ?? currentDelivery;
 		},
 		stats: () => ({
 			turns: 0,
