@@ -41,6 +41,14 @@ import type { Logger } from "../../types.js";
  */
 const NO_CONFIG_MESSAGE = "没有可用的模型配置：在控制台的「模型供应商」里添加并激活一个，下一条消息即可生效。";
 
+/**
+ * Attached to a message folded into a run already in flight. Without it the
+ * model tends to treat a mid-turn addition as a second question and restate
+ * everything it just said; with it, the addition stays an addition.
+ */
+const STEER_NOTE =
+	"（上面这条是用户在上一轮答复途中补发的消息：如果它和刚问的是同一件事，不要重复已经说过的内容，只补充新的信息。）";
+
 /** The input that starts a run; appended to the stream before `run.started`. */
 export interface RunInput {
 	text: string;
@@ -722,7 +730,12 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 		]);
 		const message: AgentMessage = {
 			role: "user",
-			content: [{ type: "text", text: input.text }],
+			content: [
+				{ type: "text", text: input.text },
+				// 途中补发的一句话，模型容易当成第二个问题、把上一轮已经说过的再讲一遍。
+				// 这条注记只在本次运行里给模型看，流里记录的仍是原始文本。
+				{ type: "text", text: STEER_NOTE },
+			],
 			timestamp: Date.now(),
 		} as AgentMessage;
 		run.pending.push(message);

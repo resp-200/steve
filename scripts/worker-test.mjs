@@ -519,6 +519,11 @@ try {
 	const midS = await workerS.submit(idS, { text: "补充：只看测试脚本", onBusy: "steer" });
 	check("运行中再发一条消息：不新建 run，折进当前 run", midS.accepted === true && midS.steered === true && midS.runId === firstS.runId, `${midS.reason ?? ""}/${midS.runId === firstS.runId}`);
 	check("插话消息交给了正在跑的 agent（原生 steer 队列）", steeredMessages.length === 1 && steeredMessages[0]?.content?.[0]?.text === "补充：只看测试脚本", `${steeredMessages.length}`);
+	check(
+		"插话消息带一条注记，提醒模型别把补发当成新问题重讲",
+		String(steeredMessages[0]?.content?.[1]?.text ?? "").includes("不要重复已经说过的内容"),
+		JSON.stringify(steeredMessages[0]?.content?.[1] ?? null),
+	);
 	steerAgent.release();
 	await workerS.drain();
 	const eventsS = await readEvents(idS);
