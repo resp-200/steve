@@ -143,12 +143,33 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 			? options.config
 			: { ...options.config, requestHeaders: { ...options.config.requestHeaders, sessionId: options.requestSessionId } };
 	const extensions = options.extensions;
+	const composePrompt = (identity: string | undefined, persona: string | undefined): string => {
+		const skills = options.skills?.();
+		return composeSystemPrompt({
+			scene: "cli",
+			...(identity !== undefined ? { identity } : {}),
+			...(persona !== undefined ? { persona } : {}),
+			...(skills !== undefined && skills !== "" ? { skills } : {}),
+			details: { cwd: process.cwd() },
+		});
+	};
+	let systemPrompt = options.systemPrompt ?? composePrompt(config.identity, config.persona);
+	let currentIdentity = config.identity;
+	let currentPersona = config.persona;
 	/** Set by the compaction hook, so `/stats` and the event log can report it. */
 	let lastCompaction: CompactionResult | undefined;
+	const callerOnCompact = typeof options.compaction === "object" ? options.compaction.onCompact : undefined;
 	const compactionSetting: AgentAssemblyOptions["compaction"] =
 		options.compaction === false
 			? false
-			: { ...(typeof options.compaction === "object" ? options.compaction : {}), onCompact: (result) => { lastCompaction = result; } };
+			: {
+					...(typeof options.compaction === "object" ? options.compaction : {}),
+					currentSettings: () => systemPrompt,
+					onCompact: (result, transcript) => {
+						lastCompaction = result;
+						callerOnCompact?.(result, transcript);
+					},
+				};
 	const assembly =
 		options.assembly ??
 		assembleAgent({
@@ -167,21 +188,12 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 	/** Same array identity for the session lifetime: `/mcp` sees background updates. */
 	const mcpServers: McpServerStatus[] = [...(options.mcpServers ?? [])];
 
-	const composePrompt = (identity: string | undefined, persona: string | undefined): string => {
-		const skills = options.skills?.();
-		return composeSystemPrompt({
-			scene: "cli",
-			...(identity !== undefined ? { identity } : {}),
-			...(persona !== undefined ? { persona } : {}),
-			...(skills !== undefined && skills !== "" ? { skills } : {}),
-			details: { cwd: process.cwd() },
-		});
-	};
-	let systemPrompt = options.systemPrompt ?? composePrompt(config.identity, config.persona);
-
 	/**
 	 * Picks up persona/identity edits between turns. pi reads `state.systemPrompt`
 	 * when a turn starts, so assigning is enough — the agent keeps its history.
+	 * A persona or identity edit also forces an internal context rebuild: old
+	 * assistant replies are summarized away instead of waiting for the token
+	 * threshold, while the session itself (and its history view) stays intact.
 	 *
 	 * Done per turn rather than on every message *part* so the provider's prompt
 	 * cache still hits within a turn; the file is small and reads are cheap.
@@ -191,11 +203,22 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 		if (options.refreshPrompt === undefined && options.skills === undefined) return;
 		// A refresh that returns nothing means "the user's part is gone now", not
 		// "keep what you had": clearing the box in the console must clear the prompt.
-		const fresh = (await options.refreshPrompt?.()) ?? {};
-		const next = composePrompt(fresh.identity ?? config.identity, fresh.persona);
-		if (next === systemPrompt) return;
-		systemPrompt = next;
-		agent.state.systemPrompt = next;
+		const fresh = options.refreshPrompt !== undefined ? (await options.refreshPrompt()) ?? {} : {};
+		const nextIdentity = fresh.identity ?? config.identity;
+		const nextPersona = options.refreshPrompt !== undefined ? fresh.persona : config.persona;
+		const roleChanged = nextIdentity !== currentIdentity || nextPersona !== currentPersona;
+		currentIdentity = nextIdentity;
+		currentPersona = nextPersona;
+		const next = composePrompt(nextIdentity, nextPersona);
+		if (next !== systemPrompt) {
+			systemPrompt = next;
+			agent.state.systemPrompt = next;
+		}
+		if (roleChanged && assembly.rebuildContext !== undefined) {
+			const messages = agent.state.messages;
+			const rebuilt = await assembly.rebuildContext(messages);
+			if (rebuilt !== messages) agent.state.messages = rebuilt;
+		}
 	};
 
 	const agent = createKernelAgent({

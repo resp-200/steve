@@ -20,6 +20,8 @@ export interface SummaryRequest {
 	messages: readonly AgentMessage[];
 	/** The summary being superseded, for an incremental update. */
 	previousSummary?: string;
+	/** The live system prompt; the summarizer must not revive its old style. */
+	currentSettings?: string;
 	/** Output budget for the summary. */
 	maxTokens: number;
 	signal?: AbortSignal;
@@ -45,7 +47,12 @@ export function createSummaryStreamer(
 		const messages = [
 			{
 				role: "user" as const,
-				content: [{ type: "text" as const, text: buildSummaryPrompt(request.messages, request.previousSummary) }],
+				content: [
+					{
+						type: "text" as const,
+						text: buildSummaryPrompt(request.messages, request.previousSummary, request.currentSettings),
+					},
+				],
 				timestamp: Date.now(),
 			},
 		];

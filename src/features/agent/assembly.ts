@@ -66,7 +66,13 @@ export interface AgentAssemblyOptions {
 	 * transcript verbatim, as before it existed. A function replaces the
 	 * summarizer (tests, or a cheaper model).
 	 */
-	compaction?: boolean | { summarize?: SummaryStreamer; log?: (message: string) => void; onCompact?: (result: CompactionResult) => void };
+	compaction?: boolean | {
+		summarize?: SummaryStreamer;
+		log?: (message: string) => void;
+		onCompact?: (result: CompactionResult, transcript: AgentMessage[]) => void;
+		/** The live system prompt, read when a summary is requested. */
+		currentSettings?: () => string | undefined;
+	};
 }
 
 export interface AgentAssembly {
@@ -76,6 +82,8 @@ export interface AgentAssembly {
 	registry: ToolRegistry;
 	/** Hooks to hand to `createKernelAgent` — the runtime's agent or a run worker's. */
 	hooks: KernelHooks;
+	/** Rewrites the whole transcript after a persona/identity change; absent when compaction is off. */
+	rebuildContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 }
 
 export function assembleAgent(options: AgentAssemblyOptions): AgentAssembly {
@@ -211,6 +219,7 @@ export function assembleAgent(options: AgentAssemblyOptions): AgentAssembly {
 					}),
 			log: settings.log ?? options.logger,
 			...(settings.onCompact !== undefined ? { onCompact: settings.onCompact } : {}),
+			...(settings.currentSettings !== undefined ? { currentSettings: settings.currentSettings } : {}),
 		});
 	}
 
@@ -232,5 +241,12 @@ export function assembleAgent(options: AgentAssemblyOptions): AgentAssembly {
 			: {}),
 	};
 
-	return { tools, registry, hooks };
+	return {
+		tools,
+		registry,
+		hooks,
+		...(compactor !== undefined
+			? { rebuildContext: (messages: AgentMessage[], signal?: AbortSignal) => compactor.rebuild(messages, signal) }
+			: {}),
+	};
 }

@@ -636,6 +636,10 @@ async function main(): Promise<void> {
 		liveConfig: () => liveConfig,
 		extensions,
 		logger: log,
+		// The worker owns compaction for service runs: it alone persists the
+		// compaction event next to that run's turns. An assembly compactor here
+		// would also rewrite requests, but its summary would never reach the log.
+		compaction: false,
 		permissions: {
 			mode: "ask",
 			// Real approvals: the broker parks the call until the console or a chat
@@ -882,8 +886,8 @@ async function main(): Promise<void> {
 		hooks: assembly.hooks,
 		// A background run's compaction has to reach the same log as its turns, or
 		// the next run rebuilds the pre-compaction history and overflows again.
-		onCompaction: async (context, result) => {
-			await log2.append(context.streamId, [compactionEventFor(context.transcript ?? [], result)]);
+		onCompaction: async (context, result, transcript) => {
+			await log2.append(context.streamId, [compactionEventFor(transcript, result)]);
 		},
 		logger: log,
 		concurrency: "serial",

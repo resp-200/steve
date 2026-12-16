@@ -18,6 +18,7 @@ import {
 	estimateContextTokens,
 	estimateMessageTokens,
 	planCompaction,
+	planContextRebuild,
 	pruneToolResults,
 	type CompactionPolicy,
 	type CompactionPlan,
@@ -27,7 +28,7 @@ import type { SummaryStreamer } from "./summary.js";
 /** What a compaction did, for the event log and `/stats`. */
 export interface CompactionResult {
 	/** Why it ran: the trigger, or the in-place tool-result pruning that preceded it. */
-	reason: "trigger" | "tool-result";
+	reason: "trigger" | "tool-result" | "settings";
 	droppedMessages: number;
 	keptMessages: number;
 	/** Estimated tokens before and after. */
@@ -44,7 +45,9 @@ export interface ContextCompactorOptions {
 	/** Where a skipped or failed compaction is reported. */
 	log?: (message: string) => void;
 	/** Called after a successful rewrite, once per run. */
-	onCompact?: (result: CompactionResult) => void;
+	onCompact?: (result: CompactionResult, transcript: AgentMessage[]) => void;
+	/** The live system prompt, so a summary cannot revive an older style. */
+	currentSettings?: () => string | undefined;
 }
 
 export interface ContextCompactor {
@@ -54,6 +57,11 @@ export interface ContextCompactor {
 	 * or when summarizing failed.
 	 */
 	apply(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]>;
+	/**
+	 * Forgets the trigger and rewrites the whole transcript after a persona or
+	 * identity change, keeping only the latest user message verbatim.
+	 */
+	rebuild(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]>;
 	/** Starts a new run: the once-per-run budget resets. */
 	beginRun(): void;
 	/** Forgets history (a `/new` in the same process). */
@@ -71,6 +79,61 @@ export function createContextCompactor(options: ContextCompactorOptions): Contex
 	/** The run's first rewritten prefix, reused until the run ends. */
 	let carried: AgentMessage[] | undefined;
 	let carriedOriginalLength = 0;
+
+	const rewrite = async (
+		messages: AgentMessage[],
+		plan: CompactionPlan,
+		before: number,
+		reason: CompactionResult["reason"],
+		pruned: number,
+		signal?: AbortSignal,
+	): Promise<AgentMessage[]> => {
+		if (summarize === undefined) {
+			options.log?.(`compaction: ${before} tokens is over the trigger but no summarizer is configured`);
+			return messages;
+		}
+
+		const started = Date.now();
+		try {
+			const currentSettings = options.currentSettings?.();
+			const summary = await summarize({
+				messages: plan.summarize,
+				...(plan.previousSummary !== undefined ? { previousSummary: plan.previousSummary } : {}),
+				...(currentSettings !== undefined && currentSettings.trim() !== "" ? { currentSettings } : {}),
+				maxTokens: policy.summaryTokens,
+				...(signal !== undefined ? { signal } : {}),
+			});
+			if (summary.trim() === "") throw new Error("the summarizer returned nothing");
+			compactedThisRun = true;
+			const next = applyCompaction(plan, summary);
+			carried = next;
+			carriedOriginalLength = messages.length;
+			const result: CompactionResult = {
+				reason: reason === "trigger" && pruned > 0 ? "tool-result" : reason,
+				droppedMessages: plan.summarize.length,
+				keptMessages: plan.keep.length,
+				before,
+				// What the next request will actually carry: measured, not trusted
+				// from the surviving messages' stale usage numbers.
+				after: next.reduce((total, message) => total + estimateMessageTokens(message), 0),
+				toolResultsPruned: pruned,
+				durationMs: Date.now() - started,
+			};
+			lastResult = result;
+			options.log?.(
+				`compaction: ${reason === "settings" ? "rebuilt" : "summarized"} ${result.droppedMessages} message(s) into ${estimateContextTokens([next[0]!])} tokens ` +
+					`(${result.before} → ${result.after}) in ${result.durationMs}ms`,
+			);
+			options.onCompact?.(result, next);
+			return next;
+		} catch (error) {
+			// Advisory, never fatal: the turn proceeds with the transcript as it is
+			// and fails the way it did before compaction existed — with the
+			// provider's own context-length error.
+			options.log?.(`compaction: skipped, ${error instanceof Error ? error.message : String(error)}`);
+			return messages;
+		}
+	};
 
 	const apply = async (messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> => {
 		if (!policy.enabled) return messages;
@@ -104,53 +167,19 @@ export function createContextCompactor(options: ContextCompactorOptions): Contex
 			return current;
 		}
 
-		if (summarize === undefined) {
-			options.log?.(`compaction: ${before} tokens is over the trigger but no summarizer is configured`);
-			return current;
-		}
+		return rewrite(current, plan, before, "trigger", prune.pruned, signal);
+	};
 
-		const started = Date.now();
-		try {
-			const summary = await summarize({
-				messages: plan.summarize,
-				...(plan.previousSummary !== undefined ? { previousSummary: plan.previousSummary } : {}),
-				maxTokens: policy.summaryTokens,
-				...(signal !== undefined ? { signal } : {}),
-			});
-			if (summary.trim() === "") throw new Error("the summarizer returned nothing");
-			compactedThisRun = true;
-			const next = applyCompaction(plan, summary);
-			carried = next;
-			carriedOriginalLength = messages.length;
-			const result: CompactionResult = {
-				reason: prune.pruned > 0 ? "tool-result" : "trigger",
-				droppedMessages: plan.summarize.length,
-				keptMessages: plan.keep.length,
-				before,
-				// What the next request will actually carry: measured, not trusted
-				// from the surviving messages' stale usage numbers.
-				after: next.reduce((total, message) => total + estimateMessageTokens(message), 0),
-				toolResultsPruned: prune.pruned,
-				durationMs: Date.now() - started,
-			};
-			lastResult = result;
-			options.log?.(
-				`compaction: summarized ${result.droppedMessages} message(s) into ${estimateContextTokens([next[0]!])} tokens ` +
-					`(${result.before} → ${result.after}) in ${result.durationMs}ms`,
-			);
-			options.onCompact?.(result);
-			return next;
-		} catch (error) {
-			// Advisory, never fatal: the turn proceeds with the transcript as it is
-			// and fails the way it did before compaction existed — with the
-			// provider's own context-length error.
-			options.log?.(`compaction: skipped, ${error instanceof Error ? error.message : String(error)}`);
-			return current;
-		}
+	const rebuild = async (messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> => {
+		if (!policy.enabled) return messages;
+		const plan = planContextRebuild(messages, policy);
+		if (plan === undefined) return messages;
+		return rewrite(messages, plan, estimateContextTokens(messages), "settings", 0, signal);
 	};
 
 	return {
 		apply,
+		rebuild,
 		policy,
 		beginRun: () => {
 			compactedThisRun = false;
