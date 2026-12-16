@@ -9,7 +9,7 @@
 | 文档 | 主题 | 主要内容 |
 | --- | --- | --- |
 | [architecture.md](./architecture.md) | 架构与数据流 | 五层分层、目录地图、一次对话的完整数据流 |
-| [agent-core.md](./agent-core.md) | 内核与模型接入 | `createKernelAgent`、`StreamFn`、系统提示词四层、失败重试、上下文窗口与压缩 |
+| [agent-core.md](./agent-core.md) | 内核与模型接入 | `createKernelAgent`、`StreamFn`、系统提示词五层、失败重试、上下文窗口与压缩 |
 | [cli.md](./cli.md) | 终端 CLI | REPL、单次提问、slash 命令、续期 |
 | [tools.md](./tools.md) | 本地工具 | 读 / 写 / 改 / 搜 / 跑命令；路径收敛、截断、超时、diff 预览 |
 | [permissions.md](./permissions.md) | 权限与审批 | 三档等级、审批申请的形状、不弹窗的原因、实现位置 |

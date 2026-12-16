@@ -130,7 +130,7 @@ src/extensions/builtin/         内置插件：会话命令（含 /mcp）、本�
 ── L4 内核 / L5 模型 ─────────────────────────────────────────────────
 src/kernel/agent.ts             createKernelAgent()：唯一组装 pi Agent 的位置
 src/model/config.ts             `.env` 读取 + 构造 pi 的 Model
-src/model/prompt.ts             系统提示词组装：身份 / 角色设定 / 场景 / 环境四层
+src/model/prompt.ts             系统提示词组装：身份 / 角色设定 / 当前设定优先 / 场景 / 环境五层
 src/model/feishu/               飞书协议：卡片构建（card.ts）、消息格式与分块（markdown.ts）
 src/model/wechat/client.ts      微信 iLink 协议：请求头/base_info、消息解析、发送体、会话读写
 src/model/request-headers.ts    请求头模板展开与 host 匹配（被 model/stream 与 features/config 共用）

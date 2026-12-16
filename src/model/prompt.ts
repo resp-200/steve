@@ -1,12 +1,13 @@
 /**
  * System prompt assembly (model layer, zero upward dependencies).
  *
- * One prompt per entry point, assembled from four ordered layers:
+ * One prompt per entry point, assembled from five ordered layers:
  *
  *   1. identity  — who the agent is and how it works; the same everywhere
  *   2. persona   — the user's own role instructions, layered on top (optional)
- *   3. scene     — what this particular entry point can and cannot do
- *   4. details   — per-session facts (working directory, roots)
+ *   3. priority  — the live persona outranks the assistant's older replies
+ *   4. scene     — what this particular entry point can and cannot do
+ *   5. details   — per-session facts (working directory, roots)
  *
  * Only the identity *body* is overridable (`LLM_SYSTEM_PROMPT`): the scenes and
  * details still apply, because they describe real constraints of the runtime and
@@ -51,6 +52,18 @@ export const AGENT_WORKING_RULES = [
 
 /** `LLM_SYSTEM_PROMPT` replaces the identity body; the rest of each layer still applies. */
 export const DEFAULT_IDENTITY = `${AGENT_IDENTITY}\n\n${AGENT_WORKING_RULES}`;
+
+/**
+ * The user's live settings outrank the model's own earlier replies. Without
+ * this, deleting a persona still leaves its verbal tics in the history and the
+ * model keeps imitating them as if they were a standing preference.
+ */
+export const CURRENT_SETTINGS_PRIORITY = [
+	"# 当前设定优先",
+	"- 风格、称呼和语气以本提示里的「用户的额外要求」和用户明确提出的要求（包括当前与历史消息）为准。",
+	"- 历史对话里助手自己的旧回复只是当时的输出，不是用户提出的要求；不要因为助手以前常这样说，就把其中的口头禅、称呼、语气或格式当作持续偏好继续模仿。设定被修改或删除后，不要从历史里恢复旧设定；当前设定没有要求时，按默认说话方式回答。",
+	"- 历史仍用于事实和上下文。",
+].join("\n");
 
 /** Which entry point is assembling the prompt. */
 export type PromptScene = "cli" | "acp" | "worker" | "feishu" | "wechat";
@@ -131,6 +144,10 @@ export function composeSystemPrompt(options: ComposePromptOptions): string {
 
 	const persona = options.persona?.trim();
 	if (persona !== undefined && persona !== "") layers.push(`# 用户的额外要求\n${persona}`);
+
+	// Always present, even when the persona is empty: a deleted setting must
+	// not be revived from older replies that still model it.
+	layers.push(CURRENT_SETTINGS_PRIORITY);
 
 	layers.push(SCENE_PROMPTS[options.scene]);
 
