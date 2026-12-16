@@ -162,8 +162,9 @@ export class AcpSession {
 			// the moment it happens, or `restore` would fold the uncompacted history
 			// back and the session would overflow again on the next open.
 			compaction: {
-				onCompact: (result) => {
-					void this.recordCompaction(result);
+				currentSettings: () => this.systemPrompt(),
+				onCompact: (result, transcript) => {
+					void this.recordCompaction(result, transcript);
 				},
 			},
 		});
@@ -297,10 +298,10 @@ export class AcpSession {
 	 * here. Written through the same queue as everything else so history keeps
 	 * the order the model saw.
 	 */
-	private async recordCompaction(result: CompactionResult): Promise<void> {
+	private async recordCompaction(result: CompactionResult, transcript: AgentMessage[]): Promise<void> {
 		const log = this.log;
 		if (!log) return;
-		const event = compactionEventFor(this.runtime.transcript() as unknown as AgentMessage[], result);
+		const event = compactionEventFor(transcript, result);
 		try {
 			await log.append(this.streamId, [event]);
 		} catch (error) {

@@ -33,12 +33,17 @@ try {
 	const { foldTranscript } = await import(join(ROOT, "dist/features/session/state-fold.js"));
 	const { project, DEFAULT_POLICIES } = await import(join(ROOT, "dist/features/session/projection.js"));
 	const {
+		COMPACTION_SYSTEM_PROMPT,
 		COMPACTION_PREFIX,
+		COMPACTION_LEGACY_PREFIX,
+		buildSummaryPrompt,
+		compactionMessage,
 		estimateContextTokens,
 		estimateMessageTokens,
 		findCompactionCut,
 		lastCompactionSummary,
 		compactionEventFor,
+		planContextRebuild,
 		planCompaction,
 		previousSummaryOf,
 		pruneToolResults,
@@ -396,6 +401,91 @@ try {
 			emptyThrown = String(error);
 		}
 		check("空摘要视为失败", emptyThrown?.includes("returned no text"), emptyThrown ?? "no throw");
+	}
+
+	/* ----------------- I. historical summaries and forced rebuild ----------- */
+
+	{
+		const legacy = { role: "user", content: `${COMPACTION_LEGACY_PREFIX}\n\nold style`, timestamp: 1 };
+		check("旧摘要前缀仍能识别", previousSummaryOf(legacy) === "old style", String(previousSummaryOf(legacy)));
+		const prompt = buildSummaryPrompt([user("hi")], "old summary", "CURRENT PERSONA");
+		check(
+			"摘要请求带上当前设定",
+			prompt.includes("CURRENT PERSONA") && prompt.includes("Current system settings (authoritative"),
+			prompt.slice(0, 100),
+		);
+		check(
+			"上一个摘要标明只是历史背景",
+			prompt.includes("Previous historical summary (background only") && prompt.includes("old summary"),
+			prompt.slice(0, 220),
+		);
+		check(
+			"摘要系统提示拒绝继承旧助手风格",
+			COMPACTION_SYSTEM_PROMPT.includes("speaking style") && COMPACTION_SYSTEM_PROMPT.includes("historical records"),
+		);
+		check(
+			"新摘要消息带历史标记",
+			compactionMessage("S").content.startsWith(COMPACTION_PREFIX) && COMPACTION_PREFIX.includes("Historical conversation summary"),
+		);
+	}
+	{
+		const messages = [user("old request"), assistant("好的喵"), user("latest request")];
+		const plan = planContextRebuild(messages, policy);
+		check(
+			"设定变化强制重建，不等 token 阈值",
+			plan !== undefined && plan.summarize.length === 2,
+			`${plan?.summarize.length}`,
+		);
+		check("重建保留最新用户消息", plan?.keep.length === 1 && plan.keep[0] === messages[2]);
+		const legacy = { role: "user", content: `${COMPACTION_LEGACY_PREFIX}\n\nOLD`, timestamp: 1 };
+		const merged = planContextRebuild([legacy, assistant("喵"), user("latest")], policy);
+		check(
+			"重建也合并旧摘要",
+			merged?.summarize.length === 1 && merged.previousSummary === "OLD",
+			`${merged?.summarize.length}/${merged?.previousSummary}`,
+		);
+		check("没有可摘要历史时重建不动", planContextRebuild([user("only")], policy) === undefined);
+	}
+	{
+		const requests = [];
+		const calls = [];
+		const compactor = hook.createContextCompactor({
+			policy: { ...policy, triggerTokens: 10_000_000, keepRecentTokens: 200 },
+			summarize: async (request) => {
+				requests.push(request);
+				return "new summary";
+			},
+			currentSettings: () => "CURRENT",
+			onCompact: (result, transcript) => calls.push({ result, transcript }),
+		});
+		const messages = [user("old"), assistant("好的喵"), user("latest")];
+		const next = await compactor.rebuild(messages);
+		check(
+			"重建不等触发阈值",
+			next.length === 2 && next[0].content.startsWith(COMPACTION_PREFIX) && next[1] === messages[2],
+			`${next.length}`,
+		);
+		check("重建记录 settings 原因", compactor.last()?.reason === "settings", String(compactor.last()?.reason));
+		check("重建摘要请求拿到当前设定", requests[0]?.currentSettings === "CURRENT");
+		check("重建回调拿到新 transcript", calls[0]?.transcript === next);
+		const failed = hook.createContextCompactor({ policy, summarize: reject });
+		const before = [user("old"), assistant("喵"), user("latest")];
+		check("重建失败原样返回", (await failed.rebuild(before)) === before);
+	}
+	{
+		let seen;
+		const compactor = hook.createContextCompactor({
+			policy: { ...policy, keepRecentTokens: 2_000 },
+			summarize: async (request) => {
+				seen = request;
+				return "S";
+			},
+			currentSettings: () => "CUR",
+		});
+		const big = [...turn(1), ...turn(2), ...turn(3)];
+		big[big.length - 1] = assistant("reply", USAGE(200_000));
+		await compactor.apply(big);
+		check("常规摘要也带当前设定", seen?.currentSettings === "CUR");
 	}
 } catch (error) {
 	process.stderr.write(`✗ ${error?.stack ?? error}\n`);

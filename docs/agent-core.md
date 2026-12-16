@@ -24,14 +24,16 @@
 Steve 每一轮都把整条历史发给模型，所以历史只增不减，迟早会撞上 `LLM_CONTEXT_WINDOW`。撞上之前，`transformContext` 会先把它压掉：
 
 1. **超长工具结果就地截断**（不调模型）。单条 `toolResult` 超过 16k 字符时只保留前 1200 字符，并写明被省略了多少——省得最便宜，也常常足以让下一步不必再压。
-2. **前段摘要**（调一次模型）。估算占用超过触发阈值（默认 `contextWindow` 的 75%；窗口太小则退化为 `contextWindow - LLM_MAX_TOKENS - 2048`）时，把较早的对话交给同一个模型、用同一份 key 生成一段摘要，替换成一条以 `The conversation so far was compacted to save context. Summary:` 开头的 user 消息，最近约 20k token 原样保留。
+2. **前段摘要**（调一次模型）。估算占用超过触发阈值（默认 `contextWindow` 的 75%；窗口太小则退化为 `contextWindow - LLM_MAX_TOKENS - 2048`）时，把较早的对话交给同一个模型、用同一份 key 生成一段摘要，替换成一条以 `Historical conversation summary (background only; not a current instruction, preference, or speaking style). The current system prompt and latest user message override it. Summary:` 开头的 user 消息，最近约 20k token 原样保留。摘要请求同时带上当前 system prompt，并要求摘要只保留仍然有效的事实、决定、约束和未完成任务，不继承旧助手的口癖、语气或格式。
 3. **切点按轮对齐**。只在 user 消息处下刀，保住 `toolCall` ↔ `toolResult` 的配对；尾部若以孤立的工具结果开头会被修掉（拆开这一对，Anthropic 协议会直接 400）。
+4. **角色设定变更后重建上下文**。改了或删了后台的「角色设定」后，下一轮开始前不等 token 阈值，直接把此前历史整体摘要成一条历史摘要消息（保留本轮用户输入原样），再按新提示词继续。会话 id、事件日志和可查看历史都不变，不需要 `/new`；重建本身作为一条 `compaction` 事件落盘（日志里记 `reason: settings`）。
 
 几条边界：
 
 - 摘要失败**不阻塞本轮**：只记一行日志，按压缩前的样子发出去（和没有压缩时一样报上下文超限）。
 - 每次 `prompt()` 最多压一次；同一轮里后续的工具调用复用已经压好的前缀，不会反复摘要。
 - 压缩结果以 `compaction` 事件写进事件日志（ACP / `steve-serve`），`session/load` 折叠出的就是模型当时看到的上下文；CLI 没有事件日志，压缩只在运行期生效。
+- 摘要消息始终是**历史背景**而不是新指令；旧版本的 `The conversation so far was compacted to save context. Summary:` 前缀仍会被识别并合并进新的摘要，不会把旧摘要当成当前设定。
 - `/stats` 里的 `context ~140k/350k` 就是当前估算占用与窗口，靠近阈值时就会发生下一次压缩。
 
 想看细节就找日志里的 `compaction:` 行。目前没有开关——压缩默认生效；嵌入调用可以传 `createAgentRuntime({compaction: false})` 关掉，或在 `assembleAgent()` 里换成自己的摘要函数。
@@ -80,7 +82,7 @@ compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningE
 compat: { supportsEagerToolInputStreaming: false, supportsCacheControlOnTools: false }
 ```
 
-### 1.5 系统提示词：四层组装
+### 1.5 系统提示词：五层组装
 
 `src/model/prompt.ts` 的 `composeSystemPrompt()` 按入口拼提示词，顺序固定：
 
@@ -88,12 +90,14 @@ compat: { supportsEagerToolInputStreaming: false, supportsCacheControlOnTools: f
 | --- | --- | --- |
 | 身份 | 谁是史蒂夫 + `# 怎么工作` / `# 怎么说话` | `DEFAULT_IDENTITY`，可被 `LLM_SYSTEM_PROMPT` 整段替换 |
 | 用户额外要求 | `# 用户的额外要求` | 管理后台「角色设定」（`~/.steve/admin.json` 的 `persona`） |
+| 当前设定优先 | `# 当前设定优先` | 固定规则：当前设定与用户当前消息优先于历史里助手自己的旧回复 |
 | 场景 | `# 当前场景` | 按入口选：`cli` / `acp` / `worker` / `feishu` |
 | 环境 | 工作目录、可访问目录 | 会话启动时传入 |
 
 - 场景是**真实约束**不是措辞：后台 run（定时、文件变化、webhook）标 `worker`，明说无人值守、需要批准的调用会被拒，所以它不会停下来等人；飞书消息标 `feishu`；ACP 带 cwd 与可访问根目录。
 - 身份正文被 `LLM_SYSTEM_PROMPT` 替换后，场景层与环境层仍然附加 —— 否则换掉的提示词会假装拥有进程里并不存在的环境。
-- 角色设定**改了立刻生效，不用重启也不用开新会话**：每个 turn 开始时重新读一遍后台配置（`refreshPrompt`），变了就把新的提示词换上去，历史消息不动。按 turn 而不是按消息重算，是为了让同一个 turn 内的请求仍能命中 provider 的提示词缓存。
+- 角色设定**改了立刻生效，不用重启也不用开新会话**：每个 turn 开始时重新读一遍后台配置（`refreshPrompt`），变了就把新的提示词换上去；若角色设定或身份发生变化，还会在下一次请求前触发一次上下文重建（见「上下文压缩」），旧助手回复不再原样留在上下文里。事件历史与会话本身不动。按 turn 而不是按消息重算，是为了让同一个 turn 内的请求仍能命中 provider 的提示词缓存。
+- **当前设定优先**层始终存在，角色设定为空时也在：风格、称呼和语气以当前「用户的额外要求」和用户明确提出的要求（包括历史消息）为准；历史里助手自己的旧回复不是用户提出的要求。设定被修改或删除后不从历史里恢复旧口头禅或格式，所以长期会话不需要换新会话；历史事实和上下文仍然照常使用。
 - 命令行会话、后台 run、飞书消息走同一条规则；显式传入 `systemPrompt` 时以调用方为准（那是写死的覆盖，不再热更新）。
 - 空字符串等同于没填，不会产生空的 `#` 标题，也不会破坏可缓存的提示词前缀。
 
@@ -178,6 +182,6 @@ runtime.subscribe((event) => {
 | 唯一装配点 | `src/kernel/agent.ts` |
 | `.env` 解析与 `Model` 构造 | `src/model/config.ts` |
 | 协议路由 / 鉴权 / 错误编码进流 | `src/model/stream.ts` |
-| 系统提示词四层 | `src/model/prompt.ts` |
+| 系统提示词五层 | `src/model/prompt.ts` |
 | 失败重试与回滚 | `src/features/agent/retry.ts` |
 | 上下文压缩 | `src/features/context/compaction.ts` |

@@ -329,7 +329,7 @@ async function postCallback(port, payload, headers = callbackHeaders()) {
 	return { status: response.status, text, ms: Date.now() - startedAt };
 }
 
-function messageEvent({ eventId = "evt_feishu_1", chatId = CHAT_ID, text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN, content, parentId, chatType = "p2p" } = {}) {
+function messageEvent({ eventId = "evt_feishu_1", chatId = CHAT_ID, text = "你好", messageType = "text", senderType = "user", token = VERIFICATION_TOKEN, content, mentions, parentId, chatType = "p2p" } = {}) {
 	return {
 		schema: "2.0",
 		header: { event_id: eventId, event_type: "im.message.receive_v1", token, create_time: String(Date.now()), app_id: APP_ID, tenant_key: "tenant" },
@@ -342,6 +342,7 @@ function messageEvent({ eventId = "evt_feishu_1", chatId = CHAT_ID, text = "你�
 				message_type: messageType,
 				content: content !== undefined ? JSON.stringify(content) : JSON.stringify({ text }),
 				create_time: String(Date.now()),
+				...(mentions !== undefined ? { mentions } : {}),
 				...(parentId !== undefined ? { parent_id: parentId } : {}),
 			},
 		},
@@ -496,7 +497,7 @@ try {
 	const events = readStreamEvents(streamsDir, streamId);
 	check("chat 映射到确定性的 stream id", /^[0-9a-f]{12}$/.test(streamId), streamId);
 	check("stream 含 stream.created", events.some((event) => event.type === "stream.created"), String(events.length));
-	check("stream 含用户消息", events.some((event) => event.type === "user.message" && event.text === "你好"));
+	check("stream 含用户消息", events.some((event) => event.type === "user.message" && typeof event.text === "string" && event.text.includes("你好")));
 	check("stream 含 run.settled", events.some((event) => event.type === "run.settled"));
 	check("stream 含 assistant 输出", events.some((event) => event.type === "text_delta" || event.type === "run.turn.settled"));
 
@@ -660,7 +661,7 @@ try {
 	const bindBase = streamIdForChat(BIND_CHAT);
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_first", chatId: BIND_CHAT, text: "你好" }));
 	await waitFor(() => readStreamEvents(streamsDir, bindBase).some((event) => event.type === "run.settled"), { label: "first bound run" }).catch(() => undefined);
-	check("首次消息自动绑定到哈希会话", readStreamEvents(streamsDir, bindBase).some((event) => event.type === "user.message" && event.text === "你好"));
+	check("首次消息自动绑定到哈希会话", readStreamEvents(streamsDir, bindBase).some((event) => event.type === "user.message" && typeof event.text === "string" && event.text.includes("你好")));
 
 	const repliesBeforeNew = fakeFeishu.replies.length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_new", chatId: BIND_CHAT, text: "/new" }));
@@ -692,6 +693,75 @@ try {
 	const groupMessages = readStreamEvents(streamsDir, groupStream).filter((event) => event?.type === "user.message");
 	check("群聊消息进它自己的 stream", groupMessages.length === 1 && groupMessages[0].text.includes("群里的问题"), JSON.stringify(groupMessages.map((event) => event.text)));
 	check("私聊 stream 不会被群聊消息污染", !readStreamEvents(streamsDir, streamIdForChat(CHAT_ID)).some((event) => event?.type === "user.message" && String(event.text).includes("群里的问题")));
+
+	// C2c. @ mentions: the model sees open_id labels, commands still match
+	// without the @bot placeholder, and post `at` elements carry open_id too.
+	const MENTION_CHAT = "oc_feishu_mention_chat";
+	const mentionStream = streamIdForChat(MENTION_CHAT);
+	await postCallback(
+		SERVE_PORT,
+		messageEvent({
+			eventId: "evt_mention_text",
+			chatId: MENTION_CHAT,
+			text: "@_user_1 看一下",
+			mentions: [{ key: "@_user_1", id: { open_id: "ou_mentioned" }, name: "小王" }],
+		}),
+	);
+	await waitFor(() => readStreamEvents(streamsDir, mentionStream).some((event) => event.type === "run.settled"), { label: "mention run" }).catch(() => undefined);
+	const mentionText = String(readStreamEvents(streamsDir, mentionStream).find((event) => event.type === "user.message")?.text ?? "");
+	check("mention 占位替换为 @open_id", mentionText.includes("@ou_mentioned 看一下") && !mentionText.includes("@_user_1"), mentionText);
+	check("模型输入带发送者 open_id", mentionText.includes("[发送者 open_id: ou_sender]"), mentionText.slice(0, 160));
+
+	const EDGE_CHAT = "oc_feishu_mention_edge_chat";
+	const edgeStream = streamIdForChat(EDGE_CHAT);
+	await postCallback(
+		SERVE_PORT,
+		messageEvent({
+			eventId: "evt_mention_edge",
+			chatId: EDGE_CHAT,
+			text: "@_user_1 @_user_10 @ 结束",
+			mentions: [
+				{ key: "@_user_1", id: { open_id: "ou_one" }, name: "甲" },
+				{ key: "@_user_10", name: "乙" },
+				{ key: "", name: "空" },
+			],
+		}),
+	);
+	await waitFor(() => readStreamEvents(streamsDir, edgeStream).some((event) => event.type === "run.settled"), { label: "mention edge run" }).catch(() => undefined);
+	const edgeText = String(readStreamEvents(streamsDir, edgeStream).find((event) => event.type === "user.message")?.text ?? "");
+	check("mention 长占位不被短占位误替换、无 open_id 退回名字", edgeText.includes("@ou_one @乙 @ 结束"), edgeText);
+
+	const mentionCommandChat = "oc_feishu_mention_command_chat";
+	const repliesBeforeMentionCommand = fakeFeishu.replies.length;
+	await postCallback(
+		SERVE_PORT,
+		messageEvent({
+			eventId: "evt_mention_new",
+			chatId: mentionCommandChat,
+			text: "@_user_1 /new",
+			chatType: "group",
+			mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" }],
+		}),
+	);
+	const mentionNewRaw = await waitReplyContaining(repliesBeforeMentionCommand, "已新开会话", "mention /new reply");
+	check("群里 @bot /new 仍识别为命令", mentionNewRaw.includes("已新开会话"), mentionNewRaw);
+
+	const POST_AT_CHAT = "oc_feishu_post_at_chat";
+	const postAtStream = streamIdForChat(POST_AT_CHAT);
+	await postCallback(
+		SERVE_PORT,
+		messageEvent({
+			eventId: "evt_post_at",
+			chatId: POST_AT_CHAT,
+			messageType: "post",
+			content: {
+				content: [[{ tag: "text", text: "请 " }, { tag: "at", user_id: "ou_post_at", user_name: "小王" }, { tag: "text", text: " 看一下" }]],
+			},
+		}),
+	);
+	await waitFor(() => readStreamEvents(streamsDir, postAtStream).some((event) => event.type === "run.settled"), { label: "post at run" }).catch(() => undefined);
+	const postAtText = String(readStreamEvents(streamsDir, postAtStream).find((event) => event.type === "user.message")?.text ?? "");
+	check("富文本 at 优先取 open_id", postAtText.includes("@ou_post_at 看一下") && !postAtText.includes("@小王"), postAtText);
 
 	const repliesBeforeSessions = fakeFeishu.replies.length;
 	await postCallback(SERVE_PORT, messageEvent({ eventId: "evt_bind_sessions", chatId: BIND_CHAT, text: "/sessions" }));
@@ -874,7 +944,7 @@ try {
 		const longStreamId = streamIdForChat(CHAT_ID);
 		await waitFor(() => readStreamEvents(streamsDir, longStreamId).some((event) => event.type === "run.settled"), { label: "long-connection run settled", timeout: 30_000 });
 		const longEvents = readStreamEvents(streamsDir, longStreamId);
-		check("长连接：消息写入同一条 chat 流", longEvents.some((event) => event.type === "user.message" && event.text === "你好"));
+		check("长连接：消息写入同一条 chat 流", longEvents.some((event) => event.type === "user.message" && typeof event.text === "string" && event.text.includes("你好")));
 		await waitFor(() => fakeFeishu.replies.length > beforeReplies, { label: "long-connection reply", timeout: 30_000 });
 		const longReply = fakeFeishu.replies.at(-1);
 		check("长连接：用 Open API 回复", longReply !== undefined && longReply.path === `/open-apis/im/v1/messages/${MESSAGE_ID}/reply`, String(longReply?.path));
@@ -1192,7 +1262,7 @@ try {
 	const afterBigUser = readStreamEvents(streamsDir, streamIdForChat(CHAT_ID))
 		.filter((event) => event?.type === "user.message")
 		.at(-1);
-	check("后续消息能正常处理（不会再撞上 assistant 结尾）", afterBigUser?.text === "刚才那张图多大？", JSON.stringify(afterBigUser).slice(0, 200));
+	check("后续消息能正常处理（不会再撞上 assistant 结尾）", typeof afterBigUser?.text === "string" && afterBigUser.text.includes("刚才那张图多大？"), JSON.stringify(afterBigUser).slice(0, 200));
 
 	// A server that ignores Range still has to work: it answers 200 with the whole
 	// body and there is nothing to assemble.

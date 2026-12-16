@@ -14,16 +14,21 @@
 //      refusal to silently truncate something that does not fit
 //
 //   npm run build && node scripts/wechat-test.mjs
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createDecipheriv, createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { CHANNEL_VERSION, parseAllowList, readQrStatus, readUpdates, SESSION_EXPIRED_CODE, sessionWithBotId, WechatError, wechatAllowed, wechatStreamId, buildSendTextBody, buildSendImageBody, parseWechatSession, serializeWechatSession } from "../dist/model/wechat/client.js";
 import { aesKeyForItem, buildUploadUrlRequest, decodeMediaKey, decryptMedia, encryptMedia, mediaCipherSize, mediaDownloadUrl, UPLOAD_MEDIA_IMAGE } from "../dist/model/wechat/media.js";
 import { clearWechatSession, createWechatClient, loginWechat, pollWechat, readWechatSession, WechatSessionExpired, writeWechatSession } from "../dist/features/channel/wechat.js";
 import { encodeQr, qrPainter, renderQr, renderQrPng } from "../dist/features/channel/qr.js";
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 const checks = [];
 const check = (name, passed, detail = "") => {
@@ -697,6 +702,211 @@ function storage() {
 	}
 }
 
+/* ---------- F. the serve channel answers a steered run once ---------- */
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function freePort() {
+	const server = createNetServer();
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const port = server.address().port;
+	await new Promise((resolve) => server.close(resolve));
+	return port;
+}
+
+async function waitFor(predicate, { timeout = 25_000, interval = 100, label = "condition" } = {}) {
+	const deadline = Date.now() + timeout;
+	while (Date.now() < deadline) {
+		const value = await predicate();
+		if (value) return value;
+		await sleepMs(interval);
+	}
+	throw new Error(`timed out waiting for ${label}`);
+}
+
+async function waitForPort(port, label) {
+	await waitFor(
+		async () => {
+			try {
+				await fetch(`http://127.0.0.1:${port}/`);
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		{ label },
+	);
+}
+
+function startChild(command, args, options) {
+	const child = spawn(command, args, options);
+	const state = { child, stderr: "" };
+	child.stderr?.on("data", (chunk) => {
+		state.stderr = `${state.stderr}${chunk.toString()}`.slice(-20_000);
+	});
+	child.stdout?.on("data", () => {});
+	return state;
+}
+
+async function stopChild(state) {
+	const { child } = state;
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	child.kill("SIGTERM");
+	await Promise.race([new Promise((resolve) => child.once("exit", resolve)), sleepMs(3_000)]);
+	if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+}
+
+function readStreamEvents(streamsDir, streamId) {
+	const dir = join(streamsDir, streamId);
+	if (!existsSync(dir)) return [];
+	const events = [];
+	for (const file of readdirSync(dir).filter((name) => name.endsWith(".jsonl")).sort()) {
+		for (const line of readFileSync(join(dir, file), "utf8").split("\n")) {
+			if (line.trim() === "") continue;
+			try {
+				const parsed = JSON.parse(line);
+				if (typeof parsed === "object" && parsed !== null && parsed.seq !== undefined) events.push(parsed);
+			} catch {
+				// torn partial line
+			}
+		}
+	}
+	return events;
+}
+
+async function steeredRun() {
+	const owner = "wxid_owner";
+	const token = "wechat-steer-token";
+	const workspace = mkdtempSync(join(tmpdir(), "steve-wechat-serve-"));
+	const steveHome = mkdtempSync(join(tmpdir(), "steve-wechat-home-"));
+	const streamsDir = join(steveHome, "streams");
+	mkdirSync(streamsDir, { recursive: true });
+
+	const sent = [];
+	let secondDue = 0;
+	let secondDelivered = false;
+	const message = (id, text) => ({
+		message_id: id,
+		from_user_id: owner,
+		context_token: "ctx-steer",
+		message_type: 1,
+		item_list: [{ type: 1, text_item: { text } }],
+	});
+	const ilink = createServer((request, response) => {
+		const chunks = [];
+		request.on("data", (chunk) => chunks.push(chunk));
+		request.on("end", () => {
+			const raw = Buffer.concat(chunks).toString("utf8");
+			const body = raw === "" ? {} : JSON.parse(raw);
+			const json = (payload) => {
+				if (response.writableEnded) return;
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end(JSON.stringify({ ret: 0, ...payload }));
+			};
+			switch (new URL(request.url ?? "/", "http://127.0.0.1").pathname) {
+				case "/ilink/bot/getupdates": {
+					const cursor = body?.get_updates_buf ?? "";
+					if (cursor === "") {
+						secondDue = Date.now() + 2_000;
+						json({ get_updates_buf: "buf-1", msgs: [message("in-1", "第一个问题")] });
+					} else if (cursor === "buf-1" && !secondDelivered) {
+						secondDelivered = true;
+						setTimeout(() => json({ get_updates_buf: "buf-2", msgs: [message("in-2", "第二个问题")] }), Math.max(0, secondDue - Date.now()));
+					} else {
+						setTimeout(() => json({ get_updates_buf: "buf-2", msgs: [] }), 250);
+					}
+					return;
+				}
+				case "/ilink/bot/getconfig":
+					json({ typing_ticket: "ticket-1" });
+					return;
+				case "/ilink/bot/sendtyping":
+					json({});
+					return;
+				case "/ilink/bot/sendmessage": {
+					const text = body?.msg?.item_list?.[0]?.text_item?.text;
+					if (typeof text === "string") sent.push(text);
+					json({});
+					return;
+				}
+				default:
+					response.writeHead(404).end();
+			}
+		});
+	});
+	await new Promise((resolve) => ilink.listen(0, "127.0.0.1", resolve));
+	const ilinkBase = `http://127.0.0.1:${ilink.address().port}`;
+	writeFileSync(
+		join(steveHome, "wechat.json"),
+		`${JSON.stringify({ bot_token: "bot-token-1", baseurl: ilinkBase, bot_id: "bot-1", owner_id: owner, login_time: "2026-01-01T00:00:00.000Z" }, null, 2)}\n`,
+		{ mode: 0o600 },
+	);
+
+	const mockPort = await freePort();
+	const servePort = await freePort();
+	const mock = startChild(process.execPath, [join(ROOT, "scripts", "mock-server.mjs")], {
+		cwd: ROOT,
+		env: { ...process.env, MOCK_PORT: String(mockPort), MOCK_SLOW_FIRST_MS: "3500", MOCK_SLOW_MS: "12" },
+		stdio: ["ignore", "ignore", "pipe"],
+	});
+	const serve = startChild(
+		process.execPath,
+		[join(ROOT, "dist", "entries", "serve.js"), "--port", String(servePort), "--token", token, "--no-feishu", "--no-watch"],
+		{
+			cwd: workspace,
+			env: {
+				...process.env,
+				HOME: steveHome,
+				STEVE_HOME: steveHome,
+				STEVE_DISCOVERY: "off",
+				LLM_API_KEY: "mock",
+				LLM_MODEL_ID: "mock",
+				LLM_BASE_URL: `http://127.0.0.1:${mockPort}/anthropic`,
+			},
+			stdio: ["ignore", "ignore", "pipe"],
+		},
+	);
+	try {
+		await waitForPort(mockPort, "mock server");
+		await waitFor(
+			async () => {
+				try {
+					const response = await fetch(`http://127.0.0.1:${servePort}/health`, { headers: { authorization: `Bearer ${token}` } });
+					return response.ok;
+				} catch {
+					return false;
+				}
+			},
+			{ label: "serve /health" },
+		);
+		const streamId = wechatStreamId(owner);
+		await waitFor(() => readStreamEvents(streamsDir, streamId).some((event) => event.type === "run.settled"), { timeout: 35_000, label: "steered run to settle" });
+		// Both handlers resume from worker.wait at almost the same moment; give a
+		// duplicate send time to land before counting.
+		await sleepMs(500);
+		const events = readStreamEvents(streamsDir, streamId);
+		const users = events.filter((event) => event.type === "user.message");
+		const starts = events.filter((event) => event.type === "run.started");
+		const ackText = "收到，已经补进正在处理的这轮里了。";
+		const acks = sent.filter((text) => text.includes(ackText));
+		const finals = sent.filter((text) => text.includes("最小对话 Agent"));
+		check("serve 收到两条微信消息", users.length === 2, `${users.length} users: ${JSON.stringify(users.map((event) => ({ text: event.text, steerOf: event.steerOf })))}`);
+		check("第二条消息进了正在跑的那次运行", typeof users[1]?.steerOf === "string" && users[1].steerOf !== "" && starts.length === 1, `steerOf=${String(users[1]?.steerOf)} starts=${starts.length}`);
+		check("steer 只回执一次", acks.length === 1, `${acks.length} acks: ${JSON.stringify(sent)}`);
+		check("steer 后最终回答只发一次", finals.length === 1, `${finals.length} finals: ${JSON.stringify(sent)}`);
+	} catch (error) {
+		process.stderr.write(`  serve stderr: ${serve.stderr.slice(-2_000)}\n`);
+		throw error;
+	} finally {
+		await stopChild(serve);
+		await stopChild(mock);
+		ilink.closeAllConnections?.();
+		ilink.close();
+		rmSync(workspace, { recursive: true, force: true });
+		rmSync(steveHome, { recursive: true, force: true });
+	}
+}
+
 /* ---------- run ---------- */
 
 for (const [label, run] of [
@@ -705,6 +915,7 @@ for (const [label, run] of [
 	["与 iLink 服务端交互", againstFakeServer],
 	["终端二维码", qr],
 	["登录文件", storage],
+	["服务端 steer 只回答一次", steeredRun],
 ]) {
 	process.stderr.write(`${label}\n`);
 	await run();

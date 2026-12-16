@@ -1659,9 +1659,9 @@ export function createAdminRoutes(deps: AdminDeps): HttpRoute[] {
 				deps.logger.setLevel(next.logLevel);
 				deps.logger.setDir(next.logDir);
 				logger.info(`[admin] logging set to ${next.logLevel} -> ${next.logDir ?? "default"}`);
-				// The persona is read when a session starts, so a live session keeps the
-				// prompt it was created with; the next one picks this up.
-				if ((next.persona ?? "") !== (config.persona ?? "")) logger.info("[admin] persona updated; new sessions will use it");
+				// Live sessions refresh the prompt at the start of every turn, so the
+				// next message picks this up without a restart or a new session.
+				if ((next.persona ?? "") !== (config.persona ?? "")) logger.info("[admin] persona updated; the next turn will use it");
 				const restartRequired =
 					configContextWindow(next) !== configContextWindow(config) || configMaxTokens(next) !== configMaxTokens(config);
 				if (restartRequired) {

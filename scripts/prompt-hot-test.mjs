@@ -51,7 +51,7 @@ const refresh = async () => {
  */
 const turn = async (runtime) => {
 	try {
-		await runtime.prompt("hi");
+		await runtime.prompt("hi", { retries: 0 });
 	} catch {
 		/* expected: no provider behind this config */
 	}
@@ -85,6 +85,7 @@ check("editing the persona replaces the layer", replaced.includes("第二版角�
 check("identity survives a refresh", replaced.includes("史蒂夫") && replaced.includes("# 怎么工作"), replaced.slice(0, 80));
 check("the scene survives a refresh", replaced.includes("# 当前场景"));
 check("one persona layer at a time", replaced.split("# 用户的额外要求").length === 2);
+check("the current-settings rule survives a refresh", replaced.includes("# 当前设定优先"));
 
 /* ---------- clearing is an edit too ---------- */
 
@@ -92,6 +93,62 @@ savePersona(undefined);
 await turn(runtime);
 check("clearing the field removes the layer", !runtime.systemPrompt().includes("# 用户的额外要求"), runtime.systemPrompt().slice(0, 120));
 check("the prompt returns to the built-in default", runtime.systemPrompt().includes("史蒂夫") && runtime.systemPrompt().includes("# 怎么工作"));
+check("clearing the persona keeps the current-settings rule", runtime.systemPrompt().includes("# 当前设定优先"));
+
+/* ---------- E. a persona edit rebuilds old assistant history ---------- */
+
+savePersona("新角色：回答要短。");
+const summaryRequests = [];
+const rebuiltRuntime = createAgentRuntime({
+	config,
+	refreshPrompt: refresh,
+	compaction: {
+		summarize: async (request) => {
+			summaryRequests.push(request);
+			return "用户在讨论旧角色；下一步继续当前任务。";
+		},
+	},
+});
+rebuiltRuntime.restore([
+	{ role: "user", content: "以后每句话结尾都加喵", timestamp: 1 },
+	{
+		role: "assistant",
+		content: [{ type: "text", text: "好的喵" }],
+		api: "mock",
+		provider: "mock",
+		model: "mock",
+		usage: { input: 10, output: 5, total: 15, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+		stopReason: "stop",
+		timestamp: 2,
+	},
+	{ role: "user", content: "今天天气如何", timestamp: 3 },
+]);
+await turn(rebuiltRuntime);
+const rebuilt = rebuiltRuntime.snapshot();
+check(
+	"a persona edit rebuilds old assistant history",
+	rebuilt[0]?.role === "user" &&
+		String(rebuilt[0].content).startsWith("Historical conversation summary") &&
+		!JSON.stringify(rebuilt).includes("好的喵"),
+	JSON.stringify(rebuilt).slice(0, 200),
+);
+check(
+	"the latest user message survives the rebuild",
+	rebuilt[1]?.role === "user" && rebuilt[1].content === "今天天气如何",
+	JSON.stringify(rebuilt[1]),
+);
+check(
+	"the rebuild summary sees the current persona",
+	summaryRequests.length === 1 && summaryRequests[0].currentSettings?.includes("新角色：回答要短。"),
+	String(summaryRequests.length),
+);
+check(
+	"the rebuild is recorded with the settings reason",
+	rebuiltRuntime.compaction().last?.reason === "settings",
+	String(rebuiltRuntime.compaction().last?.reason),
+);
+await turn(rebuiltRuntime);
+check("an unchanged persona does not rebuild again", summaryRequests.length === 1, String(summaryRequests.length));
 
 /* ---------- D. an explicit prompt still wins ---------- */
 

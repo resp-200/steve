@@ -636,6 +636,10 @@ async function main(): Promise<void> {
 		liveConfig: () => liveConfig,
 		extensions,
 		logger: log,
+		// The worker owns compaction for service runs: it alone persists the
+		// compaction event next to that run's turns. An assembly compactor here
+		// would also rewrite requests, but its summary would never reach the log.
+		compaction: false,
 		permissions: {
 			mode: "ask",
 			// Real approvals: the broker parks the call until the console or a chat
@@ -882,8 +886,8 @@ async function main(): Promise<void> {
 		hooks: assembly.hooks,
 		// A background run's compaction has to reach the same log as its turns, or
 		// the next run rebuilds the pre-compaction history and overflows again.
-		onCompaction: async (context, result) => {
-			await log2.append(context.streamId, [compactionEventFor(context.transcript ?? [], result)]);
+		onCompaction: async (context, result, transcript) => {
+			await log2.append(context.streamId, [compactionEventFor(transcript, result)]);
 		},
 		logger: log,
 		concurrency: "serial",
@@ -1265,21 +1269,21 @@ async function main(): Promise<void> {
 		knownChats.set(message.chatId, { id: message.chatId, at: Date.now() });
 		// `/new` and friends come first: they must work even while an approval or
 		// a "pick a number" prompt is waiting for an answer.
-		const sessionReply = await handleChatSessionCommand("feishu", message.chatId, message.text);
+		const sessionReply = await handleChatSessionCommand("feishu", message.chatId, message.plainText);
 		if (sessionReply !== undefined) {
 			await feishuClient.replyText(message.messageId, sessionReply);
 			return;
 		}
-		if (await answerFromChat("feishu", message.chatId, message.text)) {
+		if (await answerFromChat("feishu", message.chatId, message.plainText)) {
 			await feishuClient.replyText(message.messageId, "收到，已按你的选择处理。");
 			return;
 		}
-		const commandReply = await runChatCommand(message.text);
+		const commandReply = await runChatCommand(message.plainText);
 		if (commandReply !== undefined) {
 			await feishuClient.replyText(message.messageId, commandReply);
 			return;
 		}
-		const reminderReply = await handleReminderRequest(message.text, { channel: "feishu", key: message.chatId });
+		const reminderReply = await handleReminderRequest(message.plainText, { channel: "feishu", key: message.chatId });
 		if (reminderReply !== undefined) {
 			await feishuClient.replyText(message.messageId, reminderReply);
 			return;
@@ -1414,7 +1418,10 @@ async function main(): Promise<void> {
 		if (submitted.steered === true) {
 			// The answer the person is waiting for is the one already in flight; say
 			// the detail landed so they are not left wondering whether it was read.
+			// The handler for that in-flight run owns the final reply; sending one
+			// here too would answer the same run twice.
 			await feishuClient.replyText(message.messageId, "收到，已经补进正在处理的这轮里了。");
+			return;
 		}
 		const terminal = await worker.wait(submitted.runId);
 		// A run that died because the model cannot see is worth explaining: the raw
@@ -1793,6 +1800,10 @@ async function main(): Promise<void> {
 		}
 		if (submitted.steered === true) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已经补进正在处理的这轮里了。" });
+			// The handler for the run already in flight sends its final answer. Keep
+			// waiting here only so the typing indicator stays on until it finishes.
+			await worker.wait(submitted.runId);
+			return;
 		}
 		const terminal = await worker.wait(submitted.runId);
 		if (imageSent || fileSent) {

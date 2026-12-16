@@ -83,6 +83,7 @@ try {
 	const { Type } = await import(join(ROOT, "dist/features/contract.js"));
 	const { createStreamLog } = await import(join(ROOT, "dist/features/session/stream-log.js"));
 	const { createRunWorker } = await import(join(ROOT, "dist/features/agent/worker.js"));
+	const { compactionEventFor } = await import(join(ROOT, "dist/features/context/compaction.js"));
 	const { foldStatus, foldTranscript } = await import(join(ROOT, "dist/features/session/state-fold.js"));
 	const { modelInfo } = await import(join(ROOT, "dist/features/session/policy.js"));
 	const { DEFAULT_POLICIES, project } = await import(join(ROOT, "dist/features/session/projection.js"));
@@ -615,6 +616,43 @@ try {
 	const eventsS3 = await readEvents(idS3);
 	check("默认 steer 下同样只有一个 run.started", eventsS3.filter((event) => event.type === "run.started").length === 1);
 	check("默认 steer 下流里有两条 user.message", eventsS3.filter((event) => event.type === "user.message").length === 2);
+
+	/* ------------------- L. persona refresh rebuilds context ------------------ */
+
+	const idR = streamId("persona-refresh");
+	let currentPersona = "角色A：回答用表格。";
+	const compactionsR = [];
+	const workerR = workerFor({
+		refreshPrompt: async () => ({ persona: currentPersona }),
+		onCompaction: async (context, result, transcript) => {
+			compactionsR.push({ result, transcript });
+			await log.append(context.streamId, [compactionEventFor(transcript, result)]);
+		},
+	});
+	const firstR = await workerR.submit(idR, { text: "第一轮问题" });
+	await workerR.wait(firstR.runId);
+	currentPersona = "角色B：回答用列表。";
+	const secondR = await workerR.submit(idR, { text: "第二轮问题" });
+	await workerR.wait(secondR.runId);
+	await waitFor(async () => (await readEvents(idR)).some((event) => event.type === "compaction"), 3_000, "persona rebuild compaction");
+	const eventsR = await readEvents(idR);
+	const promptsR = eventsR.filter((event) => event.type === "run.prompt");
+	check(
+		"persona 刷新让下一轮使用新提示词",
+		promptsR.length === 2 &&
+			promptsR[0].systemPrompt.includes("角色A：回答用表格。") &&
+			promptsR[1].systemPrompt.includes("角色B：回答用列表。"),
+		String(promptsR.length),
+	);
+	const foldedR = foldTranscript(eventsR);
+	check(
+		"persona 变化后后台 run 重建旧历史",
+		foldedR.some((message) => message.role === "user" && String(message.content).startsWith("Historical conversation summary")) &&
+			!foldedR.some((message) => message.role === "user" && message.content === "第一轮问题"),
+		foldedR.map((message) => message.role).join(","),
+	);
+	check("重建保留本轮输入", foldedR.some((message) => message.role === "user" && message.content === "第二轮问题"));
+	check("重建 compaction 事件标记为 settings", compactionsR[0]?.result?.reason === "settings", String(compactionsR[0]?.result?.reason));
 } catch (error) {
 	process.stderr.write(`  ✗ 测试崩溃：${error?.stack ?? error}\n`);
 	checks.push({ name: "测试崩溃", passed: false });

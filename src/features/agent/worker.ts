@@ -18,6 +18,7 @@ import type {
 	PromptImage,
 	RunMode,
 	RunOutcome,
+	StreamEvent,
 	StreamEventBody,
 	TurnStopReason,
 	TurnUsage,
@@ -48,6 +49,15 @@ const NO_CONFIG_MESSAGE = "没有可用的模型配置：在控制台的「模�
  */
 const STEER_NOTE =
 	"（上面这条是用户在上一轮答复途中补发的消息：如果它和刚问的是同一件事，不要重复已经说过的内容，只补充新的信息。）";
+
+/** The system prompt the stream used on its previous run, if any. */
+function lastRunPrompt(events: readonly StreamEvent[]): string | undefined {
+	for (let index = events.length - 1; index >= 0; index -= 1) {
+		const event = events[index];
+		if (event?.type === "run.prompt") return event.systemPrompt;
+	}
+	return undefined;
+}
 
 /** The input that starts a run; appended to the stream before `run.started`. */
 export interface RunInput {
@@ -151,6 +161,8 @@ export interface RunAgentContext {
 	 * worker so `onCompaction` can log the summary the model actually saw.
 	 */
 	transcript?: AgentMessage[];
+	/** The system prompt recorded by the stream's previous run, when there was one. */
+	previousSystemPrompt?: string;
 	/** Ends the run as cancelled (used when a parked approval times out). */
 	cancel?: (reason?: string) => void;
 	/**
@@ -230,7 +242,11 @@ export interface RunWorkerOptions {
 	 * by the next run's fold — this is where a host appends the `compaction`
 	 * event.
 	 */
-	onCompaction?: (context: RunAgentContext, result: { droppedMessages: number; keptMessages: number; before: number; after: number }) => void | Promise<void>;
+	onCompaction?: (
+		context: RunAgentContext,
+		result: { droppedMessages: number; keptMessages: number; before: number; after: number },
+		transcript: AgentMessage[],
+	) => void | Promise<void>;
 	/** Test seam; the default builds a one-shot kernel agent. */
 	createAgent?: (context: RunAgentContext) => WorkerAgent | Promise<WorkerAgent>;
 }
@@ -440,6 +456,10 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 
 	const defaultAgent = async (context: RunAgentContext): Promise<WorkerAgent> => {
 		const base = hooksFor(context);
+		const editable = options.refreshPrompt !== undefined ? (await options.refreshPrompt()) ?? {} : {};
+		const agentPrompt = systemPromptFor(context, editable);
+		let rebuildPending =
+			context.previousSystemPrompt !== undefined && context.previousSystemPrompt !== agentPrompt;
 		// A compaction replaces the history this run started from, so the log has to
 		// learn about it: the next run folds the stream, and an uncompacted stream
 		// would hand it the same overflowing transcript again.
@@ -467,7 +487,11 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 							headerHook,
 						),
 						log: logger,
-						onCompact: (result) => options.onCompaction!(context, result),
+						currentSettings: () => agentPrompt,
+						onCompact: (result, transcript) => {
+							context.transcript = transcript;
+							options.onCompaction!(context, result, transcript);
+						},
 					});
 		const hooks: KernelHooks | undefined =
 			compactor === undefined
@@ -484,10 +508,13 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			const inner = hooks!.transformContext;
 			hooks!.transformContext = async (messages, signal) => {
 				const refined = inner !== undefined ? await inner(messages, signal) : messages;
+				if (rebuildPending) {
+					rebuildPending = false;
+					return compactor.rebuild(refined, signal);
+				}
 				return compactor.apply(refined, signal);
 			};
 		}
-		const editable = options.refreshPrompt !== undefined ? (await options.refreshPrompt()) ?? {} : {};
 		const agent = createKernelAgent({
 			// Provider request headers follow the background run, not the session:
 			// the run's stream id is the conversation the provider sees.
@@ -496,7 +523,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 					? context.config
 					: { ...context.config, requestHeaders: { ...context.config.requestHeaders, sessionId: context.streamId } },
 			tools: context.tools,
-			systemPrompt: systemPromptFor(context, editable),
+			systemPrompt: agentPrompt,
 			...(hooks !== undefined ? { hooks } : {}),
 		});
 		agent.state.messages = [...context.messages];
@@ -530,10 +557,12 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 			// The rest of this run's events point here. Without it a trace can only
 			// order events by seq, which is a flat list, not a chain.
 			run.startSeq = started.first;
+			const events = await options.log.read(streamId);
 			const messages =
 				options.readState !== undefined
 					? await options.readState(streamId)
-					: foldTranscript(await options.log.read(streamId), options.readBlob);
+					: foldTranscript(events, options.readBlob);
+			const previousSystemPrompt = lastRunPrompt(events);
 			const tools = selectTools(environment, input.extraTools);
 			const context: RunAgentContext = {
 				streamId,
@@ -543,6 +572,7 @@ export function createRunWorker(options: RunWorkerOptions): RunWorker {
 				messages,
 				tools,
 				config: runConfig,
+				...(previousSystemPrompt !== undefined ? { previousSystemPrompt } : {}),
 				...(input.scene !== undefined ? { scene: input.scene } : {}),
 				...(input.approvedTools !== undefined ? { approvedTools: input.approvedTools } : {}),
 				cancel: (reason) => {
