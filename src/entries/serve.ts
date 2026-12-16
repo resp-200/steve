@@ -1354,6 +1354,7 @@ async function main(): Promise<void> {
 		// An image or file message has no text of its own; the attachment carries the question.
 		const spoken = message.text !== "" ? message.text : pictures.images.length > 0 ? "请看这张图片。" : files.note !== "" ? "请处理我发的文件。" : "";
 		const text = [
+			message.senderId === undefined ? "" : `[发送者 open_id: ${message.senderId}]`,
 			quote.text === "" ? "" : `[引用消息] ${quote.text}`,
 			files.note === "" ? spoken : `${spoken}\n\n${files.note}`,
 		]

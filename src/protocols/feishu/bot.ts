@@ -165,6 +165,36 @@ export function streamIdForChat(chatId: string): string {
 	return createHash("sha256").update(`feishu:${chatId}`).digest("hex").slice(0, 12);
 }
 
+/**
+ * What an @ placeholder should become in the text the model reads.
+ *
+ * Feishu stores an @ as a placeholder (`@_user_1` in the text) plus a mentions
+ * entry carrying the target's open_id and display name. The open_id is the
+ * label: a display name repeats across people and changes with a rename, so
+ * the model cannot tell two "小王" apart — the id can. The name is only the
+ * fallback when the payload omits the id.
+ */
+function mentionLabel(mention: unknown): string {
+	if (mention === null || typeof mention !== "object") return "";
+	const id = (mention as { id?: unknown }).id;
+	const openId = id !== null && typeof id === "object" && typeof (id as { open_id?: unknown }).open_id === "string" ? (id as { open_id: string }).open_id : "";
+	if (openId !== "") return `@${openId}`;
+	const name = (mention as { name?: unknown }).name;
+	return typeof name === "string" && name !== "" ? `@${name}` : "";
+}
+
+/** Replaces every mentions placeholder in `text` with that mention's label. */
+function applyMentions(text: string, mentions: unknown): string {
+	if (!Array.isArray(mentions)) return text;
+	let result = text;
+	for (const mention of mentions) {
+		if (mention === null || typeof mention !== "object" || typeof (mention as { key?: unknown }).key !== "string") continue;
+		const label = mentionLabel(mention);
+		result = result.split((mention as { key: string }).key).join(label === "" ? " " : ` ${label} `);
+	}
+	return result;
+}
+
 function textFromContent(content: string, mentions: unknown): string {
 	let text = "";
 	try {
@@ -175,13 +205,7 @@ function textFromContent(content: string, mentions: unknown): string {
 	} catch {
 		return "";
 	}
-	if (Array.isArray(mentions)) {
-		for (const mention of mentions) {
-			if (mention !== null && typeof mention === "object" && typeof (mention as { key?: unknown }).key === "string") {
-				text = text.split((mention as { key: string }).key).join(" ");
-			}
-		}
-	}
+	text = applyMentions(text, mentions);
 	return text.replace(/[ \t]+/g, " ").trim();
 }
 
@@ -246,13 +270,7 @@ function postContent(content: string, mentions: unknown): { text: string; imageK
 		paragraphs.push(line);
 	}
 	let text = paragraphs.join("\n");
-	if (Array.isArray(mentions)) {
-		for (const mention of mentions) {
-			if (mention !== null && typeof mention === "object" && typeof (mention as { key?: unknown }).key === "string") {
-				text = text.split((mention as { key: string }).key).join(" ");
-			}
-		}
-	}
+	text = applyMentions(text, mentions);
 	return { text: text.replace(/[ \t]+/g, " ").trim(), imageKeys };
 }
 
