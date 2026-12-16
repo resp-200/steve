@@ -493,6 +493,21 @@ async function writeReminders(reminders: readonly Reminder[]): Promise<void> {
 }
 
 /**
+ * Serialises read-modify-write cycles on reminders.json. A run finishing can
+ * record its outcome while the console deletes the same reminder; without a
+ * lock the outcome write could resurrect the deleted entry.
+ */
+let reminderWrites: Promise<void> = Promise.resolve();
+function withReminderWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+	const run = reminderWrites.then(operation, operation);
+	reminderWrites = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	return run;
+}
+
+/**
  * Adds a reminder, replacing any earlier one with the same name.
  *
  * Replacing rather than refusing keeps the model's life simple: "remind me at
@@ -500,37 +515,43 @@ async function writeReminders(reminders: readonly Reminder[]): Promise<void> {
  * the person never chose.
  */
 export async function addReminder(reminder: Omit<Reminder, "createdAt">): Promise<Reminder> {
-	const snapshot = await readReminders();
-	const created: Reminder = { ...reminder, createdAt: Date.now() };
-	const next = snapshot.reminders.filter((existing) => existing.name !== created.name);
-	next.push(created);
-	await writeReminders(next);
-	return created;
+	return withReminderWriteLock(async () => {
+		const snapshot = await readReminders();
+		const created: Reminder = { ...reminder, createdAt: Date.now() };
+		const next = snapshot.reminders.filter((existing) => existing.name !== created.name);
+		next.push(created);
+		await writeReminders(next);
+		return created;
+	});
 }
 
 /** Removes one reminder; resolves whether anything was there. */
 export async function removeReminder(name: string): Promise<boolean> {
-	const snapshot = await readReminders();
-	const next = snapshot.reminders.filter((reminder) => reminder.name !== name);
-	if (next.length === snapshot.reminders.length) return false;
-	await writeReminders(next);
-	// A deleted task's records would otherwise sit in the log forever with no
-	// owner; the console can only show them under a task that no longer exists.
-	await dropReminderRuns(name);
-	return true;
+	return withReminderWriteLock(async () => {
+		const snapshot = await readReminders();
+		const next = snapshot.reminders.filter((reminder) => reminder.name !== name);
+		if (next.length === snapshot.reminders.length) return false;
+		await writeReminders(next);
+		// A deleted task's records would otherwise sit in the log forever with no
+		// owner; the console can only show them under a task that no longer exists.
+		await dropReminderRuns(name);
+		return true;
+	});
 }
 
 /** Records the outcome of a delivery so the console can explain silence. */
 export async function noteReminderOutcome(name: string, outcome: { firedAt?: number; error?: string }): Promise<void> {
-	const snapshot = await readReminders();
-	const target = snapshot.reminders.find((reminder) => reminder.name === name);
-	if (target === undefined) return;
-	if (outcome.firedAt !== undefined) {
-		target.lastFiredAt = outcome.firedAt;
-		if (outcome.error === undefined) delete target.lastError;
-	}
-	if (outcome.error !== undefined) target.lastError = outcome.error;
-	await writeReminders(snapshot.reminders);
+	await withReminderWriteLock(async () => {
+		const snapshot = await readReminders();
+		const target = snapshot.reminders.find((reminder) => reminder.name === name);
+		if (target === undefined) return;
+		if (outcome.firedAt !== undefined) {
+			target.lastFiredAt = outcome.firedAt;
+			if (outcome.error === undefined) delete target.lastError;
+		}
+		if (outcome.error !== undefined) target.lastError = outcome.error;
+		await writeReminders(snapshot.reminders);
+	});
 }
 
 /* ── run records ─────────────────────────────────────────────────────────── */
