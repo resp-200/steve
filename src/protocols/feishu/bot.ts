@@ -50,7 +50,13 @@ export interface FeishuMessage {
 	chatType: string;
 	senderId?: string;
 	senderType: string;
+	/** Text as the model reads it: @ placeholders are expanded to open_id labels. */
 	text: string;
+	/**
+	 * Text with @ placeholders blanked, for local command matching. A group
+	 * message `@bot /new` keeps `text` as "… /new" but `plainText` as "/new".
+	 */
+	plainText: string;
 	/**
 	 * `image_key`s from an image message. Downloading is the client's job: parsing
 	 * must stay offline so a callback never waits on a second Feishu round trip.
@@ -183,19 +189,45 @@ function mentionLabel(mention: unknown): string {
 	return typeof name === "string" && name !== "" ? `@${name}` : "";
 }
 
-/** Replaces every mentions placeholder in `text` with that mention's label. */
-function applyMentions(text: string, mentions: unknown): string {
-	if (!Array.isArray(mentions)) return text;
-	let result = text;
-	for (const mention of mentions) {
-		if (mention === null || typeof mention !== "object" || typeof (mention as { key?: unknown }).key !== "string") continue;
-		const label = mentionLabel(mention);
-		result = result.split((mention as { key: string }).key).join(label === "" ? " " : ` ${label} `);
+type MentionLabeller = (mention: unknown) => string;
+
+function findMention(mentions: unknown, key: string | undefined, name: string | undefined): unknown {
+	if (!Array.isArray(mentions)) return undefined;
+	if (key !== undefined) {
+		for (const mention of mentions) {
+			if (mention !== null && typeof mention === "object" && (mention as { key?: unknown }).key === key) return mention;
+		}
 	}
-	return result;
+	if (name !== undefined) {
+		for (const mention of mentions) {
+			if (mention !== null && typeof mention === "object" && (mention as { name?: unknown }).name === name) return mention;
+		}
+	}
+	return undefined;
 }
 
-function textFromContent(content: string, mentions: unknown): string {
+/** Replaces every mentions placeholder in `text` with the labeller's rendering. */
+function applyMentions(text: string, mentions: unknown, labeller: MentionLabeller = mentionLabel): string {
+	if (!Array.isArray(mentions)) return text;
+	const replacements = new Map<string, string>();
+	for (const mention of mentions) {
+		if (mention === null || typeof mention !== "object") continue;
+		const key = (mention as { key?: unknown }).key;
+		if (typeof key !== "string" || key === "" || replacements.has(key)) continue;
+		const label = labeller(mention);
+		replacements.set(key, label === "" ? " " : ` ${label} `);
+	}
+	if (replacements.size === 0) return text;
+	// Replace in one pass, longest first, so `@_user_1` cannot eat the prefix of
+	// `@_user_10`.
+	const pattern = [...replacements.keys()]
+		.sort((left, right) => right.length - left.length)
+		.map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+		.join("|");
+	return text.replace(new RegExp(pattern, "g"), (key) => replacements.get(key) ?? key);
+}
+
+function textFromContent(content: string, mentions: unknown, labeller: MentionLabeller = mentionLabel): string {
 	let text = "";
 	try {
 		const parsed: unknown = JSON.parse(content);
@@ -205,7 +237,7 @@ function textFromContent(content: string, mentions: unknown): string {
 	} catch {
 		return "";
 	}
-	text = applyMentions(text, mentions);
+	text = applyMentions(text, mentions, labeller);
 	return text.replace(/[ \t]+/g, " ").trim();
 }
 
@@ -220,7 +252,18 @@ function textFromContent(content: string, mentions: unknown): string {
  * Returns the paragraphs as text plus the image keys in reading order. A `post`
  * with neither text nor pictures is not a usable turn and the caller ignores it.
  */
-function postContent(content: string, mentions: unknown): { text: string; imageKeys: string[] } {
+function atLabel(element: Record<string, unknown>, mentions: unknown, labeller: MentionLabeller): string {
+	const openId = typeof element.open_id === "string" && element.open_id !== "" ? element.open_id : "";
+	const userId = typeof element.user_id === "string" && element.user_id !== "" ? element.user_id : "";
+	const userName = typeof element.user_name === "string" && element.user_name !== "" ? element.user_name : "";
+	const directId = openId !== "" ? openId : userId !== "" && !userId.startsWith("@_") ? userId : "";
+	if (directId !== "") return labeller({ id: { open_id: directId }, ...(userName !== "" ? { name: userName } : {}) });
+	const mention = findMention(mentions, userId !== "" ? userId : undefined, userName !== "" ? userName : undefined);
+	if (mention !== undefined) return labeller(mention);
+	return userName !== "" ? labeller({ name: userName }) : "";
+}
+
+function postContent(content: string, mentions: unknown, labeller: MentionLabeller = mentionLabel): { text: string; imageKeys: string[] } {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(content);
@@ -263,14 +306,14 @@ function postContent(content: string, mentions: unknown): { text: string; imageK
 				continue;
 			}
 			if (tag === "at") {
-				const name = typeof (element as { user_name?: unknown }).user_name === "string" ? (element as { user_name: string }).user_name : "";
-				line += name === "" ? "" : `@${name}`;
+				const label = atLabel(element as Record<string, unknown>, mentions, labeller);
+				line += label === "" ? " " : label;
 			}
 		}
 		paragraphs.push(line);
 	}
 	let text = paragraphs.join("\n");
-	text = applyMentions(text, mentions);
+	text = applyMentions(text, mentions, labeller);
 	return { text: text.replace(/[ \t]+/g, " ").trim(), imageKeys };
 }
 
@@ -355,16 +398,18 @@ export function classifyFeishuPayload(payload: Record<string, unknown>, verifica
 	if (typeof typed.message_id !== "string" || typeof typed.chat_id !== "string" || typeof typed.content !== "string") {
 		return { kind: "ignored", reason: "message is missing id, chat or content" };
 	}
-	const rich = messageType === "post" ? postContent(typed.content, typed.mentions) : undefined;
+	const rich = messageType === "post" ? postContent(typed.content, typed.mentions, mentionLabel) : undefined;
+	const richPlain = messageType === "post" ? postContent(typed.content, typed.mentions, () => "") : undefined;
 	const imageKeys = messageType === "image" ? imageKeysFromContent(typed.content) : (rich?.imageKeys ?? []);
 	const file = messageType === "file" ? fileContent(typed.content) : undefined;
 	const parentId = typeof (message as { parent_id?: unknown }).parent_id === "string" ? (message as { parent_id: string }).parent_id : "";
 	// An image message carries no text of its own; the model gets the pictures and
 	// an empty prompt is still a usable turn, so only a text message can be empty.
-	const text = messageType === "text" ? textFromContent(typed.content, typed.mentions) : (rich?.text ?? "");
+	const text = messageType === "text" ? textFromContent(typed.content, typed.mentions, mentionLabel) : (rich?.text ?? "");
+	const plainText = messageType === "text" ? textFromContent(typed.content, typed.mentions, () => "") : (richPlain?.text ?? "");
 	if (messageType === "image" && imageKeys.length === 0) return { kind: "ignored", reason: "image message has no image_key" };
-	if (messageType === "text" && text === "") return { kind: "ignored", reason: "message has no text" };
-	if (messageType === "post" && text === "" && imageKeys.length === 0) return { kind: "ignored", reason: "rich text message has no text or image" };
+	if (messageType === "text" && plainText === "") return { kind: "ignored", reason: "message has no text" };
+	if (messageType === "post" && plainText === "" && imageKeys.length === 0) return { kind: "ignored", reason: "rich text message has no text or image" };
 	if (messageType === "file" && file === undefined) return { kind: "ignored", reason: "file message has no file_key" };
 	return {
 		kind: "message",
@@ -375,6 +420,7 @@ export function classifyFeishuPayload(payload: Record<string, unknown>, verifica
 		...(senderId !== undefined ? { senderId } : {}),
 		senderType,
 		text,
+		plainText,
 		...(imageKeys.length > 0 ? { imageKeys } : {}),
 		messageType,
 		...(file !== undefined ? { fileKey: file.fileKey, ...(file.fileName !== undefined ? { fileName: file.fileName } : {}) } : {}),

@@ -1265,21 +1265,21 @@ async function main(): Promise<void> {
 		knownChats.set(message.chatId, { id: message.chatId, at: Date.now() });
 		// `/new` and friends come first: they must work even while an approval or
 		// a "pick a number" prompt is waiting for an answer.
-		const sessionReply = await handleChatSessionCommand("feishu", message.chatId, message.text);
+		const sessionReply = await handleChatSessionCommand("feishu", message.chatId, message.plainText);
 		if (sessionReply !== undefined) {
 			await feishuClient.replyText(message.messageId, sessionReply);
 			return;
 		}
-		if (await answerFromChat("feishu", message.chatId, message.text)) {
+		if (await answerFromChat("feishu", message.chatId, message.plainText)) {
 			await feishuClient.replyText(message.messageId, "收到，已按你的选择处理。");
 			return;
 		}
-		const commandReply = await runChatCommand(message.text);
+		const commandReply = await runChatCommand(message.plainText);
 		if (commandReply !== undefined) {
 			await feishuClient.replyText(message.messageId, commandReply);
 			return;
 		}
-		const reminderReply = await handleReminderRequest(message.text, { channel: "feishu", key: message.chatId });
+		const reminderReply = await handleReminderRequest(message.plainText, { channel: "feishu", key: message.chatId });
 		if (reminderReply !== undefined) {
 			await feishuClient.replyText(message.messageId, reminderReply);
 			return;
