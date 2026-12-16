@@ -1414,7 +1414,10 @@ async function main(): Promise<void> {
 		if (submitted.steered === true) {
 			// The answer the person is waiting for is the one already in flight; say
 			// the detail landed so they are not left wondering whether it was read.
+			// The handler for that in-flight run owns the final reply; sending one
+			// here too would answer the same run twice.
 			await feishuClient.replyText(message.messageId, "收到，已经补进正在处理的这轮里了。");
+			return;
 		}
 		const terminal = await worker.wait(submitted.runId);
 		// A run that died because the model cannot see is worth explaining: the raw
@@ -1793,6 +1796,10 @@ async function main(): Promise<void> {
 		}
 		if (submitted.steered === true) {
 			await wechatClient.sendText({ to: event.userId, contextToken: event.contextToken, text: "收到，已经补进正在处理的这轮里了。" });
+			// The handler for the run already in flight sends its final answer. Keep
+			// waiting here only so the typing indicator stays on until it finishes.
+			await worker.wait(submitted.runId);
+			return;
 		}
 		const terminal = await worker.wait(submitted.runId);
 		if (imageSent || fileSent) {

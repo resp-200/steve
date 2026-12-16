@@ -45,6 +45,7 @@
 | `npm run reminder:test` | 8978（mock） | 8977（serve） |
 | `npm run memory:test` | 8982（mock） | 8981（serve） |
 | `npm run trace:test` | 8980（mock；`MOCK_SLOW_FIRST_MS` 让一轮停在半路） | 8979（serve） |
+| `npm run wechat:test` | 动态（mock） | 动态（serve；伪 iLink 也动态） |
 | `npm run feishu:test` | 8943 | 8941（伪飞书 API）/ 8942、8944、8945、8947、8949、8950（serve）/ 8946（假 WebSocket） |
 | `npm run admin:test` | 8951 | 8952（serve）、8953（伪 models API） |
 | `npm run projections:test` | — | — |
